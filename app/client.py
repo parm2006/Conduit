@@ -925,6 +925,7 @@ class ConduitClient:
         observed_position = self.input_handler.inject_position(*position)
         self._diag_switch_handoff = handoff_id
         self._diag_mouse_seq = 0
+        self._diag_near_edge_logged = 0
         installed_edges = getattr(self.input_handler, 'client_topology_edge_regions', None) or ()
         edge_summary = [
             (
@@ -1024,10 +1025,14 @@ class ConduitClient:
             )
         )
         self.input_handler.inject_position(x, y)
-        if seq <= 25 or near_edge or seq % 25 == 0:
+        near_edge_count = self.__dict__.get('_diag_near_edge_logged', 0)
+        log_near_edge = near_edge and near_edge_count < 5
+        if log_near_edge:
+            self._diag_near_edge_logged = near_edge_count + 1
+        if seq <= 15 or log_near_edge or seq % 100 == 0:
             rect_tuple = (rect.left, rect.top, rect.right, rect.bottom) if rect is not None else None
             logger.info(
-                "[diag][client-mouse-pos] handoff=%s seq=%d raw=%s clamped=(%s,%s) near_edge=%s rect=%s win_cursor=%s",
+                "[diag][client-mouse-pos] handoff=%s seq=%d raw=%s clamped=(%s,%s) near_edge=%s rect=%s",
                 self.__dict__.get('_diag_switch_handoff'),
                 seq,
                 raw_xy,
@@ -1035,7 +1040,6 @@ class ConduitClient:
                 y,
                 near_edge,
                 rect_tuple,
-                win32_cursor_pos(),
             )
         self.input_handler.check_edge_hit(x, y)
         return True
@@ -1059,16 +1063,15 @@ class ConduitClient:
         seq = self.__dict__.get('_diag_mouse_seq', 0) + 1
         self._diag_mouse_seq = seq
         self.input_handler.inject_move(dx, dy)
-        if seq <= 25 or seq % 25 == 0:
+        if seq <= 15 or seq % 100 == 0:
             logger.info(
-                "[diag][client-mouse-move] handoff=%s seq=%d in=(%s,%s) scaled=(%s,%s) win_cursor=%s",
+                "[diag][client-mouse-move] handoff=%s seq=%d in=(%s,%s) scaled=(%s,%s)",
                 self.__dict__.get('_diag_switch_handoff'),
                 seq,
                 raw_dx,
                 raw_dy,
                 dx,
                 dy,
-                win32_cursor_pos(),
             )
         return True
 

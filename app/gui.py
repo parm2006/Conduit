@@ -2605,6 +2605,7 @@ class ConduitGUI(ctk.CTk):
                     self._diag_pre_ready_first = None
                     self._diag_pre_ready_last = None
                     self._diag_motion_seq = 0
+                    self._diag_near_edge_logged = 0
                     self._remote_overlay_handoff = None
                     self._remote_overlay_ready = False
                     self._remote_overlay_first_motion = False
@@ -3007,10 +3008,14 @@ class ConduitGUI(ctk.CTk):
                     or (y - dest_y) <= 10
                     or (dest_y + fitted_h - 1 - y) <= 10
                 )
-                if seq <= 25 or abs(dx) > 40 or abs(dy) > 40 or near_edge or seq % 25 == 0:
+                near_edge_count = self.__dict__.get('_diag_near_edge_logged', 0)
+                log_near_edge = near_edge and near_edge_count < 5
+                if log_near_edge:
+                    self._diag_near_edge_logged = near_edge_count + 1
+                if seq <= 15 or abs(dx) > 60 or abs(dy) > 60 or log_near_edge or seq % 100 == 0:
                     logger.info(
                         '[diag][motion] handoff=%s seq=%d ev=(%s,%s) root=(%s,%s) '
-                        'canvas_root=%s canvas_wh=%s vp=(%s,%s) delta=(%s,%s) proj=%s -> client=(%s,%s) win_cursor=%s',
+                        'canvas_root=%s canvas_wh=%s vp=(%s,%s) delta=(%s,%s) proj=%s -> client=(%s,%s)',
                         state.handoff_id,
                         seq,
                         getattr(event, 'x', None),
@@ -3026,12 +3031,11 @@ class ConduitGUI(ctk.CTk):
                         proj,
                         client_x,
                         client_y,
-                        win32_cursor_pos(),
                     )
                 if self.server:
                     self.server.on_mouse_position(client_x, client_y)
             elif dx != 0 or dy != 0:
-                if seq <= 25 or abs(dx) > 40 or abs(dy) > 40 or seq % 25 == 0:
+                if seq <= 15 or abs(dx) > 60 or abs(dy) > 60 or seq % 100 == 0:
                     logger.info(
                         '[diag][motion] handoff=%s seq=%d relative_fallback vp=(%s,%s) delta=(%s,%s) target_rect=%s proj=%s',
                         state.handoff_id,

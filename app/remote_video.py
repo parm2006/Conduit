@@ -463,14 +463,23 @@ class ServerVideoReceiver:
                 selection_started_at = getattr(self, '_selection_started_at', started_at)
                 viewport_hwnd = getattr(self, 'viewport_hwnd', None)
                 native_failed = getattr(self, '_native_failed_selection', None)
-            if viewport_hwnd is not None and selection != native_failed:
+            if last_frame_at > 0.0:
+                elapsed = now - last_frame_at
+                if viewport_hwnd is not None and selection != native_failed:
+                    # Live native stream: allow time for _run_loop to detect a
+                    # real stall and fall back to JPEG before returning locally.
+                    timeout = FRAME_TIMEOUT + INITIAL_FRAME_TIMEOUT + FRAME_TIMEOUT
+                else:
+                    timeout = FRAME_TIMEOUT
+                stalled = elapsed >= timeout
+            elif viewport_hwnd is not None and selection != native_failed:
                 # Native streaming is still starting or eligible to fall back to JPEG.
                 elapsed = now - selection_started_at
                 timeout = INITIAL_FRAME_TIMEOUT * 2 + FRAME_TIMEOUT
                 stalled = elapsed >= timeout
             else:
-                elapsed = now - last_frame_at if last_frame_at > 0.0 else now - started_at
-                timeout = FRAME_TIMEOUT if last_frame_at > 0.0 else INITIAL_FRAME_TIMEOUT
+                elapsed = now - started_at
+                timeout = INITIAL_FRAME_TIMEOUT
                 stalled = elapsed >= timeout
         if stalled and self.__dict__.get('_last_stall_report') != selection:
             self._last_stall_report = selection

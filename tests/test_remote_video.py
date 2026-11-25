@@ -209,6 +209,22 @@ class RemoteVideoTests(unittest.TestCase):
         self.assertFalse(receiver.stalled(13.6))
         self.assertTrue(receiver.stalled(12.6 + video.INITIAL_FRAME_TIMEOUT))
 
+    def test_live_native_stream_does_not_stall_after_startup_window(self):
+        video = self.module()
+        receiver = self.receiver()
+        receiver.viewport_hwnd = 12345
+        receiver._native_failed_selection = None
+        receiver._selection_started_at = 10.0
+        receiver.started_at = 10.0
+        receiver.last_frame_at = 29.8
+        # Active native frames well past the 6s startup window must stay alive.
+        self.assertFalse(receiver.stalled(30.0))
+        self.assertFalse(receiver.stalled(34.2))
+        # Only stall after last_frame_at goes silent beyond native+JPEG budget.
+        self.assertTrue(receiver.stalled(
+            29.8 + video.FRAME_TIMEOUT + video.INITIAL_FRAME_TIMEOUT + video.FRAME_TIMEOUT + 0.01
+        ))
+
     def test_client_capture_discovers_displays_when_missing(self):
         video = self.module()
         from app.display_topology import NativeRect
