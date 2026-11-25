@@ -6,6 +6,7 @@ import tkinter as tk
 from PIL import ImageTk
 
 from app.error_codes import REMOTE_VIDEO_UNAVAILABLE
+from app.debug_log_exchange import win32_cursor_info, win32_window_rect
 from app.input_router import RemoteClient, Transitioning
 from app.remote_video import ServerVideoReceiver
 from app.remote_map import map_bounds, cursor_near_map, render_map
@@ -45,7 +46,18 @@ class RemoteView:
 
     def _set_viewer_cursor(self, cursor):
         if cursor != self.viewer_cursor:
+            receiver = self.__dict__.get('receiver')
+            native_active = receiver.is_native_active() if receiver is not None and hasattr(receiver, 'is_native_active') else None
+            cif = receiver.cursor_in_frame() if receiver is not None and hasattr(receiver, 'cursor_in_frame') else None
             logger.info('[cursor] Viewer policy %s -> %s', self.viewer_cursor, cursor)
+            logger.info(
+                '[diag][cursor-policy] %s -> %s native_active=%s cursor_in_frame=%s win_cursor_info=%s',
+                self.viewer_cursor,
+                cursor,
+                native_active,
+                cif,
+                win32_cursor_info(),
+            )
             self.gui.overlay.config(cursor=cursor)
             self.canvas.config(cursor=cursor)
             self.viewer_cursor = cursor
@@ -75,6 +87,41 @@ class RemoteView:
         win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, primary.left, primary.top,
                              *self.viewport, win32con.SWP_NOACTIVATE)
         self.gui.overlay_center_x, self.gui.overlay_center_y = self.viewport[0] // 2, self.viewport[1] // 2
+        try:
+            ov_winfo = (
+                self.gui.overlay.winfo_rootx(),
+                self.gui.overlay.winfo_rooty(),
+                self.gui.overlay.winfo_width(),
+                self.gui.overlay.winfo_height(),
+            )
+        except Exception:
+            ov_winfo = None
+        try:
+            cv_winfo = (
+                self.canvas.winfo_rootx(),
+                self.canvas.winfo_rooty(),
+                self.canvas.winfo_width(),
+                self.canvas.winfo_height(),
+            )
+        except Exception:
+            cv_winfo = None
+        try:
+            tk_scaling = self.gui.overlay.tk.call('tk', 'scaling')
+        except Exception:
+            tk_scaling = None
+        logger.info(
+            '[diag][remote-view] set_primary primary=(%s,%s,%s,%s) viewport=%s '
+            'overlay_winfo=%s overlay_winrect=%s canvas_winfo=%s tk_scaling=%s',
+            primary.left,
+            primary.top,
+            primary.right,
+            primary.bottom,
+            self.viewport,
+            ov_winfo,
+            win32_window_rect(hwnd),
+            cv_winfo,
+            tk_scaling,
+        )
 
     def close(self):
         fallback = getattr(self, 'cursor_fallback', None)
@@ -97,13 +144,33 @@ class RemoteView:
             self._update()
         except Exception as error:
             logger.warning('Remote viewer failed (%s)', type(error).__name__)
-            self._restore_local()
+            self._restore_local(reason=f'exception:{type(error).__name__}')
         self._timer = self.gui.after(25, self._tick)
 
-    def _restore_local(self):
+    def _restore_local(self, reason='stalled'):
         if self._returning:
             return
         self._returning = True
+        router = getattr(self.server, 'input_router', None)
+        receiver = getattr(self, 'receiver', None)
+        native_receiver = getattr(receiver, '_native_receiver', None) if receiver is not None else None
+        stats = None
+        if native_receiver is not None and hasattr(native_receiver, 'get_stats'):
+            try:
+                stats = native_receiver.get_stats()
+            except Exception:
+                stats = None
+        logger.info(
+            '[diag][return-view] _restore_local reason=%s router_state=%s native_active=%s '
+            'cursor_in_frame=%s last_frame_at=%.3f started_at=%.3f stats=%s',
+            reason,
+            getattr(router, 'state', None),
+            receiver.is_native_active() if receiver is not None and hasattr(receiver, 'is_native_active') else None,
+            receiver.cursor_in_frame() if receiver is not None and hasattr(receiver, 'cursor_in_frame') else None,
+            getattr(receiver, 'last_frame_at', 0.0) or 0.0,
+            getattr(receiver, 'started_at', 0.0) or 0.0,
+            stats,
+        )
         fallback = getattr(self, 'cursor_fallback', None)
         if fallback is not None:
             fallback.stop()
@@ -160,10 +227,20 @@ class RemoteView:
             active = (remote.machine_id, remote.display_id)
             fallback = getattr(self, 'cursor_fallback', None)
             if fallback is not None:
-                if self.viewer_cursor == 'arrow':
+                want_running = self.viewer_cursor == 'arrow'
+                if want_running:
                     fallback.start()
                 else:
                     fallback.stop()
+                if self.__dict__.get('_diag_fallback_running') != want_running:
+                    self._diag_fallback_running = want_running
+                    logger.info(
+                        '[diag][cursor-fallback-server] running=%s viewer_cursor=%s native_active=%s cursor_in_frame=%s',
+                        want_running,
+                        self.viewer_cursor,
+                        self.receiver.is_native_active() if hasattr(self.receiver, 'is_native_active') else None,
+                        self.receiver.cursor_in_frame() if hasattr(self.receiver, 'cursor_in_frame') else None,
+                    )
             cursor = self._cursor or win32gui.GetCursorPos()
         elif isinstance(state, Transitioning):
             return  # Keep the preceding image until ownership is acknowledged.

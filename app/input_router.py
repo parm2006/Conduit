@@ -387,6 +387,7 @@ class InputRouter:
             self.state = LocalServer(display_id, restore_center)
         self._input_effects.release_local_input()
         self._input_effects.restore_local(restore_center)
+        logger.info("[diag][router] destination_lost session=%s restore_center=%s", str(session_id)[:8], restore_center)
         return True
 
     def request_pause(self, reason):
@@ -420,6 +421,12 @@ class InputRouter:
             )
             restore(center if should_restore_center else None)
             self.state = Paused(str(reason))
+            logger.info(
+                "[diag][router] pause reason=%s prev=%s restore_center=%s",
+                reason,
+                previous,
+                should_restore_center,
+            )
             return True
 
     def resume(self):
@@ -466,6 +473,12 @@ class InputRouter:
             )
             restore(center)
         logger.info("[cursor] Returned to Server primary (%s)", reason)
+        logger.info(
+            "[diag][router] return_to_server_primary reason=%s prev=%s center=%s",
+            reason,
+            previous,
+            center,
+        )
         if ownership_callback is not None:
             ownership_callback(next_state)
         return True
@@ -505,9 +518,11 @@ class InputRouter:
             isinstance(previous, LocalServer),
         )
         if not released:
+            logger.info("[diag][router] _transition aborted reason=release_failed")
             self._return_to_server_center()
             return False
         if self._pause_requested.is_set():
+            logger.info("[diag][router] _transition aborted reason=pause_requested")
             return False
 
         if mapping.destination_machine_id == self.topology.server_id:
@@ -515,6 +530,12 @@ class InputRouter:
             self.state = LocalServer(
                 mapping.destination_display_id,
                 edge.destination_position,
+            )
+            logger.info(
+                "[diag][router] _transition local_server display=%s pos=%s prev=%s",
+                mapping.destination_display_id,
+                edge.destination_position,
+                previous,
             )
             return True
 
@@ -524,6 +545,11 @@ class InputRouter:
             or not getattr(session, "ready", False)
             or getattr(session, "control_lane", None) is None
         ):
+            logger.info(
+                "[diag][router] _transition aborted reason=session_unavailable machine=%s session=%s",
+                mapping.destination_machine_id,
+                session,
+            )
             self._return_to_server_center()
             return False
         handoff_id = str(self._handoff_id_factory())
@@ -704,6 +730,12 @@ class InputRouter:
 
         self._input_effects.release_local_input()
         self._input_effects.restore_local(center)
+        logger.info(
+            "[diag][router] _fail_handoff handoff=%s session=%s reason=%s",
+            str(handoff_id)[:8],
+            str(session_id)[:8],
+            reason,
+        )
         if callback is not None:
             callback(session_id, reason)
         return True
@@ -811,6 +843,11 @@ class InputRouter:
 
         self._input_effects.release_local_input()
         self._input_effects.restore_local(center)
+        logger.info(
+            "[diag][router] _on_dispatch_failure session=%s reason=%s",
+            str(session_id)[:8],
+            reason,
+        )
         if callback is not None:
             callback(session_id, f"input dispatch failed: {reason}")
         return True

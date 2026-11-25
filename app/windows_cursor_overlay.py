@@ -113,9 +113,21 @@ class WindowsCursorOverlay:
                             painted_at = now
                         if repaint or not shown:
                             window.show()
+                        if not shown:
+                            logger.info(
+                                '[diag][cursor-overlay] transition=show hwnd=%s flags=%s pos=%s',
+                                window.hwnd,
+                                flags,
+                                position,
+                            )
                         shown = True
                     elif shown:
                         window.hide()
+                        logger.info(
+                            '[diag][cursor-overlay] transition=hide hwnd=%s flags=%s',
+                            window.hwnd,
+                            flags,
+                        )
                         shown = False
                 except Exception:
                     # An unavailable input desktop is not proof of a hidden cursor.

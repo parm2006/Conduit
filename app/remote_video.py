@@ -362,7 +362,32 @@ class ServerVideoReceiver:
 
     def _stop_native(self, session_id=None):
         if self._native_stream_id is not None:
+            stats = None
+            frames = None
+            cif = None
+            native_rx = self._native_receiver
+            if native_rx is not None:
+                try:
+                    frames = native_rx.get_frame_count()
+                except Exception:
+                    pass
+                try:
+                    cif = native_rx.get_cursor_in_frame()
+                except Exception:
+                    pass
+                try:
+                    if hasattr(native_rx, 'get_stats'):
+                        stats = native_rx.get_stats()
+                except Exception:
+                    pass
             logger.info('[video] Stopping stream=%s', self._native_stream_id)
+            logger.info(
+                '[diag][video] stop_native stream=%s frames=%s cif=%s stats=%s',
+                self._native_stream_id,
+                frames,
+                cif,
+                stats,
+            )
             sid = session_id or (self.selection.session_id if self.selection else None)
             if sid:
                 try:
@@ -520,6 +545,19 @@ class ServerVideoReceiver:
                     if receiver is not None:
                         current_count = receiver.get_frame_count()
                         if current_count > last_native_count:
+                            if last_native_count == 0:
+                                try:
+                                    cif = receiver.get_cursor_in_frame()
+                                except Exception:
+                                    cif = None
+                                logger.info(
+                                    '[diag][video] First native frame polled stream=%s handoff=%s count=%s cif=%s viewport=%s',
+                                    self._native_stream_id,
+                                    selection.handoff_id,
+                                    current_count,
+                                    cif,
+                                    self.viewport,
+                                )
                             last_native_count = current_count
                             with self._lock:
                                 self.last_frame_at = time.monotonic()

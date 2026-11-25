@@ -1,8 +1,10 @@
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
+from app.debug_log_exchange import DebugLogExchangeManager
 from app.network import NetworkServer
 from app.crypto import load_identity
 from app.session import SessionRegistry
@@ -211,6 +213,10 @@ class ConduitServer:
         self._clipboard_endpoint_ids = {}
         self._clipboard_sessions_by_endpoint = {}
         self._client_state_lock = threading.RLock()
+        self.debug_log_exchange = DebugLogExchangeManager(
+            role="server",
+            machine_id=self.server_machine_id,
+        )
         self._topology_ack_lock = threading.Lock()
         self._topology_ack_event = None
         self._topology_ack_version = None
@@ -223,6 +229,7 @@ class ConduitServer:
         # Setup control network callbacks
         self.control_network.register_callback('connected', lambda d: self._on_socket_connected('control', d))
         self.control_network.register_callback('disconnected', lambda d: self._on_socket_disconnected('control', d))
+        self.control_network.register_callback('debug_log_exchange', self.on_debug_log_exchange)
         self.control_network.register_callback('switch_back', self.on_switch_back)
         self.control_network.register_callback('browser_handoff_edge', self.on_browser_handoff_edge)
         self.control_network.register_callback('switch_ack', self.on_switch_ack)
@@ -422,6 +429,10 @@ class ConduitServer:
             "Client session %s connected on all lanes; waiting for topology Apply before input routing.",
             str(session_id)[:8] if session_id else "legacy",
         )
+        if len(getattr(self, '_ready_session_ids', ())) <= 1:
+            exchange = getattr(self, 'debug_log_exchange', None)
+            if exchange is not None:
+                exchange.mark_session_start()
         message = {'type': 'display_inventory_request'}
         if session_id is None:
             self.control_network.send_message(message)
@@ -1198,6 +1209,17 @@ class ConduitServer:
             edge_kwargs = {"topology_version": router.topology.version}
             if browser_gesture_id is not None:
                 edge_kwargs["gesture_id"] = browser_gesture_id
+            logger.info(
+                "[diag][server-edge] %s/%s:%s -> %s/%s:%s ratio=%.4f gesture=%s",
+                region.source_machine_id,
+                region.source_display_id,
+                region.source_side,
+                region.destination_machine_id,
+                region.destination_display_id,
+                region.destination_side,
+                ratio,
+                browser_gesture_id,
+            )
             switched = router.handle_edge(
                 region.source_machine_id,
                 region.source_display_id,
@@ -1406,6 +1428,15 @@ class ConduitServer:
 
     def _return_cursor_to_server(self):
         router = getattr(self, "input_router", None)
+        try:
+            caller = sys._getframe(1).f_code.co_name
+        except Exception:
+            caller = "unknown"
+        logger.info(
+            "[diag][server] _return_cursor_to_server caller=%s state=%s",
+            caller,
+            getattr(router, "state", None),
+        )
         if router is not None:
             return bool(router.return_to_server_primary("shortcut"))
 
@@ -2043,3 +2074,70 @@ class ConduitServer:
         if message_type == "file_manifest_ack":
             return self.cluster_file_router.on_manifest_ack(origin_id, message)
         return False
+
+    # TEMPORARY DEBUG INSTRUMENTATION: remove after role-swap / cursor diagnosis
+    def on_debug_log_exchange(self, data):
+        exchange = getattr(self, "debug_log_exchange", None)
+        if exchange is None or not isinstance(data, dict):
+            return None
+        session_id = data.get("session_id")
+        return exchange.handle_incoming(
+            data,
+            send_reply=(
+                lambda msg, sid=session_id: (
+                    self.control_network.send_message(msg, session_id=sid)
+                    if sid is not None
+                    else self.control_network.send_message(msg)
+                )
+            ),
+        )
+
+    def exchange_debug_logs_before_close(self, reason="server_stopping", timeout=2.5):
+        exchange = getattr(self, "debug_log_exchange", None)
+        control_network = getattr(self, "control_network", None)
+        if (
+            exchange is None
+            or control_network is None
+            or not getattr(self, "control_connected", False)
+        ):
+            return []
+        try:
+            registry = getattr(self, "session_registry", None)
+            sessions = []
+            if registry is not None:
+                sessions = list(registry.ready_sessions())
+                if not sessions:
+                    sessions = [
+                        s for s in registry.active_sessions()
+                        if getattr(s, "control_lane", None) is not None
+                    ]
+            can_wait = exchange.is_live_transport(control_network)
+            targets = []
+            for session in sessions:
+                sid = session.session_id
+                targets.append((
+                    str(sid)[:8],
+                    lambda msg, sid=sid: control_network.send_message(msg, session_id=sid),
+                    can_wait,
+                ))
+            if not targets and registry is None:
+                targets.append((
+                    "legacy",
+                    lambda msg: control_network.send_message(msg),
+                    can_wait,
+                ))
+            if not targets:
+                return []
+            return exchange.initiate_exchange(
+                targets=targets,
+                reason=reason,
+                timeout=timeout,
+            )
+        except Exception as error:
+            logger.warning(
+                "[diag][log-exchange] Server exchange failed reason=%s (%s)",
+                reason,
+                type(error).__name__,
+            )
+            return []
+

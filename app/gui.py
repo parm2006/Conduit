@@ -4,9 +4,16 @@ import queue
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from tkinter import messagebox
 
+from app.debug_log_exchange import (
+    win32_cursor_info,
+    win32_cursor_pos,
+    win32_dpi_context,
+    win32_window_rect,
+)
 from app.server import ConduitServer
 from app.client import ConduitClient
 from app.file_transfer.toast import TransferToast
@@ -1336,6 +1343,12 @@ class ConduitGUI(ctk.CTk):
             self._server_stopping = True
             try:
                 if getattr(server, 'control_connected', False) and getattr(server, 'control_network', None):
+                    exchange = getattr(server, 'exchange_debug_logs_before_close', None)
+                    if callable(exchange):
+                        try:
+                            exchange(reason='server_stopping')
+                        except Exception:
+                            pass
                     try:
                         self._notify_ready_clients(
                             server,
@@ -1344,7 +1357,6 @@ class ConduitGUI(ctk.CTk):
                                 'reason': 'server_stopping',
                             },
                         )
-                        import time
                         time.sleep(0.05)
                     except Exception:
                         pass
@@ -1372,9 +1384,15 @@ class ConduitGUI(ctk.CTk):
             self.client = None
         if client:
             if getattr(client, 'control_connected', False) and getattr(client, 'control_network', None):
+                if target_client is None:
+                    exchange = getattr(client, 'exchange_debug_logs_before_close', None)
+                    if callable(exchange):
+                        try:
+                            exchange(reason='client_disconnecting')
+                        except Exception:
+                            pass
                 try:
                     client.control_network.send_message({'type': 'disconnect_notice', 'reason': 'client_disconnecting'})
-                    import time
                     time.sleep(0.05)
                 except Exception:
                     pass
@@ -2403,9 +2421,21 @@ class ConduitGUI(ctk.CTk):
             self.hide_overlay()
         self._stop_server_display_monitor()
         if self.server:
+            exchange = getattr(self.server, 'exchange_debug_logs_before_close', None)
+            if callable(exchange):
+                try:
+                    exchange(reason='window_closing')
+                except Exception:
+                    pass
             self.server.stop()
         if self.client:
             client, self.client = self.client, None
+            exchange = getattr(client, 'exchange_debug_logs_before_close', None)
+            if callable(exchange):
+                try:
+                    exchange(reason='window_closing')
+                except Exception:
+                    pass
             client.disconnect()
         self.destroy()
 
@@ -2462,8 +2492,33 @@ class ConduitGUI(ctk.CTk):
             self.overlay = None
 
     def _sync_remote_primary(self, topology):
+        machines_summary = []
+        for p in getattr(topology, "machines", ()) or ():
+            grp = getattr(p, "group", None)
+            displays = []
+            for d in getattr(grp, "displays", ()) or ():
+                r = getattr(d, "rect", None)
+                displays.append({
+                    "id": getattr(d, "display_id", None),
+                    "rect": (r.left, r.top, r.right, r.bottom) if r is not None else None,
+                    "dpi": getattr(d, "dpi_percent", None),
+                    "primary": getattr(d, "primary", None),
+                    "enabled": getattr(d, "enabled", None),
+                })
+            machines_summary.append({
+                "machine_id": getattr(grp, "machine_id", None),
+                "name": getattr(grp, "windows_name", None),
+                "pos": (getattr(p, "x", None), getattr(p, "y", None)),
+                "displays": displays,
+            })
         view = self.__dict__.get('remote_view')
         if view is None:
+            logger.info(
+                "[diag][topology] server=%s version=%s remote_view=None machines=%s",
+                getattr(topology, "server_id", None),
+                getattr(topology, "version", None),
+                machines_summary,
+            )
             return
         group = next(p.group for p in topology.machines if p.group.machine_id == topology.server_id)
         primary = next(d.rect for d in group.displays if d.primary and d.enabled)
@@ -2471,6 +2526,14 @@ class ConduitGUI(ctk.CTk):
         router = getattr(self.server, 'input_router', None)
         if router is not None:
             router.remote_viewport = self.server.remote_viewport
+        logger.info(
+            "[diag][topology] server=%s version=%s remote_viewport=%s primary=%s machines=%s",
+            topology.server_id,
+            getattr(topology, "version", None),
+            self.server.remote_viewport,
+            (primary.left, primary.top, primary.right, primary.bottom),
+            machines_summary,
+        )
         view.set_primary(primary)
 
     def _warp_remote_entry_cursor(self, canvas, entry_x, entry_y):
@@ -2536,6 +2599,12 @@ class ConduitGUI(ctk.CTk):
                 if self.overlay and self.overlay.winfo_exists():
                     # Mapping/focusing can itself deliver mouse events. Do not
                     # treat them as input for the newly acknowledged handoff.
+                    pre_warp_cursor = win32_cursor_pos()
+                    self._diag_entry_queued_at = time.monotonic()
+                    self._diag_pre_ready_dropped = 0
+                    self._diag_pre_ready_first = None
+                    self._diag_pre_ready_last = None
+                    self._diag_motion_seq = 0
                     self._remote_overlay_handoff = None
                     self._remote_overlay_ready = False
                     self._remote_overlay_first_motion = False
@@ -2596,6 +2665,59 @@ class ConduitGUI(ctk.CTk):
                         target_screen, observed_screen = self._warp_remote_entry_cursor(
                             canvas, entry_x, entry_y
                         )
+                        try:
+                            ov_winfo = (
+                                self.overlay.winfo_rootx(),
+                                self.overlay.winfo_rooty(),
+                                self.overlay.winfo_width(),
+                                self.overlay.winfo_height(),
+                            )
+                        except Exception:
+                            ov_winfo = None
+                        try:
+                            cv_winfo = (
+                                canvas.winfo_rootx(),
+                                canvas.winfo_rooty(),
+                                canvas.winfo_width(),
+                                canvas.winfo_height(),
+                            )
+                        except Exception:
+                            cv_winfo = None
+                        try:
+                            ov_hwnd = self.overlay.winfo_id()
+                        except Exception:
+                            ov_hwnd = 0
+                        target_rect_tuple = (
+                            (target_rect.left, target_rect.top, target_rect.right, target_rect.bottom)
+                            if target_rect is not None else None
+                        )
+                        primary_tuple = (
+                            (primary.left, primary.top, primary.right, primary.bottom)
+                            if primary is not None else None
+                        )
+                        logger.info(
+                            '[diag][entry] show_overlay handoff=%s display=%s pre_warp=%s primary=%s '
+                            'ov_winfo=%s ov_winrect=%s cv_winfo=%s target_rect=%s proj=%s '
+                            'client_pos=%s expected_side=%s entry=(%s,%s) target_screen=%s '
+                            'observed_screen=%s viewer_cursor=%s win_cursor_info=%s',
+                            state.handoff_id,
+                            state.display_id,
+                            pre_warp_cursor,
+                            primary_tuple,
+                            ov_winfo,
+                            win32_window_rect(ov_hwnd),
+                            cv_winfo,
+                            target_rect_tuple,
+                            proj,
+                            pos,
+                            expected_side,
+                            entry_x,
+                            entry_y,
+                            target_screen,
+                            observed_screen,
+                            getattr(self.remote_view, 'viewer_cursor', None),
+                            win32_cursor_info(),
+                        )
                         if (observed_screen is not None and proj is not None
                                 and expected_side is not None and target_screen is not None):
                             root_x = target_screen[0] - entry_x
@@ -2642,6 +2764,8 @@ class ConduitGUI(ctk.CTk):
                                     and current.handoff_id == state.handoff_id
                                     and self.__dict__.get('_remote_overlay_entry') is entry_token
                                     and self.__dict__.get('_remote_overlay_handoff') == state.handoff_id):
+                                obs_vp = None
+                                post_rewarp = None
                                 if isinstance(canvas, tkinter.Misc) and sys.platform == "win32":
                                     try:
                                         import ctypes
@@ -2663,9 +2787,38 @@ class ConduitGUI(ctk.CTk):
                                                     entry_x,
                                                     entry_y,
                                                 )
-                                                self._warp_remote_entry_cursor(canvas, entry_x, entry_y)
+                                                _, post_rewarp = self._warp_remote_entry_cursor(canvas, entry_x, entry_y)
                                     except Exception:
                                         pass
+                                elapsed_ms = (
+                                    time.monotonic()
+                                    - self.__dict__.get('_diag_entry_queued_at', time.monotonic())
+                                ) * 1000.0
+                                try:
+                                    ready_cv = (
+                                        canvas.winfo_rootx(),
+                                        canvas.winfo_rooty(),
+                                        canvas.winfo_width(),
+                                        canvas.winfo_height(),
+                                    )
+                                except Exception:
+                                    ready_cv = None
+                                logger.info(
+                                    '[diag][entry] ready handoff=%s elapsed_ms=%.1f dropped=%d '
+                                    'first_drop=%s last_drop=%s live_cursor=%s canvas_winfo=%s '
+                                    'obs_vp=%s entry=(%s,%s) post_rewarp=%s',
+                                    state.handoff_id,
+                                    elapsed_ms,
+                                    self.__dict__.get('_diag_pre_ready_dropped', 0),
+                                    self.__dict__.get('_diag_pre_ready_first'),
+                                    self.__dict__.get('_diag_pre_ready_last'),
+                                    win32_cursor_pos(),
+                                    ready_cv,
+                                    obs_vp,
+                                    entry_x,
+                                    entry_y,
+                                    post_rewarp,
+                                )
                                 self.last_x = entry_x
                                 self.last_y = entry_y
                                 self._remote_overlay_first_motion = True
@@ -2735,6 +2888,22 @@ class ConduitGUI(ctk.CTk):
 
     def hide_overlay(self):
         # Invalidate input immediately, before the queued Tk hide runs.
+        try:
+            caller = sys._getframe(1).f_code.co_name
+        except Exception:
+            caller = "unknown"
+        prev_handoff = self.__dict__.get('_remote_overlay_handoff')
+        was_active = self.__dict__.get('overlay_active', False)
+        was_ready = self.__dict__.get('_remote_overlay_ready', False)
+        if was_active or prev_handoff is not None:
+            logger.info(
+                '[diag][overlay] hide_overlay caller=%s prev_handoff=%s was_active=%s was_ready=%s motion_seq=%s',
+                caller,
+                prev_handoff,
+                was_active,
+                was_ready,
+                self.__dict__.get('_diag_motion_seq', 0),
+            )
         self._remote_overlay_handoff = None
         self._remote_overlay_ready = False
         def _hide():
@@ -2757,14 +2926,44 @@ class ConduitGUI(ctk.CTk):
             if (not self.overlay_active or not self.__dict__.get('_remote_overlay_ready', False)
                     or not isinstance(state, RemoteClient)
                     or self.__dict__.get('_remote_overlay_handoff') != state.handoff_id):
+                dropped = self.__dict__.get('_diag_pre_ready_dropped', 0) + 1
+                self._diag_pre_ready_dropped = dropped
+                drop_sample = (
+                    getattr(event, 'x_root', None),
+                    getattr(event, 'y_root', None),
+                    getattr(event, 'x', None),
+                    getattr(event, 'y', None),
+                )
+                if self.__dict__.get('_diag_pre_ready_first') is None:
+                    self._diag_pre_ready_first = drop_sample
+                self._diag_pre_ready_last = drop_sample
+                if dropped <= 5:
+                    logger.info(
+                        '[diag][motion-dropped] handoff=%s count=%d active=%s ready=%s ov_handoff=%s sample=%s',
+                        getattr(state, 'handoff_id', None),
+                        dropped,
+                        self.__dict__.get('overlay_active', False),
+                        self.__dict__.get('_remote_overlay_ready', False),
+                        self.__dict__.get('_remote_overlay_handoff'),
+                        drop_sample,
+                    )
                 return
 
             # Canvas events bubble to the Toplevel binding with coordinates
             # relative to their original widget. The renderer fits to Canvas.
             canvas = self.remote_view.canvas
-            if hasattr(event, 'x_root') and hasattr(event, 'y_root'):
-                x = event.x_root - canvas.winfo_rootx()
-                y = event.y_root - canvas.winfo_rooty()
+            try:
+                canvas_root = (canvas.winfo_rootx(), canvas.winfo_rooty())
+            except Exception:
+                canvas_root = (0, 0)
+            try:
+                canvas_wh = (canvas.winfo_width(), canvas.winfo_height())
+            except Exception:
+                canvas_wh = None
+            has_root = hasattr(event, 'x_root') and hasattr(event, 'y_root')
+            if has_root:
+                x = event.x_root - canvas_root[0]
+                y = event.y_root - canvas_root[1]
             else:
                 x, y = event.x, event.y
             dx, dy = x - self.last_x, y - self.last_y
@@ -2787,6 +2986,8 @@ class ConduitGUI(ctk.CTk):
                             saved_proj,
                         )
 
+            seq = self.__dict__.get('_diag_motion_seq', 0) + 1
+            self._diag_motion_seq = seq
             target_rect, proj, _ = self._get_remote_geometry_and_projection()
             if target_rect is not None and proj is not None:
                 dest_x, dest_y, fitted_w, fitted_h = proj
@@ -2800,9 +3001,48 @@ class ConduitGUI(ctk.CTk):
                 client_x = max(target_rect.left, min(target_rect.right - 1, client_x))
                 client_y = max(target_rect.top, min(target_rect.bottom - 1, client_y))
 
+                near_edge = (
+                    (x - dest_x) <= 10
+                    or (dest_x + fitted_w - 1 - x) <= 10
+                    or (y - dest_y) <= 10
+                    or (dest_y + fitted_h - 1 - y) <= 10
+                )
+                if seq <= 25 or abs(dx) > 40 or abs(dy) > 40 or near_edge or seq % 25 == 0:
+                    logger.info(
+                        '[diag][motion] handoff=%s seq=%d ev=(%s,%s) root=(%s,%s) '
+                        'canvas_root=%s canvas_wh=%s vp=(%s,%s) delta=(%s,%s) proj=%s -> client=(%s,%s) win_cursor=%s',
+                        state.handoff_id,
+                        seq,
+                        getattr(event, 'x', None),
+                        getattr(event, 'y', None),
+                        getattr(event, 'x_root', None),
+                        getattr(event, 'y_root', None),
+                        canvas_root,
+                        canvas_wh,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        proj,
+                        client_x,
+                        client_y,
+                        win32_cursor_pos(),
+                    )
                 if self.server:
                     self.server.on_mouse_position(client_x, client_y)
             elif dx != 0 or dy != 0:
+                if seq <= 25 or abs(dx) > 40 or abs(dy) > 40 or seq % 25 == 0:
+                    logger.info(
+                        '[diag][motion] handoff=%s seq=%d relative_fallback vp=(%s,%s) delta=(%s,%s) target_rect=%s proj=%s',
+                        state.handoff_id,
+                        seq,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        target_rect,
+                        proj,
+                    )
                 if self.server:
                     self.server.on_mouse_move(dx, dy)
             return
@@ -2867,7 +3107,15 @@ class ConduitGUI(ctk.CTk):
         # If the user opens the Snipping Tool (Win+Shift+S) or Alt-Tabs natively,
         # the overlay loses focus. We MUST return the cursor to the Server automatically.
         if self.overlay_active and self.server and self.server.control_connected:
-            if self.__dict__.get('remote_view') is not None:
+            remote_view = self.__dict__.get('remote_view')
+            logger.info(
+                "[diag][overlay] FocusOut overlay_active=%s remote_view=%s handoff=%s ready=%s",
+                self.overlay_active,
+                remote_view is not None,
+                self.__dict__.get('_remote_overlay_handoff'),
+                self.__dict__.get('_remote_overlay_ready'),
+            )
+            if remote_view is not None:
                 # Keyboard remains captured and forwarded while the GUI is hidden.
                 return
             logger.info("Overlay lost focus (e.g. Snipping Tool). Switching back to Server.")
@@ -2902,6 +3150,7 @@ def run_gui():
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
+    logger.info("[diag][env] %s", win32_dpi_context())
         
     ctk.set_appearance_mode("dark")
     app = ConduitGUI()

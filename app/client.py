@@ -5,6 +5,7 @@ import os
 import socket
 from pathlib import Path
 from app.network import NetworkClient
+from app.debug_log_exchange import DebugLogExchangeManager, win32_cursor_pos
 from app.trust import PeerTrustStore
 from app.file_transfer.transport import FileLaneClient
 from app.file_transfer.paste_coordinator import ClipboardOfferState, PasteCoordinator
@@ -134,8 +135,13 @@ class ConduitClient:
         self.control_connected = False
         self.data_connected = False
         self._disconnecting = False
+        self.debug_log_exchange = DebugLogExchangeManager(
+            role="client",
+            machine_id=self.machine_id,
+        )
         
         # Setup control network callbacks
+        self.control_network.register_callback('debug_log_exchange', self.on_debug_log_exchange)
         self.control_network.register_callback('layout_config', self.on_layout_config)
         self.control_network.register_callback('topology_apply', self.on_topology_apply)
         self.control_network.register_callback('topology_commit', self.on_topology_commit)
@@ -364,6 +370,9 @@ class ConduitClient:
             if success:
                 logger.info("[1/3] Control lane (port %d): CONNECTED", port)
                 self.control_connected = True
+                exchange = getattr(self, 'debug_log_exchange', None)
+                if exchange is not None:
+                    exchange.mark_session_start()
                 self._connect_deadline = threading.Timer(
                     self.lane_timeout, self._on_lane_binding_timeout
                 )
@@ -914,6 +923,46 @@ class ConduitClient:
                 ratio,
             )
         observed_position = self.input_handler.inject_position(*position)
+        self._diag_switch_handoff = handoff_id
+        self._diag_mouse_seq = 0
+        installed_edges = getattr(self.input_handler, 'client_topology_edge_regions', None) or ()
+        edge_summary = [
+            (
+                getattr(e, 'source_display_id', None),
+                getattr(e, 'source_side', None),
+                (e.source_rect.left, e.source_rect.top, e.source_rect.right, e.source_rect.bottom)
+                if getattr(e, 'source_rect', None) is not None else None,
+                getattr(e, 'destination_machine_id', None),
+                getattr(e, 'destination_side', None),
+            )
+            for e in installed_edges
+        ]
+        control_rect = getattr(self, '_remote_control_rect', None)
+        control_rect_tuple = (
+            (control_rect.left, control_rect.top, control_rect.right, control_rect.bottom)
+            if control_rect is not None else None
+        )
+        displays_summary = [
+            (
+                d.display_id,
+                (d.rect.left, d.rect.top, d.rect.right, d.rect.bottom),
+                getattr(d, 'dpi_percent', None),
+                getattr(d, 'primary', None),
+            )
+            for d in getattr(getattr(self, 'display_group', None), 'displays', ()) or ()
+        ]
+        logger.info(
+            "[diag][client-switch] handoff=%s edges=%s control_rect=%s "
+            "remote_viewport=%s speed_scale=(%.3f,%.3f) displays=%s win_cursor=%s",
+            handoff_id,
+            edge_summary,
+            control_rect_tuple,
+            viewport,
+            getattr(self, 'speed_scale_x', 1.0),
+            getattr(self, 'speed_scale_y', 1.0),
+            displays_summary,
+            win32_cursor_pos(),
+        )
         logger.info(
             "[cursor] Switch accepted display=%r side=%r "
             "target=%s observed=%s edge_count=%d",
@@ -958,19 +1007,46 @@ class ConduitClient:
         y = data.get('y')
         if x is None or y is None:
             return False
+        raw_xy = (x, y)
         rect = getattr(self, '_remote_control_rect', None)
         if rect is not None:
             x = max(rect.left, min(rect.right - 1, int(x)))
             y = max(rect.top, min(rect.bottom - 1, int(y)))
+        seq = self.__dict__.get('_diag_mouse_seq', 0) + 1
+        self._diag_mouse_seq = seq
+        near_edge = (
+            rect is not None
+            and (
+                x - rect.left <= 8
+                or (rect.right - 1) - x <= 8
+                or y - rect.top <= 8
+                or (rect.bottom - 1) - y <= 8
+            )
+        )
         self.input_handler.inject_position(x, y)
+        if seq <= 25 or near_edge or seq % 25 == 0:
+            rect_tuple = (rect.left, rect.top, rect.right, rect.bottom) if rect is not None else None
+            logger.info(
+                "[diag][client-mouse-pos] handoff=%s seq=%d raw=%s clamped=(%s,%s) near_edge=%s rect=%s win_cursor=%s",
+                self.__dict__.get('_diag_switch_handoff'),
+                seq,
+                raw_xy,
+                x,
+                y,
+                near_edge,
+                rect_tuple,
+                win32_cursor_pos(),
+            )
         self.input_handler.check_edge_hit(x, y)
         return True
 
     def on_mouse_move(self, data):
         if not self.is_active:
             return False
-        dx = data.get('dx', 0) * self.speed_scale_x
-        dy = data.get('dy', 0) * self.speed_scale_y
+        raw_dx = data.get('dx', 0)
+        raw_dy = data.get('dy', 0)
+        dx = raw_dx * self.speed_scale_x
+        dy = raw_dy * self.speed_scale_y
         rect = getattr(self, '_remote_control_rect', None)
         if rect is not None:
             remainder_x, remainder_y = getattr(self, '_remote_move_remainder', (0.0, 0.0))
@@ -980,7 +1056,20 @@ class ConduitClient:
             x, y = self.input_handler.mouse.position
             dx = max(rect.left, min(rect.right - 1, x + dx)) - x
             dy = max(rect.top, min(rect.bottom - 1, y + dy)) - y
+        seq = self.__dict__.get('_diag_mouse_seq', 0) + 1
+        self._diag_mouse_seq = seq
         self.input_handler.inject_move(dx, dy)
+        if seq <= 25 or seq % 25 == 0:
+            logger.info(
+                "[diag][client-mouse-move] handoff=%s seq=%d in=(%s,%s) scaled=(%s,%s) win_cursor=%s",
+                self.__dict__.get('_diag_switch_handoff'),
+                seq,
+                raw_dx,
+                raw_dy,
+                dx,
+                dy,
+                win32_cursor_pos(),
+            )
         return True
 
     def on_mouse_move_batch(self, data):
@@ -1077,6 +1166,21 @@ class ConduitClient:
                         "Ignoring return edge while the local paste destination is active."
                     )
                     return
+                logger.info(
+                    "[diag][client-edge-hit] handoff=%s seq=%s direction=%s ratio=%.4f region=%s win_cursor=%s",
+                    self.__dict__.get('_diag_switch_handoff'),
+                    self.__dict__.get('_diag_mouse_seq', 0),
+                    direction,
+                    ratio,
+                    (
+                        getattr(region, 'source_display_id', None),
+                        getattr(region, 'source_side', None),
+                        getattr(region, 'destination_machine_id', None),
+                        getattr(region, 'destination_display_id', None),
+                        getattr(region, 'destination_side', None),
+                    ) if region is not None else None,
+                    win32_cursor_pos(),
+                )
                 logger.info(f"Hit {direction} edge. Sending switch_back to server.")
                 self.is_active = False
                 self._stop_cursor_fallback()
@@ -1481,3 +1585,38 @@ class ConduitClient:
                 sender.request_keyframe()
             except Exception as exc:
                 logger.debug("Failed to request keyframe on native sender: %s", exc)
+
+    # TEMPORARY DEBUG INSTRUMENTATION: remove after role-swap / cursor diagnosis
+    def on_debug_log_exchange(self, data):
+        exchange = getattr(self, "debug_log_exchange", None)
+        if exchange is None or not isinstance(data, dict):
+            return None
+        return exchange.handle_incoming(
+            data,
+            send_reply=lambda msg: self.control_network.send_message(msg),
+        )
+
+    def exchange_debug_logs_before_close(self, reason="client_disconnecting", timeout=2.5):
+        exchange = getattr(self, "debug_log_exchange", None)
+        control_network = getattr(self, "control_network", None)
+        if (
+            exchange is None
+            or control_network is None
+            or not getattr(self, "control_connected", False)
+        ):
+            return []
+        try:
+            can_wait = exchange.is_live_transport(control_network)
+            return exchange.initiate_exchange(
+                targets=[("server", control_network.send_message, can_wait)],
+                reason=reason,
+                timeout=timeout,
+            )
+        except Exception as error:
+            logger.warning(
+                "[diag][log-exchange] Client exchange failed reason=%s (%s)",
+                reason,
+                type(error).__name__,
+            )
+            return []
+
