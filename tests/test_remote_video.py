@@ -1,5 +1,6 @@
 import base64
 import importlib.util
+import time
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
@@ -220,3 +221,110 @@ class RemoteVideoTests(unittest.TestCase):
         self.assertTrue(receiver.stalled(
             29.8 + video.NATIVE_FRAME_TIMEOUT + video.JPEG_INITIAL_FRAME_TIMEOUT + 0.01
         ))
+
+    def test_jpeg_fallback_uses_initial_timeout_until_first_frame_then_frame_timeout(self):
+        from unittest.mock import patch
+        video = self.module()
+        receiver = self.receiver()
+        receiver.viewport = (128, 96)
+        receiver.viewport_hwnd = None
+        receiver.started_at = time.monotonic()
+        receiver.last_frame_at = 0.0
+        receiver._selection_started_at = receiver.started_at
+        receiver._jpeg_failures = 0
+        receiver._native_active = False
+        receiver._native_failed_selection = receiver.selection
+        receiver._native_receiver = None
+        receiver._native_stream_id = None
+        receiver._latest = None
+        receiver._expected = None
+        receiver._incoming = None
+        payload = BytesIO()
+        Image.new('RGB', (128, 96), '#114488').save(payload, 'JPEG')
+        encoded = base64.b64encode(payload.getvalue()).decode('ascii')
+
+        sent_requests = []
+
+        def fake_send(msg, session_id=None):
+            sent_requests.append(msg['request_id'])
+            idx = len(sent_requests)
+
+            def respond():
+                # First initial JPEG frame arrives after FRAME_TIMEOUT (0.08s)
+                # but before JPEG_INITIAL_REQUEST_TIMEOUT (0.20s).
+                # Second frame after last_frame_at > 0 also arrives at 0.08s and must
+                # time out under the tighter post-first-frame FRAME_TIMEOUT (0.04s).
+                time.sleep(0.08)
+                receiver.receive({
+                    'session_id': 'session',
+                    'peer_identity': 'client',
+                    'request_id': msg['request_id'],
+                    'handoff_id': 'handoff',
+                    'display_id': 'display',
+                    'width': 128,
+                    'height': 96,
+                    'cursor': [0.5, 0.5],
+                    'jpeg': encoded,
+                })
+
+            threading.Thread(target=respond, daemon=True).start()
+            return True
+
+        receiver.server.control_network = SimpleNamespace(send_message=fake_send)
+        receiver.server.input_router.topology = SimpleNamespace(version=1)
+
+        with patch.object(video, 'JPEG_INITIAL_REQUEST_TIMEOUT', 0.25), \
+                patch.object(video, 'FRAME_TIMEOUT', 0.04), \
+                patch.object(video, 'FRAME_INTERVAL', 0.01):
+            worker = threading.Thread(target=receiver._run_loop, daemon=True)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 1.5
+                frame = None
+                while frame is None and time.monotonic() < deadline:
+                    frame = receiver.take_frame()
+                    time.sleep(0.01)
+                self.assertIsNotNone(frame)
+                self.assertEqual(receiver._jpeg_failures, 0)
+                deadline = time.monotonic() + 1.5
+                while receiver.failed_selection is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(receiver.failed_selection, receiver.selection)
+            finally:
+                receiver.stop()
+                worker.join(1.0)
+
+    def test_diagnostic_warnings_logged_on_rejected_capture_and_mismatched_receive(self):
+        video = self.module()
+        receiver = self.receiver()
+        client = SimpleNamespace(
+            is_active=True,
+            data_network=SimpleNamespace(authenticated=True),
+            active_topology_config={
+                'destination_display_id': 'screen',
+                'handoff_id': 'handoff',
+                'topology_version': 2,
+            },
+        )
+        producer = video.ClientVideoCapture(client)
+        bad_request = dict(
+            display_id='other',
+            handoff_id='handoff',
+            topology_version=2,
+            request_id='req-1',
+            max_width=1920,
+            max_height=1080,
+        )
+        with self.assertLogs('app.remote_video', level='WARNING') as cap_logs:
+            self.assertFalse(producer.request(bad_request))
+        self.assertTrue(any('display_mismatch' in line for line in cap_logs.output))
+
+        with self.assertLogs('app.remote_video', level='WARNING') as rx_logs:
+            self.assertFalse(receiver.receive({
+                'session_id': 'wrong-session',
+                'peer_identity': 'client',
+                'request_id': 'request',
+                'handoff_id': 'handoff',
+                'display_id': 'display',
+            }))
+        self.assertTrue(any('session_id_mismatch' in line for line in rx_logs.output))

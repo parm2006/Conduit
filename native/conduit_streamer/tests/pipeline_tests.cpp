@@ -281,10 +281,28 @@ static void TestPresentedSurfaceLifetime() {
     CHECK(released == 2);
 }
 
+static void TestGapPreservesQueuedKeyframe() {
+    FrameQueue q;
+    EncodedFrame f;
+    CHECK(!q.Push(mk(1, true, 0), 0));
+    CHECK(!q.AwaitingKeyframe());
+    // Frame 3 arrives with a gap (frame 2 lost) before frame 1 is popped.
+    CHECK(q.Push(mk(3, false, 1000), 1000));
+    CHECK(q.AwaitingKeyframe());
+    CHECK(q.GetStats().gaps == 1);
+    CHECK(q.GetStats().dropped_loss == 1);
+    CHECK(q.TryPop(&f, 1000) && f.frame_id == 1 && f.keyframe);
+    // Subsequent P-frames remain gated until the next IDR arrives.
+    CHECK(!q.Push(mk(4, false, 2000), 2000));
+    CHECK(q.GetStats().dropped_awaiting_key == 1);
+    CHECK(q.Size() == 0);
+}
+
 int main() {
     TestInOrder();
     TestFirstPFrameRequestsKeyframe();
     TestGapRecovery();
+    TestGapPreservesQueuedKeyframe();
     TestKeyframeSupersedes();
     TestOverflowAndAgeAndStale();
     TestScheduler();

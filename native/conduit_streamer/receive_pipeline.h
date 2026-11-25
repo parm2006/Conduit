@@ -83,7 +83,11 @@ public:
         }
         if (gap) {
             ++stats_.gaps;
-            if (!awaiting_key_) { Flush(stats_.dropped_loss); awaiting_key_ = true; }
+            if (!awaiting_key_) {
+                ++stats_.dropped_loss;
+                awaiting_key_ = true;
+                return WantKey(now_us);
+            }
         }
         if (awaiting_key_) { ++stats_.dropped_awaiting_key; return WantKey(now_us); }
         if (!q_.empty() && TooOld(q_.front(), now_us)) {

@@ -7,6 +7,23 @@
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
 
+namespace {
+bool HasAnnexBIdrNal(const uint8_t* data, size_t size) {
+    if (!data || size < 4) return false;
+    for (size_t i = 0; i + 3 < size; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1 && (data[i + 3] & 0x1F) == 5) {
+                return true;
+            }
+            if (i + 4 < size && data[i + 2] == 0 && data[i + 3] == 1 && (data[i + 4] & 0x1F) == 5) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
 H264Encoder::H264Encoder()
     : m_width(0)
     , m_height(0)
@@ -366,7 +383,7 @@ bool H264Encoder::EncodeFrame(ID3D11Texture2D* pTexture, uint32_t frame_id, std:
 
                 UINT32 cleanPoint = 0;
                 outputData.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cleanPoint);
-                packet.is_keyframe = (cleanPoint != 0);
+                packet.is_keyframe = (cleanPoint != 0) || HasAnnexBIdrNal(packet.data.data(), packet.data.size());
 
                 if (m_recovering_output && !packet.is_keyframe) {
                     m_force_keyframe = true;

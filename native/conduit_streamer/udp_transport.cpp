@@ -1,5 +1,20 @@
 #include "udp_transport.h"
 #include "video_cursor_policy.h"
+#include "latency_trace.h"
+
+namespace {
+void PaceBurst(uint64_t start_us, uint16_t sent_frags, uint16_t total_fragments) {
+    if (total_fragments <= 8 || sent_frags >= total_fragments || (sent_frags % 4) != 0) {
+        return;
+    }
+    const uint64_t raw_span = static_cast<uint64_t>(total_fragments) * 50ULL;
+    const uint64_t target_span_us = raw_span < 8000ULL ? raw_span : 8000ULL;
+    const uint64_t target_us = start_us + (static_cast<uint64_t>(sent_frags) * target_span_us) / total_fragments;
+    while (conduit::QpcNowUs() < target_us) {
+        SwitchToThread();
+    }
+}
+} // namespace
 
 // ----------------------------------------------------------------------------
 // UdpSender
@@ -78,6 +93,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
     const uint16_t total_fragments = static_cast<uint16_t>((total_size + chunk_size - 1) / chunk_size);
 
     std::vector<uint8_t> buffer(sizeof(PacketHeader) + chunk_size + STREAMER_GCM_TAG_LEN);
+    const uint64_t send_start_us = (total_fragments > 8) ? conduit::QpcNowUs() : 0;
 
     for (uint16_t frag = 0; frag < total_fragments; ++frag) {
         const size_t offset = frag * chunk_size;
@@ -128,6 +144,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
         if (sent <= 0) {
             return false;
         }
+        PaceBurst(send_start_us, static_cast<uint16_t>(frag + 1), total_fragments);
     }
 
     return true;
@@ -289,5 +306,6 @@ std::string UdpReceiver::GetStats() const {
     return "udp_packets=" + std::to_string(m_packets.load()) +
         " authenticated=" + std::to_string(m_authenticated.load()) +
         " auth_rejected=" + std::to_string(m_auth_rejected.load()) +
-        " replay_rejected=" + std::to_string(m_replay_rejected.load()) + "\n";
+        " replay_rejected=" + std::to_string(m_replay_rejected.load()) + "\n" +
+        m_assembler.GetStats();
 }

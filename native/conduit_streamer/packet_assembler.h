@@ -6,6 +6,7 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <stdint.h>
 
 struct AssembledFrame {
@@ -30,6 +31,7 @@ public:
     void Initialize(FrameReadyCallback on_frame, KeyframeNeededCallback on_keyframe_needed);
     void IngestFragment(const PacketHeader& header, const uint8_t* payload, size_t payload_len);
     void Reset();
+    std::string GetStats() const;
 
 private:
     struct PendingFrame {
@@ -46,11 +48,15 @@ private:
 
     FrameReadyCallback m_on_frame;
     KeyframeNeededCallback m_on_keyframe_needed;
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
 
     size_t m_pending_bytes = 0;
     uint32_t m_latest_completed_frame;
     uint32_t m_latest_completed_keyframe = 0;
+    uint64_t m_completed_frames = 0;
+    uint64_t m_completed_keyframes = 0;
+    uint64_t m_evicted_incomplete = 0;
+    uint64_t m_evicted_incomplete_keyframes = 0;
     std::map<uint32_t, PendingFrame> m_pending_frames;
 };
 

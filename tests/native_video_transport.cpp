@@ -149,12 +149,15 @@ static void Roundtrip() {
         transport.observed.Expect(count, frame);
     }
     // Exercise >64-fragment reordered IDR frame (256-packet sliding replay window).
-    const auto large_idr = LargeIdrFrame(static_cast<uint32_t>(++count), 100);
+    const auto large_idr = LargeIdrFrame(static_cast<uint32_t>(++count), 108);
     transport.ForwardReversed(transport.Capture(large_idr));
     Check(transport.observed.WaitFor(count, 2000), "large reordered IDR frame did not arrive");
     transport.observed.Expect(count, large_idr);
-    Check(transport.receiver.GetStats().find("replay_rejected=0") != std::string::npos,
+    const auto stats = transport.receiver.GetStats();
+    Check(stats.find("replay_rejected=0") != std::string::npos,
           "large reordered IDR triggered false replay rejection");
+    Check(stats.find("assembled_kf=4") != std::string::npos && stats.find("evicted_kf=0") != std::string::npos,
+          "unexpected assembler keyframe counters after large IDR roundtrip");
     std::puts("roundtrip: reordered fragmented payloads and cursor modes -1/0/1 passed");
 }
 

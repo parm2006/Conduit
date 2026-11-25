@@ -59,6 +59,16 @@ int main() {
     cursor_assembler.IngestFragment(header, &data, 1);
     if (delivered_count != 3 || delivered_mode != -1) return 13;
 
+    // Verify assembler completion & incomplete-eviction counters.
+    const std::string cursor_stats = cursor_assembler.GetStats();
+    if (cursor_stats.find("assembled=3") == std::string::npos ||
+        cursor_stats.find("assembled_kf=0") == std::string::npos ||
+        cursor_stats.find("evicted_incomplete=1") == std::string::npos ||
+        cursor_stats.find("evicted_kf=0") == std::string::npos) {
+        std::printf("unexpected cursor_assembler stats: %s", cursor_stats.c_str());
+        return 15;
+    }
+
     // An out-of-order P-frame completing first must NOT erase an in-flight IDR keyframe.
     std::vector<uint32_t> idr_order;
     PacketAssembler idr_assembler;
@@ -76,6 +86,14 @@ int main() {
     idr_hdr.fragment_index = 1;
     idr_assembler.IngestFragment(idr_hdr, &data, 1);
     if (idr_order.size() != 2 || idr_order[0] != 11 || idr_order[1] != 10) return 14;
+    const std::string idr_stats = idr_assembler.GetStats();
+    if (idr_stats.find("assembled=2") == std::string::npos ||
+        idr_stats.find("assembled_kf=1") == std::string::npos ||
+        idr_stats.find("evicted_incomplete=0") == std::string::npos ||
+        idr_stats.find("evicted_kf=0") == std::string::npos) {
+        std::printf("unexpected idr_assembler stats: %s", idr_stats.c_str());
+        return 16;
+    }
 
     std::puts("assembler callback, metadata consistency, and bounds passed");
     return 0;

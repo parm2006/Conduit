@@ -28,6 +28,7 @@ MAX_DIMENSION = 8192
 MAX_PIXELS = 34_000_000
 MAX_JPEG_BYTES = 12 * 1024 * 1024
 FRAME_TIMEOUT = 1.0
+JPEG_INITIAL_REQUEST_TIMEOUT = 2.0
 JPEG_INITIAL_FRAME_TIMEOUT = 2.5
 NATIVE_INITIAL_FRAME_TIMEOUT = 4.0
 NATIVE_FRAME_TIMEOUT = 3.5
@@ -53,19 +54,27 @@ def valid_size(width, height):
             and width * height <= MAX_PIXELS)
 
 
-def capture_authorized(client, request):
+def _capture_auth_mismatch_reason(client, request):
+    if not getattr(client, 'is_active', False):
+        return 'client_inactive'
+    if not isinstance(request.get('request_id'), str) or not 0 < len(request['request_id']) <= 64:
+        return 'invalid_request_id'
     active = getattr(client, 'active_topology_config', None) or {}
-    return bool(
-        getattr(client, 'is_active', False)
-        and isinstance(request.get('request_id'), str)
-        and 0 < len(request['request_id']) <= 64
-        and isinstance(request.get('handoff_id'), str) and request['handoff_id']
-        and request.get('handoff_id') == active.get('handoff_id')
-        and request.get('display_id') == active.get('destination_display_id')
-        and type(request.get('topology_version')) is int
-        and request['topology_version'] == active.get('topology_version')
-        and valid_size(request.get('max_width'), request.get('max_height'))
-    )
+    if not isinstance(request.get('handoff_id'), str) or not request['handoff_id']:
+        return 'missing_handoff_id'
+    if request.get('handoff_id') != active.get('handoff_id'):
+        return 'handoff_mismatch'
+    if request.get('display_id') != active.get('destination_display_id'):
+        return 'display_mismatch'
+    if type(request.get('topology_version')) is not int or request['topology_version'] != active.get('topology_version'):
+        return 'topology_version_mismatch'
+    if not valid_size(request.get('max_width'), request.get('max_height')):
+        return 'invalid_size'
+    return None
+
+
+def capture_authorized(client, request):
+    return _capture_auth_mismatch_reason(client, request) is None
 
 
 def decode_frame(frame):
@@ -102,10 +111,16 @@ class ClientVideoCapture:
 
     def request(self, request):
         client = self.client
-        if not capture_authorized(client, request):
+        mismatch = _capture_auth_mismatch_reason(client, request)
+        if mismatch is not None:
+            logger.warning('[remote-diag] Remote capture rejected (%s)', mismatch)
             return False
         lane = getattr(client, 'data_network', None)
         if lane is None or not lane.authenticated:
+            logger.warning(
+                '[remote-diag] Remote capture rejected (%s)',
+                'data_lane_missing' if lane is None else 'data_lane_unauthenticated',
+            )
             return False
         with self._lock:
             job = (dict(request), lane, self._generation)
@@ -136,6 +151,7 @@ class ClientVideoCapture:
             display = group.display(request['display_id'])
             rect = display.rect
             if not display.enabled or not valid_size(rect.right - rect.left, rect.bottom - rect.top):
+                logger.warning('[remote-diag] Remote capture skipped (display_disabled_or_invalid_rect)')
                 return
             capture = self.capture
             if capture is None:
@@ -148,20 +164,23 @@ class ClientVideoCapture:
             if width < image.width or height < image.height:
                 image = image.resize((width, height), Image.Resampling.LANCZOS)
             output = BytesIO()
-            image.save(output, 'JPEG', quality=95, subsampling=0)
+            image.save(output, 'JPEG', quality=85, subsampling=2)
             payload = output.getvalue()
             if len(payload) > MAX_JPEG_BYTES:
+                logger.warning('[remote-diag] Remote capture skipped (jpeg_too_large bytes=%d)', len(payload))
                 return
             if (generation != self._generation or self.client.data_network is not lane
                     or not capture_authorized(self.client, request)):
                 return
-            lane.send_message({
+            sent = lane.send_message({
                 'type': 'remote_video_frame', 'request_id': request['request_id'],
                 'handoff_id': request['handoff_id'], 'display_id': request['display_id'],
                 'width': image.width, 'height': image.height,
                 'cursor': list(cursor),
                 'jpeg': base64.b64encode(payload).decode('ascii'),
             })
+            if not sent:
+                logger.warning('[remote-diag] Remote capture send failed (request_id=%s)', request['request_id'][:8])
         except Exception as error:
             logger.warning('Remote capture failed (%s)', type(error).__name__)
 
@@ -401,22 +420,34 @@ class ServerVideoReceiver:
         return state if isinstance(state, RemoteClient) else None
 
     def receive(self, frame):
+        rejection = None
         with self._lock:
+            if self._stop.is_set():
+                return False
             expected = self._expected
-            if expected is None or self._stop.is_set():
-                return False
-            request_id, selection, _sent_at = expected
-            if (frame.get('session_id') != selection.session_id
-                    or frame.get('peer_identity') != selection.machine_id
-                    or frame.get('request_id') != request_id
-                    or frame.get('handoff_id') != selection.handoff_id
-                    or frame.get('display_id') != selection.display_id
-                    or self.current_selection() != selection):
-                return False
-            # Network callback stores at most one response; decoding is off-lane.
-            self._incoming = frame
-            self._wake.set()
-            return True
+            if expected is None:
+                rejection = 'unexpected_or_late_frame'
+            else:
+                request_id, selection, _sent_at = expected
+                if frame.get('session_id') != selection.session_id:
+                    rejection = 'session_id_mismatch'
+                elif frame.get('peer_identity') != selection.machine_id:
+                    rejection = 'peer_identity_mismatch'
+                elif frame.get('request_id') != request_id:
+                    rejection = 'request_id_mismatch'
+                elif frame.get('handoff_id') != selection.handoff_id:
+                    rejection = 'handoff_id_mismatch'
+                elif frame.get('display_id') != selection.display_id:
+                    rejection = 'display_id_mismatch'
+                elif self.current_selection() != selection:
+                    rejection = 'selection_changed'
+                else:
+                    # Network callback stores at most one response; decoding is off-lane.
+                    self._incoming = frame
+                    self._wake.set()
+                    return True
+        logger.warning('[remote-diag] Remote video frame rejected (%s)', rejection)
+        return False
 
     def take_frame(self):
         with self._lock:
@@ -551,6 +582,7 @@ class ServerVideoReceiver:
             request_id = uuid.uuid4().hex
             started = time.monotonic()
             with self._lock:
+                frame_timeout = FRAME_TIMEOUT if self.last_frame_at > 0.0 else JPEG_INITIAL_REQUEST_TIMEOUT
                 self._expected = (request_id, selection, started)
                 self._incoming = None
                 self._wake.clear()
@@ -565,7 +597,7 @@ class ServerVideoReceiver:
                     raise ValueError('video request failed')
                 # Wake frequently on ownership changes without waiting a full second.
                 while (not self._stop.is_set() and self.current_selection() == selection
-                       and time.monotonic() - started < FRAME_TIMEOUT):
+                       and time.monotonic() - started < frame_timeout):
                     if self._wake.wait(0.02):
                         break
                 with self._lock:
@@ -573,7 +605,7 @@ class ServerVideoReceiver:
                     self._expected = self._incoming = None
                 if self._stop.is_set() or self.current_selection() != selection:
                     continue
-                if frame is None or time.monotonic() - started >= FRAME_TIMEOUT:
+                if frame is None or time.monotonic() - started >= frame_timeout:
                     raise ValueError('video frame timed out')
                 image = decode_frame(frame)
                 x, y, width, height = fit_rect(self.viewport, image.size)
@@ -586,8 +618,9 @@ class ServerVideoReceiver:
                         self._jpeg_failures = 0
             except Exception as error:
                 self._jpeg_failures += 1
-                logger.warning('Remote video unavailable (%s, attempt=%d/%d)',
-                               type(error).__name__, self._jpeg_failures, MAX_CONSECUTIVE_JPEG_FAILURES)
+                logger.warning('Remote video unavailable (%s: %s, attempt=%d/%d, elapsed=%.2fs)',
+                               type(error).__name__, error, self._jpeg_failures, MAX_CONSECUTIVE_JPEG_FAILURES,
+                               time.monotonic() - started)
                 if self._jpeg_failures >= MAX_CONSECUTIVE_JPEG_FAILURES:
                     logger.warning(
                         '[remote-diag] JPEG fallback exhausted display=%s failures=%d',
