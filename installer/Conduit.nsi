@@ -37,15 +37,12 @@ Var FirewallConsentNoButton
 Var InstallComplete
 Var TransactionFilesWritten
 Var ExistingInstallState
-Var StartupCheckbox
-Var StartupEnabled
 Var StartupTaskName
 Var StartupTaskAttempted
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 Page custom FirewallConsentPage FirewallConsentLeave
-Page custom StartupPage StartupLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
@@ -60,7 +57,6 @@ Function .onInit
   StrCpy $InstallComplete "0"
   StrCpy $TransactionFilesWritten "0"
   StrCpy $ExistingInstallState "fresh"
-  StrCpy $StartupEnabled "0"
   StrCpy $StartupTaskAttempted "0"
   IfSilent silent_install interactive_install
 
@@ -272,28 +268,6 @@ Function FirewallConsentLeave
   ${EndIf}
 FunctionEnd
 
-Function StartupPage
-  nsDialogs::Create 1018
-  Pop $0
-  ${If} $0 == error
-    Abort
-  ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 50u \
-    "Setup approves administrator access once. Conduit shortcuts will then start it without repeated approval prompts. You can also start it automatically on this computer when your current Windows account signs in."
-  Pop $0
-  ${NSD_CreateCheckbox} 0 60u 100% 20u "Start Conduit when I sign in"
-  Pop $StartupCheckbox
-  ${NSD_SetState} $StartupCheckbox $StartupEnabled
-  ${NSD_CreateLabel} 0 95u 100% 40u \
-    "Quitting Conduit keeps it closed until you open it again (or sign in again with this option enabled). This setting does not change other computers."
-  Pop $0
-  nsDialogs::Show
-FunctionEnd
-
-Function StartupLeave
-  ${NSD_GetState} $StartupCheckbox $StartupEnabled
-FunctionEnd
-
 Function RollbackInstall
   ; The repair helper owns all firewall rollback before it returns failure.
   ; Before repair runs, this installer has not changed firewall state.
@@ -418,11 +392,7 @@ upgrade_ready:
   ; the final fallible step so no later installer failure can strand disabled
   ; conflict rules outside that exact-object transaction.
   StrCpy $StartupTaskAttempted "1"
-  ${If} $StartupEnabled == ${BST_CHECKED}
-    ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper enable' $0
-  ${Else}
-    ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper manual' $0
-  ${EndIf}
+  ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper setup' $0
   ${If} $0 != 0
     Call RollbackInstall
     MessageBox MB_ICONSTOP|MB_OK "Conduit could not configure automatic startup. Setup was rolled back."

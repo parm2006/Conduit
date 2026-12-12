@@ -298,8 +298,8 @@ class NsisInstallerContractTests(unittest.TestCase):
         self.assertIn('/Run /TN "$0"', launcher)
         self.assertIn('SetErrorLevel 3', launcher)
         self.assertNotIn('/Create', launcher)
-        # Both checkbox paths configure the task before either shortcut is made.
-        manual = self.script.index('--conduit-startup-helper manual')
+        # The shared setup dialog configures the task before either shortcut is made.
+        manual = self.script.index('--conduit-startup-helper setup')
         shortcuts = self.script.index('CreateShortCut "$SMPROGRAMS')
         self.assertLess(manual, shortcuts)
 

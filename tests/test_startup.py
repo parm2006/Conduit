@@ -74,6 +74,22 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(run_startup_helper(['enable', '--program', 'other.exe']), 2)
         scheduler.Connect.assert_not_called()
 
+    def test_wifi_check_only_launches_for_matching_connected_network(self):
+        from app.wifi_startup import encode
+        import base64
+        _, folder, _ = self.helper_context()
+        launcher, wifi = MagicMock(), MagicMock()
+        wifi.Definition.Data = base64.b64encode(encode(['Office'])).decode()
+        folder.GetTask.side_effect = [launcher, wifi] * 4
+        with patch('app.startup.task_is_owned', return_value=True), patch(
+                'app.wifi_startup.connected_ssids', side_effect=[[], [b'office'], OSError(), [b'Office']]):
+            for expected in (0, 0, 3):
+                self.assertEqual(run_startup_helper(['check']), expected)
+                launcher.Run.assert_not_called()
+            self.assertEqual(run_startup_helper(['check']), 0)
+        launcher.Run.assert_called_once_with(None)
+        folder.RegisterTaskDefinition.assert_not_called()
+
     def test_manual_task_has_no_automatic_trigger(self):
         def unexpected_trigger(kind):
             self.fail('Manual launch must not register an automatic trigger')

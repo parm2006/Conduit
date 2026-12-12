@@ -46,6 +46,19 @@ class UpdateNavigationTests(unittest.TestCase):
         panel.results.put((operation, result, error))
         panel._poll()
 
+    def test_settings_back_visits_categories_before_returning_to_role(self):
+        nav = self.navigation
+        nav.show()
+        for title in ('Startup', 'Browser handoff', 'Updates'):
+            nav.categories[title].invoke()
+            self.assertFalse(nav.menu.winfo_manager())
+            self.assertTrue(nav.sections[title].winfo_manager())
+            nav.back.invoke()
+            self.assertTrue(nav.menu.winfo_manager())
+            self.assertFalse(self.roles.grid_info())
+        nav.back.invoke()
+        self.assertTrue(self.roles.grid_info())
+
     def test_back_preserves_each_selected_role_and_existing_widgets(self):
         for role in ('Server (Host)', 'Client'):
             self.roles.set(role)
@@ -134,7 +147,7 @@ class UpdateNavigationTests(unittest.TestCase):
             ('error', False, '?', '#a0a0a0'),
         ):
             self.navigation._status_changed(state, available)
-            self.assertEqual(self.navigation.button.cget('text'), icon)
+            self.assertEqual(self.navigation.button.cget('text'), '⚙')
             self.assertEqual(self.navigation.button.cget('text_color'), color)
             self.assertEqual(bool(self.navigation.notification.place_info()), available)
         self.navigation.button.event_generate('<Enter>')
@@ -149,7 +162,7 @@ class UpdateNavigationTests(unittest.TestCase):
         with patch('app.update_panel.threading.Thread'):
             self.root.update()
         self.assertTrue(panel.busy)
-        self.assertEqual(self.navigation.button.cget('text'), '?')
+        self.assertEqual(self.navigation.button.cget('text'), '⚙')
 
 
 class MainWindowUpdateNavigationTests(unittest.TestCase):

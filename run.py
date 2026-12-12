@@ -43,7 +43,12 @@ def configure_runtime_logging(log_root=None):
 
 def main(argv=None, *, helper_runner=None, gui_runner=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments == ["--conduit-check-wifi"]:
+        from app.startup import run_startup_helper
+        return run_startup_helper(["check"])
     if arguments[:1] == ["--conduit-startup-helper"]:
+        if arguments[1:] not in (["manual"], ["enable"], ["setup"], ["remove"]):
+            return 2
         configure_runtime_logging()
         from app.startup import run_startup_helper
 

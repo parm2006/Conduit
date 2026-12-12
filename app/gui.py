@@ -609,7 +609,7 @@ class ConduitGUI(ctk.CTk):
         self.update_navigation = UpdateNavigation(
             self, self.tabview, on_close=self.on_close,
             on_available=lambda version: self._set_status(
-                f"Conduit {version} is available. Open Updates to download it.", "cyan", error_code=OK,
+                f"Conduit {version} is available. Open Settings → Updates to download it.", "cyan", error_code=OK,
             ),
         )
         self.update_panel = self.update_navigation.panel

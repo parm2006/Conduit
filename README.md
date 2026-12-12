@@ -34,7 +34,9 @@ Connection reload waits three seconds for Clients, restores accepted positions b
 3. **Connect Clients**: On client PCs, enter the Server IP, port, and password, then click **Connect** (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
 4. **Pair & Arrange**: Approve the pairing code on first connect, arrange the screens so edges touch, and select **Apply**.
 
-Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Setup also offers **Start Conduit when I sign in**, independently on each computer (off by default). Quitting Conduit keeps it closed until you launch it again or the next enabled sign-in; there is no restart watchdog. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
+Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Choose **Open on startup** in Setup or under **⚙ Settings → Startup** on each PC. It starts unchecked. **Always** opens Conduit at Windows sign-in, even offline. **Specific networks only** checks connected Wi-Fi at sign-in and after a successful Wi-Fi connection. Add up to 10 names with **+** or **Add current Wi-Fi**, then save. Names are case-sensitive and encrypted for the current Windows user. If Windows blocks Wi-Fi access, automatic matching is skipped.
+
+Manual launch works everywhere. Quitting keeps Conduit closed until the next matching connection or enabled sign-in. Switching networks does not close it. A matching name can open the app on public Wi-Fi and grants no extra firewall or pairing permissions. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
 
 Conduit runs elevated so remote mouse and keyboard input can reach elevated apps such as Windhawk. Opening the executable directly, including a portable copy, still requests administrator approval. When running from source with `run.bat`, use an administrator terminal for the same input access.
 
@@ -122,7 +124,7 @@ python -m venv venv
 
 ### Updates
 
-Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show an **Updates** tab. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
+Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show update status under **⚙ Settings → Updates**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
 
 Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
 
