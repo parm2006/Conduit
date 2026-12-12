@@ -52,28 +52,7 @@ Conduit supports bidirectional transfer of active Google Chrome tabs and windows
 
 ### 🔌 Chrome Extension Setup (Step-by-Step)
 
-Chrome requires loading the extension as an **unpacked folder** (not uploading the `.zip` file directly):
-
-#### Option A: From Release Download
-1. Download **`ConduitBrowserHandoff-v7.3.0.zip`** from the [Releases page](https://github.com/parm2006/Conduit/releases/latest).
-2. Right-click the `.zip` file and select **Extract All...** to extract it into a folder (e.g., `Downloads\ConduitBrowserHandoff-v7.3.0`).
-3. In Google Chrome, go to:
-   ```text
-   chrome://extensions
-   ```
-4. Turn **ON** the **Developer mode** toggle in the top-right corner.
-5. Click the **Load unpacked** button in the top-left toolbar.
-6. In the folder picker dialog, select the extracted folder (the directory containing `manifest.json`) and click **Select Folder**.
-
-#### Option B: From Git Repository / Source
-1. In `chrome://extensions` with **Developer mode ON**, click **Load unpacked**.
-2. Select the repository folder path:
-   ```text
-   build\browser-handoff-extension
-   ```
-   *(This folder is built automatically by `scripts\build_browser_extension.ps1` or `run.bat`).*
-
-Once loaded, the extension connects automatically to Conduit's local native messaging host (`com.conduit.browser_handoff`). When Conduit starts, the extension icon indicates a connected state.
+Follow the **[Chrome handoff setup guide](docs/chrome-handoff.md)** on both PCs. The preview requires an unpacked Chrome extension and a local helper registered for that extension ID. The Windows installer alone does not complete setup. Ordinary mouse and keyboard sharing works without the extension.
 
 ---
 
