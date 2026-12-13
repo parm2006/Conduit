@@ -1,6 +1,7 @@
 """GitHub release discovery and verified NSIS installer downloads."""
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -132,7 +133,7 @@ def download_update(update, directory=None, *, fetch=fetch_url):
                     raise ValueError('Installer exceeds expected size')
                 digest.update(chunk)
                 output.write(chunk)
-        if size != update.size or digest.hexdigest() != digests[0]:
+        if size != update.size or not hmac.compare_digest(digest.hexdigest(), digests[0]):
             raise ValueError('Installer verification failed')
         destination = stage / update.filename
         partial.replace(destination)
@@ -146,7 +147,7 @@ def download_update(update, directory=None, *, fetch=fetch_url):
 def verified_installer(download):
     with download.path.open('rb') as installer:
         digest = hashlib.file_digest(installer, 'sha256').hexdigest()
-    if download.path.stat().st_size != download.size or digest != download.sha256:
+    if download.path.stat().st_size != download.size or not hmac.compare_digest(digest, download.sha256):
         raise ValueError('Downloaded installer changed; download it again')
     return download.path
 
@@ -226,7 +227,7 @@ def stage_installer(download):
                     win32file.WriteFile(handle, chunk)
         finally:
             handle.Close()
-        if size != download.size or digest.hexdigest() != download.sha256:
+        if size != download.size or not hmac.compare_digest(digest.hexdigest(), download.sha256):
             raise ValueError('Installer changed during staging')
         verified_installer(Download(destination, download.sha256, download.size))
         return destination

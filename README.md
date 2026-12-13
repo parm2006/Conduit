@@ -1,10 +1,8 @@
-# Conduit 7.3.2-beta.3
+# Conduit 7.3.2
 
 A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard item, on-paste file relay, low-latency native hardware video streaming, and cross-machine browser window handoff across one Server and up to two Clients on the same local network.
 
 [![Download Latest Release](https://img.shields.io/github/v/release/parm2006/Conduit?label=Download%20Latest%20Release)](https://github.com/parm2006/Conduit/releases/latest)
-
-For preview testing, install [7.3.2-beta.1](https://github.com/parm2006/Conduit/releases/tag/v7.3.2-beta.1) on each computer. The latest stable release remains available through the download link above.
 
 ---
 
@@ -119,7 +117,7 @@ Open **⚙ Settings → IP addresses** to see this PC’s IPv4 address when idle
 
 The Settings gear stays neutral. Its dot is green when current, yellow for a pending update, red for a release whose title starts with `[Critical]`, and gray when the status is unknown.
 
-Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
+Starting with **7.3.2**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes.
 
 Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
 

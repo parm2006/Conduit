@@ -40,6 +40,60 @@ def task_is_owned(task, executable, arguments=''):
 
 
 WIFI_PREFIX = TASK_PREFIX + 'WiFi-'
+CONDUIT_RUNNING_MUTEX = 'Local\\ConduitAppRunning'
+_MUTEX_SYNCHRONIZE = 0x00100000
+_ERROR_ACCESS_DENIED = 5
+
+
+def _running_mutex_api():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return ctypes, kernel32
+
+
+def acquire_running_marker():
+    """Hold a session-scoped named mutex while Conduit is open."""
+    if os.name != 'nt':
+        return None
+    try:
+        _ctypes, kernel32 = _running_mutex_api()
+        return kernel32.CreateMutexW(None, False, CONDUIT_RUNNING_MUTEX) or None
+    except Exception:
+        return None
+
+
+def release_running_marker(handle):
+    if not handle or os.name != 'nt':
+        return
+    try:
+        _ctypes, kernel32 = _running_mutex_api()
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def is_conduit_running():
+    """Return True if a Conduit GUI instance currently holds the session mutex."""
+    if os.name != 'nt':
+        return False
+    try:
+        ctypes, kernel32 = _running_mutex_api()
+        ctypes.set_last_error(0)
+        handle = kernel32.OpenMutexW(_MUTEX_SYNCHRONIZE, False, CONDUIT_RUNNING_MUTEX)
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    except Exception:
+        return False
 
 
 def _find(folder, name, executable, arguments=''):
@@ -126,7 +180,12 @@ def _manage_tasks(arguments, executable, networks, *, require_existing=False):
                 return 'wifi', read_names(wifi)
             return ('enable' if existing is not None and existing.Definition.Triggers.Count else 'manual'), []
         if arguments == ['check']:
-            if wifi is not None and existing is not None and matches(read_names(wifi), connected_ssids()):
+            if (
+                wifi is not None
+                and existing is not None
+                and not is_conduit_running()
+                and matches(read_names(wifi), connected_ssids())
+            ):
                 existing.Run(None)
             return 0
         installing = arguments == ['setup']

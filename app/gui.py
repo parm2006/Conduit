@@ -62,6 +62,7 @@ from app.windows_displays import (
 )
 from app.machine_identity import windows_machine_id
 from app.session import CandidateDecision, PENDING_CLIENT_COLOR
+from app.startup import acquire_running_marker, release_running_marker
 
 logger = logging.getLogger(__name__)
 
@@ -398,6 +399,10 @@ def enable_textbox_qol(widget):
 class ConduitGUI(ctk.CTk):
     def __init__(self):
         super().__init__()
+        try:
+            self._running_marker = acquire_running_marker()
+        except Exception:
+            self._running_marker = None
         
         icon_path = Path(__file__).parent / "assets" / "app_icon.ico"
         if icon_path.exists():
@@ -1308,6 +1313,7 @@ class ConduitGUI(ctk.CTk):
                 "Status: Client Connected!", "green", error_code=OK
             ),
         )
+        self.ensure_visible()
 
     def _on_server_display_inventory(self, source, data):
         if self.server is not source:
@@ -1458,6 +1464,7 @@ class ConduitGUI(ctk.CTk):
         pending = source.session_registry.pending_candidate()
         if pending is None or pending.session_id != candidate_id:
             return
+        self.ensure_visible()
         previous = self.__dict__.get("_replacement_dialog")
         if previous is not None:
             try:
@@ -1995,6 +2002,15 @@ class ConduitGUI(ctk.CTk):
             show_ip=show_ip,
         )
 
+    def _bring_window_to_front(self):
+        attributes = getattr(self, "attributes", None)
+        if callable(attributes):
+            try:
+                attributes("-topmost", True)
+                attributes("-topmost", False)
+            except Exception:
+                pass
+
     def set_daemon_mode(self, hidden):
         """Set window visibility to background daemon mode (hidden) or visible mode."""
         def _apply():
@@ -2002,9 +2018,10 @@ class ConduitGUI(ctk.CTk):
                 if hidden and self.state() != "withdrawn":
                     self.withdraw()
                     logger.info("[DAEMON] Conduit GUI hidden in background daemon mode.")
-                elif not hidden and self.state() == "withdrawn":
+                elif not hidden and self.state() in ("withdrawn", "iconic"):
                     self.deiconify()
                     self.lift()
+                    self._bring_window_to_front()
                     self.focus_force()
                     logger.info("[DAEMON] Conduit GUI unhidden from background daemon mode.")
             except Exception as error:
@@ -2056,9 +2073,10 @@ class ConduitGUI(ctk.CTk):
 
         def _show():
             try:
-                if self.state() == "withdrawn":
+                if self.state() in ("withdrawn", "iconic"):
                     self.deiconify()
                     self.lift()
+                    self._bring_window_to_front()
                     self.focus_force()
                     logger.info("[DAEMON] Conduit GUI restored to visibility.")
             except Exception as error:
@@ -2297,6 +2315,10 @@ class ConduitGUI(ctk.CTk):
         if self.client:
             client, self.client = self.client, None
             client.disconnect()
+        try:
+            release_running_marker(self.__dict__.pop("_running_marker", None))
+        except Exception:
+            pass
         self.destroy()
 
     def _init_overlay(self):

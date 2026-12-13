@@ -150,7 +150,6 @@ class DisplayChangeMonitor:
                     logger.error(
                         "Display change callback failed (%s)",
                         type(error).__name__,
-                        exc_info=True,
                     )
         finally:
             with self._lock:

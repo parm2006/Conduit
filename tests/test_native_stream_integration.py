@@ -397,5 +397,52 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             receiver.stop()
 
 
+    def test_stream_start_rejects_invalid_udp_port_and_mismatched_server_ip(self):
+        from app.client import ConduitClient
+
+        sock = SimpleNamespace(getpeername=lambda: ("192.168.1.10", 28903))
+        client = ConduitClient.__new__(ConduitClient)
+        client.is_active = True
+        client.control_network = SimpleNamespace(
+            authenticated=True,
+            sock=sock,
+            send_message=Mock(),
+        )
+        client._native_sender = None
+        client.display_group = None
+        valid_key = base64.b64encode(b"K" * 32).decode("ascii")
+
+        with patch("app.native_streamer.is_native_streaming_supported", return_value=True), patch(
+            "app.native_streamer.NativeStreamerSender"
+        ) as sender_cls:
+            for bad_port in (0, 70000, True):
+                client.control_network.send_message.reset_mock()
+                client.on_stream_start({
+                    "session_id": "session-1",
+                    "stream_id": "stream-1",
+                    "stream_key": valid_key,
+                    "udp_port": bad_port,
+                    "server_ip": "192.168.1.10",
+                    "display_id": "display-1",
+                })
+                args = client.control_network.send_message.call_args[0][0]
+                self.assertFalse(args["success"])
+                self.assertEqual(args["error"], "invalid udp_port")
+
+            client.control_network.send_message.reset_mock()
+            client.on_stream_start({
+                "session_id": "session-1",
+                "stream_id": "stream-2",
+                "stream_key": valid_key,
+                "udp_port": 28906,
+                "server_ip": "192.168.1.99",
+                "display_id": "display-1",
+            })
+            args = client.control_network.send_message.call_args[0][0]
+            self.assertFalse(args["success"])
+            self.assertEqual(args["error"], "stream target must match authenticated server")
+            sender_cls.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

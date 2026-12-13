@@ -1,6 +1,7 @@
 """Deadline-bound TLS control and clipboard lanes."""
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -846,7 +847,7 @@ class NetworkClient(NetworkNode):
                         if self.role == "control":
                             peer = self.trust_store.peer_id(host, port)
                             pinned = self.trust_store.load(peer)
-                            if pinned is not None and pinned != fingerprint:
+                            if pinned is not None and not hmac.compare_digest(pinned, fingerprint):
                                 raise PeerIdentityChanged("server identity changed; re-pair is required")
                             if pinned is None:
                                 self._set_phase(ConnectionPhase.AWAITING_APPROVAL)
@@ -865,7 +866,9 @@ class NetworkClient(NetworkNode):
                                 "windows_name": self.windows_name,
                             }
                         else:
-                            if not self.expected_fingerprint or fingerprint != self.expected_fingerprint:
+                            if not self.expected_fingerprint or not hmac.compare_digest(
+                                fingerprint, self.expected_fingerprint.lower()
+                            ):
                                 raise PeerIdentityChanged("secondary lane certificate does not match control")
                             request = {
                                 "type": "lane_auth",
@@ -952,10 +955,9 @@ class NetworkClient(NetworkNode):
                 report(True, None)
             except Exception as raw_error:
                 logger.error(
-                    "[%s-lane] Failed during phase %s: %s (%s)",
+                    "[%s-lane] Failed during phase %s (%s)",
                     self.role, getattr(self, 'phase', 'UNKNOWN'),
-                    type(raw_error).__name__, raw_error,
-                    exc_info=True,
+                    error_name(raw_error),
                 )
                 error = _actionable_connection_error(raw_error, self.role)
                 self.last_error = error

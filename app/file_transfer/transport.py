@@ -235,8 +235,8 @@ class FileLaneClient(_FileLane):
             logger.info("[file-lane] Client authenticated successfully")
         except Exception as error:
             logger.error(
-                "[file-lane] Connection to %s:%d failed (%s: %s)",
-                host, port, type(error).__name__, error, exc_info=True
+                "[file-lane] Connection failed (%s)",
+                error_name(error),
             )
             self._close(secure_sock if secure_sock is not None else raw_sock)
             raise
@@ -507,7 +507,7 @@ class FileLaneServer:
                 daemon=True,
             ).start()
         except Exception as error:
-            logger.error("[file-lane] Candidate from %s failed authentication (%s: %s)", address, type(error).__name__, error, exc_info=True)
+            logger.error("[file-lane] Candidate failed authentication (%s)", error_name(error))
             if secure_sock is not None:
                 self._close(secure_sock)
             else:

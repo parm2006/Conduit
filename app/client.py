@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 import logging
 import threading
 import os
@@ -439,7 +440,7 @@ class ConduitClient:
                 self._report_connect(True, None)
                 return True
             except Exception as error:
-                logger.error("Session finish failed: %s", error, exc_info=True)
+                logger.error("Session finish failed (%s)", error_name(error))
                 message = public_error_message(error, "secure session setup failed")
                 self.connect_error = message
                 self.clipboard.stop()
@@ -570,8 +571,8 @@ class ConduitClient:
                 self._connect_file_lane(data)
             except Exception as error:
                 logger.error(
-                    "[3/3] Secure file lane connection failed (%s: %s)",
-                    error_name(error), error, exc_info=True
+                    "[3/3] Secure file lane connection failed (%s)",
+                    error_name(error),
                 )
                 message = public_error_message(error, "secure file connection failed")
                 self.connect_error = message
@@ -1370,22 +1371,37 @@ class ConduitClient:
         try:
             if not isinstance(encoded_key, str):
                 raise ValueError("missing stream key")
-            stream_key = base64.b64decode(encoded_key)
+            stream_key = base64.b64decode(encoded_key, validate=True)
             if len(stream_key) != 32:
                 raise ValueError("stream key must be 32 bytes")
+            if isinstance(udp_port, bool) or type(udp_port) is not int or not (1 <= udp_port <= 65535):
+                raise ValueError("invalid udp_port")
+            if isinstance(fps, bool) or type(fps) is not int or not (1 <= fps <= 240):
+                raise ValueError("invalid fps")
+            if isinstance(bitrate_kbps, bool) or type(bitrate_kbps) is not int or not (500 <= bitrate_kbps <= 100000):
+                raise ValueError("invalid bitrate_kbps")
 
             display_index = self._get_display_index(display_id)
-            server_ip = data.get('server_ip')
-            if not server_ip:
-                if hasattr(self.control_network, 'sock') and self.control_network.sock:
-                    try:
-                        server_ip = self.control_network.sock.getpeername()[0]
-                    except Exception:
-                        pass
-            if not server_ip:
-                server_ip = getattr(self.control_network, 'host', None)
-            if not server_ip:
-                server_ip = getattr(self, 'host', '127.0.0.1')
+            peer_ip = None
+            sock = getattr(self.control_network, 'sock', None)
+            if sock is not None:
+                try:
+                    raw_peer = sock.getpeername()[0]
+                    peer_ip = ipaddress.IPv4Address(raw_peer).compressed
+                except Exception:
+                    peer_ip = None
+            server_ip = (
+                data.get('server_ip')
+                or peer_ip
+                or getattr(self.control_network, 'host', None)
+                or getattr(self, 'host', '127.0.0.1')
+            )
+            try:
+                server_ip = ipaddress.IPv4Address(str(server_ip).strip()).compressed
+            except (ipaddress.AddressValueError, ValueError) as exc:
+                raise ValueError("invalid server_ip") from exc
+            if peer_ip is not None and server_ip != peer_ip:
+                raise ValueError("stream target must match authenticated server")
 
             self._stop_native_sender()
 
@@ -1406,10 +1422,10 @@ class ConduitClient:
             started = sender.start(
                 display_index=display_index,
                 target_ip=server_ip,
-                target_port=int(udp_port),
+                target_port=udp_port,
                 session_key=stream_key,
-                fps=int(fps),
-                bitrate_kbps=int(bitrate_kbps),
+                fps=fps,
+                bitrate_kbps=bitrate_kbps,
             )
             if not started:
                 sender.destroy()
@@ -1426,13 +1442,13 @@ class ConduitClient:
             logger.info("Native streaming sender started on display %d -> %s:%d",
                         display_index, server_ip, udp_port)
         except Exception as exc:
-            logger.warning("Failed to start native streaming sender: %s", exc)
+            logger.warning("Failed to start native streaming sender (%s)", error_name(exc))
             self.control_network.send_message({
                 'type': 'stream_started',
                 'session_id': session_id,
                 'stream_id': stream_id,
                 'success': False,
-                'error': str(exc),
+                'error': str(exc) if isinstance(exc, ValueError) else error_name(exc),
             })
 
     def on_stream_stop(self, data):

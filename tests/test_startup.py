@@ -25,6 +25,7 @@ class StartupTests(unittest.TestCase):
         stack.enter_context(patch('win32com.client.Dispatch', return_value=scheduler))
         registry = stack.enter_context(patch('winreg.CreateKeyEx'))
         stack.enter_context(patch('winreg.SetValueEx'))
+        stack.enter_context(patch('app.startup.is_conduit_running', return_value=False))
         return scheduler, scheduler.GetFolder.return_value, registry
 
     def test_enable_and_manual_register_restricted_interactive_task(self):
@@ -106,6 +107,17 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(run_startup_helper(['check']), 0)
         launcher.Run.assert_called_once_with(None)
         folder.RegisterTaskDefinition.assert_not_called()
+
+    def test_wifi_check_skips_launch_when_conduit_is_already_running(self):
+        _, folder, _ = self.helper_context()
+        launcher, wifi = MagicMock(), MagicMock()
+        folder.GetTask.side_effect = [launcher, wifi]
+        with patch('app.startup.task_is_owned', return_value=True), patch(
+                'app.startup.is_conduit_running', return_value=True), patch(
+                'app.wifi_startup.connected_ssids') as ssids:
+            self.assertEqual(run_startup_helper(['check']), 0)
+        ssids.assert_not_called()
+        launcher.Run.assert_not_called()
 
     def test_manual_task_has_no_automatic_trigger(self):
         def unexpected_trigger(kind):

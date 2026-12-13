@@ -1,3 +1,4 @@
+import re
 import unittest
 from pathlib import Path
 
@@ -55,8 +56,10 @@ class SafeErrorTests(unittest.TestCase):
 
     def test_production_code_does_not_emit_exception_tracebacks(self):
         offenders = []
+        exc_info_pattern = re.compile(r"\bexc_info\s*=\s*True\b")
         for path in Path("app").rglob("*.py"):
-            if "logger.exception(" in path.read_text(encoding="utf-8"):
+            content = path.read_text(encoding="utf-8")
+            if "logger.exception(" in content or exc_info_pattern.search(content):
                 offenders.append(str(path))
 
         self.assertEqual(offenders, [])

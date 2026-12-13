@@ -1,6 +1,7 @@
 """Ephemeral authenticated-encryption staging for incoming file data."""
 
 import bisect
+import hmac
 import os
 import secrets
 import shutil
@@ -148,7 +149,7 @@ class StagedFile:
             if self._offset != self.expected_size:
                 self.abort()
                 raise IntegrityError("received size does not match the declared size")
-            if self._hash.hexdigest() != self.expected_digest:
+            if not hmac.compare_digest(self._hash.hexdigest(), self.expected_digest):
                 self.abort()
                 raise IntegrityError("received digest does not match the manifest")
             self._file.flush()
