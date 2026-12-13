@@ -271,7 +271,8 @@ class NativeStreamIntegrationTests(unittest.TestCase):
                 time.sleep(0.02)
 
             self.assertFalse(receiver.is_native_active())
-            self.assertEqual(receiver._native_failed_selection, self.selection)
+            self.assertGreater(receiver._fallback_sessions[self.selection.session_id], time.monotonic())
+            self.assertEqual(len([m for m in self.server_sent_messages if m.get("type") == "stream_start"]), 1)
             self.assertGreaterEqual(len(gdi_requests), 1)
         finally:
             receiver.stop()

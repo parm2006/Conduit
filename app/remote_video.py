@@ -34,6 +34,8 @@ FRAME_INTERVAL = 1 / 20
 KEYFRAME_RETRY_AFTER = .34
 NATIVE_FALLBACK_TIMEOUT = FRAME_TIMEOUT * .82
 FIRST_NATIVE_FRAME_TIMEOUT = .6
+NATIVE_RETRY_DELAY = 5.0
+NATIVE_RETRY_BACKOFF = 30.0
 
 
 def fit_rect(viewport, source):
@@ -256,7 +258,7 @@ class ServerVideoReceiver:
             except Exception as error:
                 logger.debug("Native receiver resize failed: %s", error)
 
-    def _start_native(self, selection):
+    def _start_native(self, selection, recovering=False):
         from app.native_streamer import (
             is_native_streaming_supported,
             NativeStreamerReceiver,
@@ -327,8 +329,8 @@ class ServerVideoReceiver:
                 'udp_port': self.stream_port,
                 'display_id': selection.display_id,
                 'stream_key': base64.b64encode(stream_key).decode('ascii'),
-                'fps': 60,
-                'bitrate_kbps': self.bitrate,
+                'fps': 30 if recovering else 60,
+                'bitrate_kbps': min(self.bitrate, 6000) if recovering else self.bitrate,
                 'client_cursor': self.client_cursor,
             }, session_id=selection.session_id)
             if not sent:
@@ -447,14 +449,15 @@ class ServerVideoReceiver:
         previous_size = None
         last_full = 0.0
         compact = False
+        retry_blocked = False
         while not self._stop.is_set():
             selection = self.current_selection()
             if selection != self.selection:
                 if self.selection is not None:
                     self._stop_native(self.selection.session_id)
                 previous_digest = None
-                compact = (selection is not None and
-                           self._fallback_sessions.get(selection.machine_id) == selection.session_id)
+                retry_blocked = False
+                compact = selection is not None and selection.session_id in self._fallback_sessions
                 self.show_client_cursor = False
                 if selection is not None:
                     prefs = UserPreferences()
@@ -471,20 +474,32 @@ class ServerVideoReceiver:
                 self._stop.wait(0.02)
                 continue
 
-            # Try native streaming if supported and not previously failed for this selection
+            # Keep the last JPEG on the canvas until a new native frame is presented.
+            # A silent UDP path gets another chance only on a later crossing.
+            retry_at = self._fallback_sessions.get(selection.session_id)
+            recovering = retry_at is not None
             if (self.viewport_hwnd is not None
                     and not self._compatibility
-                    and self._fallback_sessions.get(selection.machine_id) != selection.session_id
-                    and selection != self._native_failed_selection
+                    and not retry_blocked
+                    and self._native_failed_selection != selection
+                    and (not recovering or time.monotonic() >= retry_at)
                     and not self._native_active):
-                if self._start_native(selection):
+                self._native_failed_selection = None
+                if recovering:
+                    logger.info("Retrying H.264 at 30 fps, up to 6000 kbps")
+                    self.last_frame_at = 0.0
+                    self.started_at = time.monotonic()
+                    previous_digest = None
+                if self._start_native(selection, recovering=recovering):
                     self.started_at = time.monotonic()
                 else:
                     self._native_failed_selection = selection
+                    if self.current_selection() != selection or self._stop.is_set():
+                        continue
 
             # While native streaming is active, monitor its liveness without pulling JPEG frames
+            last_native_count = 0
             if self._native_active:
-                last_native_count = 0
                 recovery_requested = False
 
                 while (not self._stop.is_set()
@@ -499,6 +514,10 @@ class ServerVideoReceiver:
                             recovery_requested = False
                             last_native_count = current_count
                             self.last_frame_at = time.monotonic()
+                            if recovering and self.last_frame_at - self.started_at >= 10:
+                                self._fallback_sessions.pop(selection.session_id, None)
+                                recovering = False
+                                logger.info("H.264 stable for 10 seconds after recovery")
 
                     elapsed = (time.monotonic() - self.last_frame_at
                                if self.last_frame_at > 0.0
@@ -524,10 +543,13 @@ class ServerVideoReceiver:
                     continue
 
             if self._native_failed_selection == selection:
-                # A new handoff ID must not retry a broken UDP path on every crossing.
-                if len(self._fallback_sessions) >= 16 and selection.machine_id not in self._fallback_sessions:
+                self._native_failed_selection = None
+                if len(self._fallback_sessions) >= 16 and selection.session_id not in self._fallback_sessions:
                     self._fallback_sessions.pop(next(iter(self._fallback_sessions)))
-                self._fallback_sessions[selection.machine_id] = selection.session_id
+                retry_blocked = recovering or not last_native_count
+                delay = NATIVE_RETRY_BACKOFF if retry_blocked else NATIVE_RETRY_DELAY
+                self._fallback_sessions[selection.session_id] = time.monotonic() + delay
+                compact = True
             # An asynchronous decoder error can also leave the sender alive.
             # Stop it before requesting JPEGs so the two paths never compete.
             if self._native_receiver is not None:
