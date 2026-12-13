@@ -1,4 +1,4 @@
-# Conduit 7.3.2-beta.1
+# Conduit 7.3.2-beta.2
 
 A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard item, on-paste file relay, low-latency native hardware video streaming, and cross-machine browser window handoff across one Server and up to two Clients on the same local network.
 

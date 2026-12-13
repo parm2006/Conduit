@@ -1,5 +1,17 @@
 # Changelog
 
+## [7.3.2-beta.2] - 2026-12-13
+
+### Added
+
+- BLAKE3 hashing for local digests and negotiated file-content verification (`blake3` preferred with `sha256` fallback for older peers), using memory-mapped source hashing with a Windows deny-write/delete handle.
+- Chrome handoff setup guide ([docs/chrome-handoff.md](docs/chrome-handoff.md)).
+
+### Fixed
+
+- Nonblocking 5-second background file manifest preparation, first-paste offer-race locking, disconnect cleanup, 15-second receiver read-stall timeout (`TransferStalledTimeout`), and nonblocking Tk transfer-status draining.
+- Native H.264 IDR UDP burst pacing (`PaceBurst`), out-of-order IDR preservation, Annex-B IDR fallback, encoder output recovery, cursor-in-frame policy metadata, and 150% DPI / safe entry-warp geometry.
+
 ## [7.3.2-beta.1] - 2026-11-22
 
 ### Added
