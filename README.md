@@ -133,6 +133,12 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 The build script removes old release outputs before compilation and produces `Conduit.exe`, the installer, and release assets. Pass `-DevelopmentBuild` for an unsigned development build before tagging.
 
+To validate, build, scan with Windows Defender CLI (`MpCmdRun.exe`), push, and publish a tagged release end-to-end from a Markdown notes file:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\publish_release.ps1 -NotesFile path\to\notes.md
+```
+Pass `-Prerelease` for prerelease versions (for example `7.3.3-beta.1`) or `-DryRun` to run all local builds and security checks without pushing or creating a GitHub release.
+
 ### Test the source branch
 
 Double-click `run.bat` to install the declared requirements and launch the GUI. It works from any current directory. For automated checks from a terminal:

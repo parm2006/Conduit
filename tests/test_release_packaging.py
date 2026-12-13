@@ -693,6 +693,86 @@ class ReleaseBuildScriptTests(unittest.TestCase):
         )
 
 
+class ReleasePublishScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.script_path = cls.root / "scripts" / "publish_release.ps1"
+        cls.script = cls.script_path.read_text(encoding="utf-8")
+        cls.lower = cls.script.casefold()
+
+    def test_publish_script_has_no_secrets_private_paths_or_shell_eval(self):
+        forbidden = (
+            "Invoke-Expression",
+            "C:\\Users\\",
+            "gho_",
+            "ghp_",
+            "Conduit-wizard-preview",
+        )
+        for marker in forbidden:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker.casefold(), self.lower)
+
+    def test_publish_script_enforces_security_gates_in_order(self):
+        ordered = (
+            "# Validate release notes path and contents",
+            "# Validate Prerelease flag matches version string",
+            "# Verify PyInstaller bootloader has Control Flow Guard (GuardCF = 0x4000)",
+            "# Build release binaries via build_release.ps1",
+            "# Package browser extension ZIP via build_browser_extension.ps1",
+            "# Run mandatory Windows Defender CLI scans on all binaries",
+            "# Validate RELEASE_MANIFEST.txt",
+            "# Cross-verify SHA256SUMS.txt against actual files on disk",
+            "# Push branch(es) and release tag to remote git repository",
+            "# Publish GitHub release via gh CLI",
+        )
+        positions = [self.lower.index(marker.casefold()) for marker in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("NotesFile", self.script)
+        self.assertIn("Prerelease", self.script)
+        self.assertIn("0x4000", self.script)
+        self.assertIn("build_release.ps1", self.script)
+        self.assertIn("build_browser_extension.ps1", self.script)
+        self.assertIn("MpCmdRun.exe", self.script)
+        self.assertIn("SHA256SUMS.txt", self.script)
+        self.assertIn("GitPushArgs", self.script)
+        self.assertIn("GhCreateArgs", self.script)
+
+    def test_publish_script_parses_cleanly_in_powershell(self):
+        command = (
+            "$errors = $null; $tokens = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{self.script_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+        )
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
+
+    def test_publish_script_fails_closed_when_notes_file_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing_notes = Path(directory) / "does-not-exist.md"
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(self.script_path),
+                    "-NotesFile",
+                    str(missing_notes),
+                    "-DryRun",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Release notes file was not found", result.stderr + result.stdout)
+
+
 class ReleaseDependencyLockTests(unittest.TestCase):
     def test_release_lock_covers_runtime_dependencies_and_notices(self):
         from packaging.requirements import Requirement
