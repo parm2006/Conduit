@@ -920,6 +920,14 @@ class FixedWindowConfigurationTests(unittest.TestCase):
         self.assertEqual(window.geometry_value, "400x650")
         self.assertEqual(window.resizable_value, (False, False))
 
+    def test_portable_video_test_has_a_distinct_title(self):
+        from unittest.mock import Mock
+        window = Mock()
+        with patch('app.gui.sys.frozen', True, create=True), patch(
+                'app.gui.sys.executable', 'Conduit-Keyboard-Video.exe'):
+            configure_main_window(window)
+        window.title.assert_called_once_with("Conduit · Keyboard + Video Test")
+
     def test_saved_role_selects_the_matching_tab_and_invalid_values_do_nothing(self):
         class Tabs:
             def __init__(self):

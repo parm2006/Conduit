@@ -2,6 +2,7 @@ import customtkinter as ctk
 from app.keyboard_navigation import install_keyboard_navigation
 import logging
 import socket
+import sys
 import threading
 from pathlib import Path
 from tkinter import messagebox
@@ -64,7 +65,10 @@ from app.session import CandidateDecision, PENDING_CLIENT_COLOR
 logger = logging.getLogger(__name__)
 
 def configure_main_window(window):
-    window.title(f"{PRODUCT_NAME} {PRODUCT_VERSION}")
+    if getattr(sys, "frozen", False) and Path(sys.executable).stem.casefold() == "conduit-keyboard-video":
+        window.title(f"{PRODUCT_NAME} · Keyboard + Video Test")
+    else:
+        window.title(f"{PRODUCT_NAME} {PRODUCT_VERSION}")
     window.geometry("400x650")
     window.resizable(False, False)
 
