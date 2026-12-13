@@ -45,6 +45,12 @@ def toast_view(status):
     elif status.phase is TransferPhase.FAILED:
         if status.error_code == "ExplorerStartTimeout":
             message = "Windows Explorer did not accept the paste."
+        elif status.error_code == 'ManifestPreparationTimeout':
+            message = 'File preparation timed out after 5 seconds'
+        elif status.error_code == 'UnsupportedHashAlgorithm':
+            message = 'The other computer uses an unsupported file hash.'
+        elif status.error_code == 'TransferStalledTimeout':
+            message = 'No file data arrived for 15 seconds.'
         else:
             message = "Conduit could not finish the network transfer."
         details = f"{_safe_file_label(status.label)} · {message}"

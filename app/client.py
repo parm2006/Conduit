@@ -189,7 +189,8 @@ class ConduitClient:
         self.file_paste_service = FilePasteService(
             self.control_network, self.file_receiver, self.file_publisher,
             TransferSender(self.file_network, controller=self.transfer_controller),
-            lambda: snapshot_selection(self.clipboard.read_file_selection()),
+            lambda hash_algorithm: snapshot_selection(self.clipboard.read_file_selection(),
+                                                       hash_algorithm=hash_algorithm),
         )
         self.clipboard_sender = LatestWinsSender(self._send_clipboard_snapshot)
         self.speed_scale_x = 1.0
@@ -227,6 +228,9 @@ class ConduitClient:
         return lock
 
     def on_disconnected(self, data):
+        cancellation = getattr(self, 'transfer_cancellation', None)
+        if cancellation is not None:
+            cancellation.disconnect()
         logger.info("Disconnected from Server.")
         monitor = getattr(self, "display_monitor", None)
         if monitor is not None:
@@ -512,6 +516,9 @@ class ConduitClient:
         )
 
     def disconnect(self, preserve_failure=False, error=None):
+        cancellation = getattr(self, 'transfer_cancellation', None)
+        if cancellation is not None:
+            cancellation.disconnect()
         observer = getattr(self, "browser_move_observer", None)
         if observer is not None:
             observer.stop()
@@ -1300,7 +1307,7 @@ class ConduitClient:
             return self.file_paste_service.request_paste()
 
     def on_file_manifest_request(self, data):
-        self.file_paste_service.on_manifest_request(data)
+        self.file_paste_service.queue_manifest_request(data)
 
     def on_file_manifest_response(self, data):
         self.file_paste_service.on_manifest_response(data)

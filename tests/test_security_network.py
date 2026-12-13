@@ -257,6 +257,9 @@ class SecureControlConnectionTests(unittest.TestCase):
         good, good_result = self.connect()
         try:
             self.assertEqual(good_result, (True, None))
+            deadline = time.monotonic() + 1.0
+            while not self.server.connected and time.monotonic() < deadline:
+                time.sleep(0.005)
             self.assertTrue(self.server.connected)
 
             bad, bad_result = self.connect(password="wrong")

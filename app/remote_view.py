@@ -116,10 +116,12 @@ class RemoteView:
 
     def _show_native(self, visible):
         if visible != self._native_visible:
-            if visible:
-                self.native_surface.lift(self.canvas)
-            else:
-                self.native_surface.lower(self.canvas)
+            native_surface = getattr(self, 'native_surface', None)
+            if native_surface is not None:
+                if visible:
+                    native_surface.lift(self.canvas)
+                else:
+                    native_surface.lower(self.canvas)
             self._native_visible = visible
 
     def _update(self):
@@ -140,7 +142,8 @@ class RemoteView:
                 self.canvas.delete('all')
                 self._photo = None
                 self._cursor = None
-            if not self.gui.overlay_active:
+            if (not self.gui.overlay_active
+                    or self.gui.__dict__.get('_remote_overlay_handoff') != remote.handoff_id):
                 self.gui.show_overlay()
             if self.receiver.native_picture_ready(remote):
                 self._show_native(True)

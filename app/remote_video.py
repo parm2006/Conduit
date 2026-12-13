@@ -5,10 +5,11 @@ run on Tk's thread. Requests are bound to an acknowledged cursor handoff.
 """
 import base64
 import binascii
-import hashlib
+from app.hashing import new_hasher
 from io import BytesIO
 import logging
 import secrets
+import socket
 import threading
 import time
 import uuid
@@ -156,7 +157,7 @@ class ClientVideoCapture:
             # valid only against the last image this viewer already decoded.
             digest = None
             if 'previous_digest' in request:
-                digest = hashlib.sha256(image.tobytes()).hexdigest()
+                digest = new_hasher(image.tobytes()).hexdigest()
                 if (request.get('previous_digest') == digest
                         and generation == self._generation and self.client.data_network is lane
                         and capture_authorized(self.client, request)):
@@ -213,6 +214,7 @@ class ServerVideoReceiver:
         self._native_receiver = None
         self._native_active = False
         self._native_stream_id = None
+        self._native_cursor = False
         self._native_failed_selection = None
         self._fallback_sessions = {}
         self._compatibility = False
@@ -510,7 +512,9 @@ class ServerVideoReceiver:
                     if receiver is not None:
                         current_count = receiver.get_frame_count()
                         if current_count > last_native_count:
-                            self.show_client_cursor = self._native_cursor
+                            # Query on the receiver worker, never during Tk teardown.
+                            embedded = receiver.get_cursor_in_frame()
+                            self.show_client_cursor = self._native_cursor or embedded is True
                             recovery_requested = False
                             last_native_count = current_count
                             self.last_frame_at = time.monotonic()

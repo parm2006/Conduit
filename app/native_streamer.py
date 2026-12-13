@@ -8,6 +8,7 @@ from ctypes import wintypes
 import logging
 import os
 import sys
+from app.hashing import new_hasher
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,20 @@ def get_streamer_dll():
 
         dll.streamer_receiver_get_frame_count.restype = ctypes.c_uint64
         dll.streamer_receiver_get_frame_count.argtypes = [ctypes.c_void_p]
+        cursor_reader = getattr(dll, 'streamer_receiver_get_cursor_in_frame', None)
+        if cursor_reader is not None:
+            cursor_reader.restype = ctypes.c_int
+            cursor_reader.argtypes = [ctypes.c_void_p]
+        for name in ('streamer_sender_get_stats', 'streamer_receiver_get_stats'):
+            reader = getattr(dll, name, None)
+            if reader is not None:
+                reader.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+                reader.restype = ctypes.c_int
+        try:
+            with open(dll_path, 'rb') as binary:
+                logger.info('Video DLL BLAKE3=%s', new_hasher(binary.read()).hexdigest())
+        except OSError:
+            logger.debug('Video binary fingerprint unavailable')
 
         _DLL = dll
         return _DLL
@@ -145,7 +160,19 @@ def is_native_streaming_supported():
     return _HARDWARE_SUPPORTED
 
 
+def _native_stats(dll, name, handle):
+    reader = getattr(dll, name, None)
+    if not handle or reader is None:
+        return ''
+    buf = ctypes.create_string_buffer(4096)
+    reader(handle, buf, len(buf))
+    return buf.value.decode('ascii', 'replace')
+
+
 class NativeStreamerSender:
+    def get_stats(self):
+        return _native_stats(self._dll, 'streamer_sender_get_stats', self._handle)
+
     def __init__(self, on_event=None):
         self._dll = get_streamer_dll()
         if not self._dll:
@@ -205,6 +232,17 @@ class NativeStreamerSender:
 
 
 class NativeStreamerReceiver:
+    def get_stats(self):
+        return _native_stats(self._dll, 'streamer_receiver_get_stats', self._handle)
+
+    def get_cursor_in_frame(self):
+        reader = getattr(self._dll, 'streamer_receiver_get_cursor_in_frame', None)
+        if self._handle and reader is not None:
+            mode = reader(self._handle)
+            if mode in (0, 1):
+                return bool(mode)
+        return None
+
     def __init__(self, hwnd, on_event=None):
         self._dll = get_streamer_dll()
         if not self._dll:

@@ -1,12 +1,35 @@
 import importlib.util
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from app.client import ConduitClient
 from app.display_topology import NativeRect
 
 
 class RemoteViewLifecycleTests(unittest.TestCase):
+    def test_visible_viewer_refreshes_entry_after_remote_to_remote_handoff(self):
+        from app.input_router import RemoteClient
+        from app.remote_view import RemoteView
+
+        state = RemoteClient('session', 'client', 'second-display', (3, 200), 'new')
+        view = RemoteView.__new__(RemoteView)
+        view.server = SimpleNamespace(active_topology=None,
+                                      input_router=SimpleNamespace(state=state))
+        view.gui = SimpleNamespace(overlay_active=True, _remote_overlay_handoff='old',
+                                   show_overlay=Mock())
+        view.receiver = SimpleNamespace(stalled=lambda: False, native_picture_ready=lambda _: True,
+                                        show_client_cursor=False)
+        view._native_visible = True
+        view._pointer_style = 'arrow'
+        view.canvas = Mock()
+        view.native_surface = Mock()
+        view.map_window = Mock()
+        view._returning = False
+        view._shown_selection = None
+        with patch('win32gui.GetCursorPos', return_value=(3, 200)):
+            view._update()
+        view.gui.show_overlay.assert_called_once_with()
+
     def test_accepted_primary_change_updates_viewer_and_input_scale(self):
         from app.gui import ConduitGUI
         gui = ConduitGUI.__new__(ConduitGUI)
@@ -96,7 +119,7 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         view._cursor = None
         view.map_window = Mock()
         view.primary = NativeRect(0, 0, 320, 200)
-        view.gui = SimpleNamespace(overlay=root, overlay_active=True)
+        view.gui = SimpleNamespace(overlay=root, overlay_active=True, _remote_overlay_handoff='after-reload')
         remote = RemoteClient('session', 'client', 'display', (2, 3), 'after-reload')
         view._shown_selection = remote
         view.server = SimpleNamespace(input_router=SimpleNamespace(state=remote))
@@ -107,13 +130,29 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         root.update()
         view._update()
         root.update()
+        import sys
         self.assertTrue(view.canvas.find_withtag('video'))
-        x, y = root.winfo_rootx()+40, root.winfo_rooty()+40
-        self.assertIs(root.winfo_containing(x, y), view.canvas)
-        view.receiver.native_picture_ready.return_value = True
-        view._update()
-        root.update()
-        self.assertIs(root.winfo_containing(x, y), view.native_surface)
+        self.assertNotEqual(view.canvas.winfo_id(), view.native_surface.winfo_id())
+        if sys.platform == 'win32':
+            import win32gui
+            self.assertEqual(
+                win32gui.ChildWindowFromPoint(root.winfo_id(), (40, 40)),
+                view.canvas.winfo_id(),
+            )
+            view.receiver.native_picture_ready.return_value = True
+            view._update()
+            root.update()
+            self.assertEqual(
+                win32gui.ChildWindowFromPoint(root.winfo_id(), (40, 40)),
+                view.native_surface.winfo_id(),
+            )
+        else:
+            x, y = root.winfo_rootx()+40, root.winfo_rooty()+40
+            self.assertIs(root.winfo_containing(x, y), view.canvas)
+            view.receiver.native_picture_ready.return_value = True
+            view._update()
+            root.update()
+            self.assertIs(root.winfo_containing(x, y), view.native_surface)
 
     def test_remote_view_has_explicit_close(self):
         self.assertIsNotNone(importlib.util.find_spec('app.remote_view'))
