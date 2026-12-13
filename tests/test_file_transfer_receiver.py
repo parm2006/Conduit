@@ -751,6 +751,32 @@ class TransferReceiverTests(unittest.TestCase):
                 [content, content],
             )
 
+    def test_notify_waiting_for_explorer_updates_active_job_and_ignores_terminal(self):
+        content = b"waiting notice"
+        item = FileItem("wait.txt", ItemType.FILE, len(content), 1, hashlib.sha256(content).hexdigest())
+        manifest = Manifest.create([item])
+        with tempfile.TemporaryDirectory() as directory:
+            controller = TransferController()
+            receiver = TransferReceiver(Path(directory), controller=controller)
+            receiver.accept_manifest(manifest.to_wire())
+            controller.update(
+                manifest.job_id,
+                TransferPhase.PASTING,
+                "wait.txt",
+                4,
+                len(content),
+            )
+
+            self.assertTrue(receiver.notify_waiting_for_explorer(manifest.job_id))
+            self.assertEqual(
+                controller.status(manifest.job_id).phase,
+                TransferPhase.WAITING_FOR_EXPLORER,
+            )
+
+            receiver.cancel_job(manifest.job_id)
+            self.assertFalse(receiver.notify_waiting_for_explorer(manifest.job_id))
+            self.assertFalse(receiver.notify_waiting_for_explorer("0" * 32))
+
 
 if __name__ == "__main__":
     unittest.main()

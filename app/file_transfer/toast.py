@@ -158,9 +158,12 @@ def _progress_details(status):
 def _size(value):
     value = float(value)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
+        if unit == "B":
+            if value < 1000:
+                return f"{value:.0f} {unit}"
+        elif value < 999.95 or unit == "TB":
+            return f"{value:.1f} {unit}"
+        value /= 1000
 
 
 def _safe_file_label(value):

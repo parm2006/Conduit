@@ -645,6 +645,12 @@ class TransferReceiver:
             "Windows Explorer completed the file paste",
         ) or self.is_paste_terminal(job_id)
 
+    def notify_waiting_for_explorer(self, job_id):
+        if self.is_paste_terminal(job_id) or job_id not in self._jobs:
+            return False
+        self._update_paste(job_id, TransferPhase.WAITING_FOR_EXPLORER, 0, 0.0)
+        return True
+
     def _update_paste(self, job_id, phase, bytes_done, speed):
         if self.controller is None:
             return

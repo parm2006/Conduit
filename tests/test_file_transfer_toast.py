@@ -1,7 +1,7 @@
 import unittest
 
 from app.file_transfer.status import TransferPhase, TransferStatus
-from app.file_transfer.toast import TransferToast, toast_view
+from app.file_transfer.toast import TransferToast, _size, toast_view
 
 
 class TransferToastViewTests(unittest.TestCase):
@@ -169,6 +169,15 @@ class TransferToastViewTests(unittest.TestCase):
         self.assertEqual(view.title, "Network transfer")
         self.assertNotIn("x", view.title)
         self.assertLessEqual(len(view.details), 80)
+
+    def test_size_formatting_uses_base_1000_without_1000_rounding_artifacts(self):
+        self.assertEqual(_size(999), "999 B")
+        self.assertEqual(_size(1000), "1.0 KB")
+        self.assertEqual(_size(999_949), "999.9 KB")
+        self.assertEqual(_size(999_950), "1.0 MB")
+        self.assertEqual(_size(1_000_000_000), "1.0 GB")
+        self.assertEqual(_size(1_059_326_592), "1.1 GB")
+        self.assertEqual(_size(1_388_040_016), "1.4 GB")
 
 
 if __name__ == "__main__":

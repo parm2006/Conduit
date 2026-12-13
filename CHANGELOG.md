@@ -1,5 +1,14 @@
 # Changelog
 
+## [7.3.2-beta.3] - 2026-12-13
+
+### Fixed
+
+- Display file-transfer sizes in base-1000 decimal units (`KB`/`MB`/`GB`/`TB`) with clean rounding rollover at `999.95`.
+- Allow cursor screen-edge crossing while Windows Explorer is actively copying or displaying a file prompt, while still latching during paste injection and cancelled-directory cleanup.
+- Re-emit `"Waiting for Windows Explorer"` when a queued paste starts and when an Explorer file-collision prompt opens mid-copy.
+- Cancel stale queued file pastes (`StaleQueuedPaste`) after 2 seconds when the foreground window has changed so unrelated windows no longer receive late `Ctrl+V` injections.
+
 ## [7.3.2-beta.2] - 2026-12-13
 
 ### Added

@@ -1,5 +1,6 @@
 import logging
 import queue
+import sys
 import threading
 import time
 
@@ -18,6 +19,16 @@ from app.safe_errors import error_name
 
 
 logger = logging.getLogger(__name__)
+
+
+def _current_foreground_window():
+    try:
+        import win32gui
+
+        hwnd = win32gui.GetForegroundWindow()
+        return int(hwnd) if hwnd else None
+    except Exception:
+        return None
 
 
 def clipboard_owner_interface(owner):
@@ -113,6 +124,9 @@ class VirtualPastePublisher:
         session_factory=None,
         on_clipboard_change_begin=None,
         on_clipboard_change_end=None,
+        clock=time.monotonic,
+        stale_queue_timeout=2.0,
+        foreground_window_getter=None,
     ):
         self._queue = queue.Queue()
         self._thread = None
@@ -132,10 +146,19 @@ class VirtualPastePublisher:
         self._session_factory = session_factory or ExplorerPasteSession.capture
         self._on_clipboard_change_begin = on_clipboard_change_begin
         self._on_clipboard_change_end = on_clipboard_change_end
+        self._clock = clock
+        self._stale_queue_timeout = float(stale_queue_timeout)
+        if foreground_window_getter is not None:
+            self._foreground_window_getter = foreground_window_getter
+        elif session_factory is None and sys.platform == "win32":
+            self._foreground_window_getter = _current_foreground_window
+        else:
+            self._foreground_window_getter = None
         self._owner = None
         self._owner_lock = threading.Lock()
         self._idle = threading.Condition()
         self._pending = 0
+        self._allowing_edge_crossing = False
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
@@ -145,9 +168,11 @@ class VirtualPastePublisher:
 
     def publish_and_paste(self, manifest, receiver):
         self.start()
+        enqueued_at = self._clock()
+        foreground_hwnd = self._get_foreground_window()
         with self._idle:
             self._pending += 1
-        self._queue.put((manifest, receiver))
+        self._queue.put((manifest, receiver, enqueued_at, foreground_hwnd))
 
     def wait_until_idle(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -167,7 +192,19 @@ class VirtualPastePublisher:
     @property
     def has_pending_paste(self):
         with self._idle:
-            return bool(self._pending)
+            return bool(self._pending and not self._allowing_edge_crossing)
+
+    def _set_edge_crossing_allowed(self, allowed):
+        with self._idle:
+            self._allowing_edge_crossing = bool(allowed)
+
+    def _get_foreground_window(self):
+        if self._foreground_window_getter is None:
+            return None
+        try:
+            return self._foreground_window_getter()
+        except Exception:
+            return None
 
     def _worker(self):
         pythoncom.OleInitialize()
@@ -175,12 +212,18 @@ class VirtualPastePublisher:
         try:
             while True:
                 try:
-                    manifest, receiver = self._queue.get(timeout=0.01)
+                    manifest, receiver, enqueued_at, foreground_hwnd = self._queue.get(timeout=0.01)
                 except queue.Empty:
                     pythoncom.PumpWaitingMessages()
                     continue
                 try:
-                    self._process(manifest, receiver, keyboard)
+                    self._process(
+                        manifest,
+                        receiver,
+                        keyboard,
+                        enqueued_at=enqueued_at,
+                        foreground_hwnd=foreground_hwnd,
+                    )
                 except Exception as error:
                     if not receiver.is_paste_terminal(manifest.get("job_id")):
                         self._report_failure(
@@ -197,11 +240,33 @@ class VirtualPastePublisher:
         finally:
             pythoncom.CoUninitialize()
 
-    def _process(self, manifest, receiver, keyboard):
+    def _process(
+        self,
+        manifest,
+        receiver,
+        keyboard,
+        *,
+        enqueued_at=None,
+        foreground_hwnd=None,
+    ):
+        self._set_edge_crossing_allowed(False)
         job_id = manifest["job_id"]
         consumed = threading.Event()
         if receiver.is_paste_terminal(job_id):
             return False
+        if (
+            enqueued_at is not None
+            and foreground_hwnd is not None
+            and (self._clock() - enqueued_at) >= self._stale_queue_timeout
+        ):
+            current_hwnd = self._get_foreground_window()
+            if current_hwnd is not None and current_hwnd != foreground_hwnd:
+                logger.info(
+                    "Cancelling stale queued file paste after focus change (job=%s)",
+                    job_id,
+                )
+                receiver.cancel_job(job_id, "StaleQueuedPaste")
+                return False
         session = self._session_factory(manifest)
         previous_owner = self._capture()
 
@@ -222,6 +287,9 @@ class VirtualPastePublisher:
         terminal = False
         suppress_internal_sequence = False
         try:
+            notify = getattr(receiver, "notify_waiting_for_explorer", None)
+            if callable(notify):
+                notify(job_id)
             if self._on_clipboard_change_begin is not None:
                 self._on_clipboard_change_begin()
             owner = self._publish(file_set, on_performed_drop=performed_drop)
@@ -234,6 +302,7 @@ class VirtualPastePublisher:
                 logger.error("Could not inject file paste (%s)", error_name(error))
                 return False
 
+            self._set_edge_crossing_allowed(True)
             deadline = time.monotonic() + self.explorer_start_timeout
             while not consumed.is_set():
                 pythoncom.PumpWaitingMessages()
@@ -252,6 +321,7 @@ class VirtualPastePublisher:
             terminal = True
             return outcome is None or outcome.phase is TransferPhase.COMPLETED
         finally:
+            self._set_edge_crossing_allowed(False)
             outcome = self._terminal_outcome(receiver, job_id)
             if outcome is not None:
                 session.record_terminal(outcome.phase)
@@ -272,10 +342,18 @@ class VirtualPastePublisher:
 
     @classmethod
     def _wait_for_terminal(cls, job_id, receiver, session):
+        waiting_notified = False
         while not receiver.is_paste_terminal(job_id):
             pythoncom.PumpWaitingMessages()
             if session.observe():
                 receiver.cancel_job(job_id, "ExplorerCancelled")
+            elif session.decision_pending and not waiting_notified:
+                notify = getattr(receiver, "notify_waiting_for_explorer", None)
+                if callable(notify):
+                    notify(job_id)
+                waiting_notified = True
+            elif not session.decision_pending:
+                waiting_notified = False
             time.sleep(0.005)
         return cls._terminal_outcome(receiver, job_id)
 
