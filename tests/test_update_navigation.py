@@ -8,6 +8,34 @@ import customtkinter as ctk
 from app.update_navigation import UpdateNavigation
 
 
+class AddressTests(unittest.TestCase):
+    def test_active_slots_survive_disconnect_and_ip_change(self):
+        from app.ip_panel import live_addresses
+
+        sock = SimpleNamespace(getsockname=lambda: ('192.0.2.1', 28903))
+        session = SimpleNamespace(slot=2, peer_address='192.0.2.8', control_lane=SimpleNamespace(sock=sock))
+        sessions = [session]
+        registry = SimpleNamespace(ready_sessions=lambda: sessions)
+        app = SimpleNamespace(server=SimpleNamespace(session_registry=registry))
+        local = lambda: '192.0.2.4'
+        self.assertEqual(live_addresses(app, local), [('Server · This PC', '192.0.2.1'), ('Client 2', '192.0.2.8')])
+        session.peer_address = '192.0.2.9'
+        self.assertEqual(live_addresses(app, local)[1], ('Client 2', '192.0.2.9'))
+        sessions.clear()
+        self.assertEqual(live_addresses(app, local), [('Server · This PC', '192.0.2.4')])
+
+    def test_client_uses_live_socket_and_forgets_disconnected_server(self):
+        from app.ip_panel import live_addresses
+
+        sock = SimpleNamespace(getsockname=lambda: ('192.0.2.2', 50123), getpeername=lambda: ('192.0.2.1', 28903))
+        control = SimpleNamespace(sock=sock, session_info={'slot': 2})
+        app = SimpleNamespace(client=SimpleNamespace(_all_lanes_live=lambda: True, control_network=control))
+        local = lambda: '192.0.2.3'
+        self.assertEqual(live_addresses(app, local), [('Server', '192.0.2.1'), ('Client 2 · This PC', '192.0.2.2')])
+        control.sock = None
+        self.assertEqual(live_addresses(app, local), [('This PC · IPv4', '192.0.2.3')])
+
+
 class UpdateNavigationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -46,6 +74,71 @@ class UpdateNavigationTests(unittest.TestCase):
         panel.results.put((operation, result, error))
         panel._poll()
 
+    def test_settings_back_visits_categories_before_returning_to_role(self):
+        nav = self.navigation
+        nav.show()
+        self.assertNotIn('Updates', nav.categories)
+        self.assertIs(nav.panel.master, nav.menu)
+        self.assertEqual(nav.panel.cget('fg_color'), 'transparent')
+        self.assertEqual(nav.back.pack_info()['anchor'], 'e')
+        for title in ('Startup', 'IP addresses', 'Remote video', 'Browser handoff'):
+            nav.categories[title].invoke()
+            self.assertFalse(nav.menu.winfo_manager())
+            self.assertTrue(nav.sections[title].winfo_manager())
+            nav.back.invoke()
+            self.assertTrue(nav.menu.winfo_manager())
+            self.assertFalse(self.roles.grid_info())
+        nav.back.invoke()
+        self.assertTrue(self.roles.grid_info())
+
+    def test_video_options_persist_on_save(self):
+        import tempfile
+        from app.preferences import UserPreferences
+        panel = self.navigation.sections['Remote video']
+        with tempfile.TemporaryDirectory() as directory:
+            panel.preferences = UserPreferences(directory)
+            self.assertEqual(panel.preferences.video_options(), (False, 14000))
+            panel.pointer.set('Client cursor')
+            panel.quality.set('Detail')
+            panel.compatibility.select()
+            panel._save()
+            self.assertEqual(UserPreferences(directory).video_options(), (True, 22000))
+            self.assertTrue(UserPreferences(directory).video_compatibility())
+
+    def test_inline_updates_and_categories_fit_above_back(self):
+        nav = self.navigation
+        self.root.geometry('400x650')
+        self.root.deiconify()
+        try:
+            nav.show()
+            self.root.update_idletasks()
+            bottom = nav.panel.winfo_rooty() + nav.panel.winfo_height()
+            for category in nav.categories.values():
+                self.assertTrue(category.winfo_ismapped())
+                self.assertGreaterEqual(category.winfo_rooty(), bottom)
+                bottom = category.winfo_rooty() + category.winfo_height()
+            self.assertGreaterEqual(nav.back.winfo_rooty(), bottom)
+            self.assertGreater(nav.back.winfo_x(), nav.page.winfo_width() / 2)
+        finally:
+            self.root.withdraw()
+
+    @patch('app.startup_panel.installed_startup')
+    def test_edit_startup_without_running_setup(self, installed):
+        installed.side_effect = [('wifi', ['Office']), 0, ('manual', [])]
+        nav = self.navigation
+        nav.show()
+        nav.open_section('Startup')
+        panel = nav.active
+        self.assertEqual(panel.names, ['Office'])
+        self.assertTrue(panel.enabled.get())
+        panel.enabled.set(False)
+        panel.save.invoke()
+        installed.assert_called_with('manual', networks=['Office'])
+        nav.go_back()
+        nav.open_section('Startup')
+        self.assertFalse(panel.enabled.get())
+        self.assertEqual(panel.names, [])
+
     def test_back_preserves_each_selected_role_and_existing_widgets(self):
         for role in ('Server (Host)', 'Client'):
             self.roles.set(role)
@@ -72,7 +165,7 @@ class UpdateNavigationTests(unittest.TestCase):
         update = SimpleNamespace(version='99.0')
         self.deliver(update)
         self.assertIn('!', self.navigation.description.get())
-        self.assertEqual(self.navigation.button.cget('text_color'), '#f4cc58')
+        self.assertEqual(self.navigation.notification.cget('fg_color'), '#f4cc58')
         self.assertEqual(self.navigation.panel.action.cget('text'), 'Download update')
         self.deliver(error=OSError('offline'), operation='download')
         self.assertIn('!', self.navigation.description.get())
@@ -125,18 +218,24 @@ class UpdateNavigationTests(unittest.TestCase):
             self.root.withdraw()
 
 
+    def test_critical_release_changes_only_dot(self):
+        icon = self.navigation.button.cget('image')
+        self.deliver(SimpleNamespace(version='99.0', critical=True))
+        self.assertEqual(self.navigation.notification.cget('fg_color'), '#f05252')
+        self.assertIs(self.navigation.button.cget('image'), icon)
+
     def test_only_status_icon_with_requested_colors(self):
         for state, available, icon, color in (
             ('unknown', False, '?', '#a0a0a0'),
             ('checking', False, '?', '#a0a0a0'),
-            ('current', False, '✓', '#228b22'),
+            ('current', False, '✓', '#42ce76'),
             ('available', True, '!', '#f4cc58'),
             ('error', False, '?', '#a0a0a0'),
         ):
             self.navigation._status_changed(state, available)
-            self.assertEqual(self.navigation.button.cget('text'), icon)
-            self.assertEqual(self.navigation.button.cget('text_color'), color)
-            self.assertEqual(bool(self.navigation.notification.place_info()), available)
+            self.assertIsInstance(self.navigation.button.cget('image'), ctk.CTkImage)
+            self.assertEqual(self.navigation.notification.cget('fg_color'), color)
+            self.assertTrue(self.navigation.notification.place_info())
         self.navigation.button.event_generate('<Enter>')
         self.navigation.button.event_generate('<FocusIn>')
         self.root.update_idletasks()
@@ -149,7 +248,7 @@ class UpdateNavigationTests(unittest.TestCase):
         with patch('app.update_panel.threading.Thread'):
             self.root.update()
         self.assertTrue(panel.busy)
-        self.assertEqual(self.navigation.button.cget('text'), '?')
+        self.assertIsInstance(self.navigation.button.cget('image'), ctk.CTkImage)
 
 
 class MainWindowUpdateNavigationTests(unittest.TestCase):
@@ -169,7 +268,9 @@ class MainWindowUpdateNavigationTests(unittest.TestCase):
             for role in ('Server (Host)', 'Client'):
                 window.tabview.set(role)
                 window.update_navigation.show()
+                self.assertFalse(window.status_text.grid_info())
                 window.update_navigation.hide()
+                self.assertTrue(window.status_text.grid_info())
                 self.assertEqual(window.tabview.get(), role)
                 self.assertIs(window.server, server)
                 self.assertIs(window.client, client)

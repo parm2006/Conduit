@@ -2,7 +2,7 @@
 from PIL import Image
 
 
-def capture_monitor(rect):
+def capture_monitor(rect, *, draw_cursor=True):
     import win32con
     import win32gui
     import win32ui
@@ -25,7 +25,7 @@ def capture_monitor(rect):
             flags, cursor_handle, position = win32gui.GetCursorInfo()
         except Exception:
             flags, cursor_handle, position = 0, None, (rect.left, rect.top)
-        if flags & win32con.CURSOR_SHOWING:
+        if draw_cursor and flags & win32con.CURSOR_SHOWING:
             icon = win32gui.GetIconInfo(cursor_handle)
             try:
                 win32gui.DrawIconEx(memory.GetSafeHdc(),

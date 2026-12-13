@@ -23,6 +23,7 @@ class RemoteView:
         self._shown_selection = None
         self._cursor = None
         self._returning = False
+        self._pointer_style = None
         self._photo = None
         self.map_window = WindowsMapOverlay()
         overlay = gui.overlay
@@ -96,6 +97,13 @@ class RemoteView:
         threading.Thread(target=self.server._return_cursor_to_server,
                          name='remote-video-return', daemon=True).start()
 
+    def _set_pointer(self, client_cursor):
+        style = 'none' if client_cursor else 'arrow'
+        if style != self._pointer_style:
+            self.gui.overlay.config(cursor=style)
+            self.canvas.config(cursor=style)
+            self._pointer_style = style
+
     def _update(self):
         import win32gui
         topology = getattr(self.server, 'active_topology', None)
@@ -126,13 +134,15 @@ class RemoteView:
                             and all(type(v) in (int, float) and math.isfinite(v) for v in cursor)):
                         self._cursor = (self.primary.left + x + cursor[0] * image.width,
                                         self.primary.top + y + cursor[1] * image.height)
+            self._set_pointer(self.receiver.show_client_cursor)
             active = (remote.machine_id, remote.display_id)
-            cursor = self._cursor or win32gui.GetCursorPos()
+            cursor = (self._cursor if self.receiver.show_client_cursor else None) or win32gui.GetCursorPos()
         elif isinstance(state, Transitioning):
             return  # Keep the preceding image until ownership is acknowledged.
         else:
             self._returning = False
             self._shown_selection = None
+            self._set_pointer(False)
             if self.gui.overlay_active:
                 self.gui.hide_overlay()
             cursor = win32gui.GetCursorPos()

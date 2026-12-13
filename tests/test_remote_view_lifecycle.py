@@ -63,6 +63,20 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         self.assertEqual(positions[-1], (1919, 0))
         self.assertEqual(edge_checks[-1], (1919, 0))
 
+    def test_client_cursor_hides_only_viewer_pointer_until_return(self):
+        from app.remote_view import RemoteView
+        view = RemoteView.__new__(RemoteView)
+        view.gui = SimpleNamespace(overlay=Mock())
+        view.canvas = Mock()
+        view._pointer_style = None
+        view._set_pointer(True)
+        view._set_pointer(True)
+        view.canvas.config.assert_called_once_with(cursor='none')
+        view.gui.overlay.config.assert_called_once_with(cursor='none')
+        view._set_pointer(False)
+        view.canvas.config.assert_called_with(cursor='arrow')
+        view.gui.overlay.config.assert_called_with(cursor='arrow')
+
     def test_remote_view_has_explicit_close(self):
         self.assertIsNotNone(importlib.util.find_spec('app.remote_view'))
         from app.remote_view import RemoteView

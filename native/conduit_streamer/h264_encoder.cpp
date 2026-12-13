@@ -158,7 +158,7 @@ bool H264Encoder::SetupEncoder(uint32_t fps, uint32_t bitrate_kbps) {
         codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var);
 
         var.vt = VT_UI4;
-        var.ulVal = fps * 2; // Keyframe at least every 2 seconds
+        var.ulVal = fps; // One second of active video between recovery points.
         codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &var);
 
         var.vt = VT_UI4;

@@ -3,6 +3,7 @@ import gc
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 from PIL import Image
 
@@ -18,6 +19,12 @@ from test_security_full_session import FakeProtector, connect_network
 
 class VideoTransportTests(unittest.TestCase):
     def test_frames_cross_paired_tls_and_stop_when_control_returns_local(self):
+        self._exercise_transport(False)
+
+    def test_native_ack_without_pixels_recovers_over_paired_tls(self):
+        self._exercise_transport(True)
+
+    def _exercise_transport(self, silent_native):
         gc.collect()
         with tempfile.TemporaryDirectory() as root:
             identity = IdentityStore(root + '/identity', legacy_root=False, protector=FakeProtector()).load_or_create()
@@ -52,10 +59,24 @@ class VideoTransportTests(unittest.TestCase):
                 router = SimpleNamespace(state=RemoteClient(session['session_id'], 'client', 'screen', (3, 20), 'acknowledged'),
                                          topology=SimpleNamespace(version=1))
                 server = SimpleNamespace(input_router=router, data_network=data, control_network=control)
-                receiver = ServerVideoReceiver(server, (128, 96))
+                attempts = []
+                if silent_native:
+                    def acknowledge(message):
+                        attempts.append(message['stream_id'])
+                        peer_control.send_message(dict(type='stream_started', success=True,
+                                                       stream_id=message['stream_id']))
+                    peer_control.register_callback('stream_start', acknowledge)
+                    native = self.enterContext(patch('app.native_streamer.NativeStreamerReceiver'))
+                    native.return_value.get_frame_count.return_value = 0
+                    self.enterContext(patch('app.native_streamer.is_native_streaming_supported', return_value=True))
+                    self.enterContext(patch('app.preferences.UserPreferences.video_compatibility', return_value=False))
+                receiver = ServerVideoReceiver(server, (128, 96), viewport_hwnd=1 if silent_native else None)
                 frame = None
                 deadline = time.monotonic() + 3
                 while frame is None and time.monotonic() < deadline:
+                    self.assertFalse(receiver.stalled())
+                    if receiver.is_native_active():
+                        self.assertEqual(receiver.last_frame_at, 0)
                     frame = receiver.take_frame()
                     time.sleep(.01)
                 self.assertIsNotNone(frame)
@@ -63,6 +84,20 @@ class VideoTransportTests(unittest.TestCase):
                 self.assertEqual(frame[2], (0, 0))
                 self.assertTrue(captures)
                 self.assertFalse(receiver.stalled())
+                if silent_native:
+                    self.assertEqual(len(attempts), 1)
+                    native.return_value.stop.assert_called_once()
+                    client.active_topology_config['handoff_id'] = 'again'
+                    router.state = RemoteClient(session['session_id'], 'client', 'screen', (3, 20), 'again')
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        next_frame = receiver.take_frame()
+                        if next_frame and next_frame[0] == router.state:
+                            break
+                        time.sleep(.01)
+                    else:
+                        self.fail('No picture on the second crossing')
+                    self.assertEqual(len(attempts), 1)
                 client.is_active = False
                 router.state = LocalServer('server-primary', (100, 100))
                 time.sleep(.1)

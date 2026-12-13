@@ -384,6 +384,8 @@ class SecureControlConnectionTests(unittest.TestCase):
             self.assertEqual(result, [(True, None)])
             self.assertTrue(admitted_seen.is_set())
             self.assertEqual(third.session_info["session_id"], replacement.session_id)
+            self.assertEqual(third.session_info["slot"], 1)
+            self.assertEqual(second.session_info["slot"], 2)
             self.assertEqual(
                 set(self.server.connections),
                 {second.session_info["session_id"], replacement.session_id},

@@ -45,6 +45,23 @@ class StartupTests(unittest.TestCase):
             self.assertIn('(A;;GRGX;;;S-1-5-21-123)', call[6])
             self.assertNotIn('(A;;GA;;;S-1-5-21-123)', call[6])
 
+    def test_settings_only_edit_existing_installed_task(self):
+        from app.startup import installed_startup
+        scheduler, folder, registry = self.helper_context()
+        with patch('pathlib.Path.is_file', return_value=True), patch('app.startup._find') as find:
+            find.return_value = None
+            self.assertEqual(installed_startup('manual'), 2)
+            folder.RegisterTaskDefinition.assert_not_called()
+            find.side_effect = [MagicMock(), None]
+            self.assertEqual(installed_startup('enable'), 0)
+            action = scheduler.NewTask.return_value.Actions.Create.return_value
+            self.assertEqual(action.Path, r'C:\Program Files\Conduit\Conduit.exe')
+            registry.assert_not_called()
+            self.assertEqual(installed_startup('remove'), 2)
+            with patch('ctypes.windll.shell32.IsUserAnAdmin', return_value=0):
+                self.assertEqual(installed_startup('manual'), 5)
+            folder.RegisterTaskDefinition.assert_called_once()
+
     def test_remove_includes_hidden_tasks_and_preserves_unrelated_tasks(self):
         _scheduler, folder, _registry = self.helper_context()
         owned = MagicMock(Name=TASK_PREFIX + 'S-1-5-21-123')
@@ -73,6 +90,22 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(run_startup_helper(['enable']), 2)
         self.assertEqual(run_startup_helper(['enable', '--program', 'other.exe']), 2)
         scheduler.Connect.assert_not_called()
+
+    def test_wifi_check_only_launches_for_matching_connected_network(self):
+        from app.wifi_startup import encode
+        import base64
+        _, folder, _ = self.helper_context()
+        launcher, wifi = MagicMock(), MagicMock()
+        wifi.Definition.Data = base64.b64encode(encode(['Office'])).decode()
+        folder.GetTask.side_effect = [launcher, wifi] * 4
+        with patch('app.startup.task_is_owned', return_value=True), patch(
+                'app.wifi_startup.connected_ssids', side_effect=[[], [b'office'], OSError(), [b'Office']]):
+            for expected in (0, 0, 3):
+                self.assertEqual(run_startup_helper(['check']), expected)
+                launcher.Run.assert_not_called()
+            self.assertEqual(run_startup_helper(['check']), 0)
+        launcher.Run.assert_called_once_with(None)
+        folder.RegisterTaskDefinition.assert_not_called()
 
     def test_manual_task_has_no_automatic_trigger(self):
         def unexpected_trigger(kind):

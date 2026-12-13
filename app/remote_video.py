@@ -5,6 +5,7 @@ run on Tk's thread. Requests are bound to an acknowledged cursor handoff.
 """
 import base64
 import binascii
+import hashlib
 from io import BytesIO
 import logging
 import secrets
@@ -28,6 +29,10 @@ MAX_PIXELS = 34_000_000
 MAX_JPEG_BYTES = 12 * 1024 * 1024
 FRAME_TIMEOUT = 1.0
 FRAME_INTERVAL = 1 / 20
+# Give the worker time to switch transports before the Tk watchdog returns
+# control to the local display. Keep the original hard watchdog deadline.
+NATIVE_FALLBACK_TIMEOUT = FRAME_TIMEOUT * .65
+FIRST_NATIVE_FRAME_TIMEOUT = .6
 
 
 def fit_rect(viewport, source):
@@ -135,13 +140,28 @@ class ClientVideoCapture:
             capture = self.capture
             if capture is None:
                 from app.windows_capture import capture_monitor
-                capture = capture_monitor
-            image, cursor = capture(rect)
+                image, cursor = capture_monitor(rect, draw_cursor=request.get('client_cursor', True) is True)
+            else:
+                image, cursor = capture(rect)
             _, _, width, height = fit_rect(
                 (request['max_width'], request['max_height']), image.size)
             # Never upscale on the wire. Viewer upscales when appropriate.
             if width < image.width or height < image.height:
                 image = image.resize((width, height), Image.Resampling.LANCZOS)
+            # Only hash for peers that understand repeat frames. A repeat is
+            # valid only against the last image this viewer already decoded.
+            digest = None
+            if 'previous_digest' in request:
+                digest = hashlib.sha256(image.tobytes()).hexdigest()
+                if (request.get('previous_digest') == digest
+                        and generation == self._generation and self.client.data_network is lane
+                        and capture_authorized(self.client, request)):
+                    lane.send_message({
+                        'type': 'remote_video_frame', 'request_id': request['request_id'],
+                        'handoff_id': request['handoff_id'], 'display_id': request['display_id'],
+                        'repeat': digest,
+                    })
+                    return
             output = BytesIO()
             image.save(output, 'JPEG', quality=95, subsampling=0)
             payload = output.getvalue()
@@ -154,7 +174,8 @@ class ClientVideoCapture:
                 'type': 'remote_video_frame', 'request_id': request['request_id'],
                 'handoff_id': request['handoff_id'], 'display_id': request['display_id'],
                 'width': image.width, 'height': image.height,
-                'cursor': list(cursor),
+                'cursor': list(cursor), 'digest': digest,
+                'client_cursor': request.get('client_cursor', True) is True,
                 'jpeg': base64.b64encode(payload).decode('ascii'),
             })
         except Exception as error:
@@ -164,9 +185,14 @@ class ClientVideoCapture:
 class ServerVideoReceiver:
     def __init__(self, server, viewport, viewport_hwnd=None, stream_port=None):
         self.server = server
+        self.client_cursor = False
+        self.show_client_cursor = False
+        self.bitrate = 14000
         self.viewport = viewport
         self.viewport_hwnd = viewport_hwnd
-        self.stream_port = stream_port or DEFAULT_STREAM_PORT
+        base_port = getattr(server.control_network, 'port', None)
+        self.stream_port = stream_port or (base_port + 3 if type(base_port) is int and 0 < base_port <= 65532
+                                           else DEFAULT_STREAM_PORT)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -183,6 +209,8 @@ class ServerVideoReceiver:
         self._native_active = False
         self._native_stream_id = None
         self._native_failed_selection = None
+        self._fallback_sessions = {}
+        self._compatibility = False
         self._native_started_event = threading.Event()
         self._native_started_success = False
         self._pending_native_size = None
@@ -200,6 +228,7 @@ class ServerVideoReceiver:
         if (self._native_stream_id is not None
                 and message.get('stream_id') == self._native_stream_id):
             self._native_started_success = bool(message.get('success'))
+            self._native_cursor = message.get('client_cursor') is True and self._native_started_success
             self._native_started_event.set()
 
     def is_native_active(self):
@@ -233,7 +262,8 @@ class ServerVideoReceiver:
             return False
         try:
             self._stop_native()
-            self._native_stream_id = uuid.uuid4().hex
+            self._native_stream_id = stream_id = uuid.uuid4().hex
+            self._native_cursor = False
             self._native_started_event.clear()
             self._native_started_success = False
 
@@ -259,9 +289,10 @@ class ServerVideoReceiver:
                     server_ip = '127.0.0.1'
 
             def on_native_event(code, msg):
+                if stream_id != self._native_stream_id or self._stop.is_set():
+                    return
                 if code == STREAMER_EVENT_FIRST_FRAME:
-                    self.last_frame_at = time.monotonic()
-                    self._native_active = True
+                    logger.info("First H.264 frame presented")
                 elif code == STREAMER_EVENT_NEED_KEYFRAME:
                     try:
                         self.server.control_network.send_message({
@@ -291,7 +322,8 @@ class ServerVideoReceiver:
                 'display_id': selection.display_id,
                 'stream_key': base64.b64encode(stream_key).decode('ascii'),
                 'fps': 60,
-                'bitrate_kbps': 10000,
+                'bitrate_kbps': self.bitrate,
+                'client_cursor': self.client_cursor,
             }, session_id=selection.session_id)
             if not sent:
                 self._stop_native()
@@ -299,9 +331,11 @@ class ServerVideoReceiver:
 
             # Wait up to 500ms for client's stream_started acknowledgment
             if self._native_started_event.wait(0.5) and self._native_started_success:
+                if self._native_failed_selection == selection:
+                    self._stop_native()
+                    return False
                 self._native_active = True
-                self.last_frame_at = time.monotonic()
-                logger.info("Native hardware video streaming active for %s", selection.display_id)
+                logger.info("Video sender acknowledged startup, awaiting first H.264 frame")
                 return True
             else:
                 logger.info("Client did not start native stream, falling back to GDI/JPEG")
@@ -326,6 +360,7 @@ class ServerVideoReceiver:
                     pass
             self._native_stream_id = None
         self._native_active = False
+        self.show_client_cursor = False
         if self._native_receiver is not None:
             try:
                 self._native_receiver.stop()
@@ -401,15 +436,23 @@ class ServerVideoReceiver:
                             del _receiver_cleanup[self.stream_port]
 
     def _run_loop(self):
+        from app.preferences import UserPreferences
+        previous_digest = None
+        previous_size = None
         while not self._stop.is_set():
             selection = self.current_selection()
             if selection != self.selection:
                 if self.selection is not None:
                     self._stop_native(self.selection.session_id)
+                previous_digest = None
+                self.show_client_cursor = False
+                if selection is not None:
+                    prefs = UserPreferences()
+                    self.client_cursor, self.bitrate = prefs.video_options()
+                    self._compatibility = prefs.video_compatibility()
                 self.selection = selection
                 self.started_at = time.monotonic()
                 self.last_frame_at = 0.0
-                self._last_polled_frame_count = 0
                 with self._lock:
                     self._latest = self._incoming = self._expected = None
 
@@ -420,6 +463,8 @@ class ServerVideoReceiver:
 
             # Try native streaming if supported and not previously failed for this selection
             if (self.viewport_hwnd is not None
+                    and not self._compatibility
+                    and self._fallback_sessions.get(selection.machine_id) != selection.session_id
                     and selection != self._native_failed_selection
                     and not self._native_active):
                 if self._start_native(selection):
@@ -430,9 +475,6 @@ class ServerVideoReceiver:
             # While native streaming is active, monitor its liveness without pulling JPEG frames
             if self._native_active:
                 last_native_count = 0
-                receiver = getattr(self, '_native_receiver', None)
-                if receiver is not None:
-                    last_native_count = receiver.get_frame_count()
 
                 while (not self._stop.is_set()
                        and self.current_selection() == selection
@@ -442,25 +484,39 @@ class ServerVideoReceiver:
                     if receiver is not None:
                         current_count = receiver.get_frame_count()
                         if current_count > last_native_count:
+                            self.show_client_cursor = self._native_cursor
                             last_native_count = current_count
                             self.last_frame_at = time.monotonic()
 
                     elapsed = (time.monotonic() - self.last_frame_at
                                if self.last_frame_at > 0.0
                                else time.monotonic() - self.started_at)
-                    timeout = FRAME_TIMEOUT if self.last_frame_at > 0.0 else 2.5
+                    timeout = NATIVE_FALLBACK_TIMEOUT if last_native_count else FIRST_NATIVE_FRAME_TIMEOUT
                     if elapsed >= timeout:
-                        logger.warning("Native stream stalled, falling back to GDI/JPEG")
-                        self._stop_native()
+                        logger.warning("H.264 stalled after %d presented frames. Switching to paired JPEG video.",
+                                       last_native_count)
                         self._native_failed_selection = selection
-                        self.started_at = time.monotonic()
-                        self.last_frame_at = 0.0
                         break
                     self._stop.wait(0.02)
                 if self._stop.is_set() or self.current_selection() != selection:
                     continue
 
+            if self._native_failed_selection == selection:
+                # A new handoff ID must not retry a broken UDP path on every crossing.
+                if len(self._fallback_sessions) >= 16 and selection.machine_id not in self._fallback_sessions:
+                    self._fallback_sessions.pop(next(iter(self._fallback_sessions)))
+                self._fallback_sessions[selection.machine_id] = selection.session_id
+            # An asynchronous decoder error can also leave the sender alive.
+            # Stop it before requesting JPEGs so the two paths never compete.
+            if self._native_receiver is not None:
+                self.started_at = time.monotonic()
+                self.last_frame_at = 0.0
+                self._stop_native()
+
             # Fallback path: pull-based GDI/JPEG frame loop
+            if previous_size != self.viewport:
+                previous_digest = None
+                previous_size = self.viewport
             request_id = uuid.uuid4().hex
             started = time.monotonic()
             with self._lock:
@@ -472,7 +528,8 @@ class ServerVideoReceiver:
                     'type': 'remote_video_request', 'request_id': request_id,
                     'display_id': selection.display_id, 'handoff_id': selection.handoff_id,
                     'topology_version': self.server.input_router.topology.version,
-                    'max_width': self.viewport[0], 'max_height': self.viewport[1],
+                    'previous_digest': previous_digest, 'client_cursor': self.client_cursor,
+                    'max_width': min(self.viewport[0], 1280), 'max_height': min(self.viewport[1], 800),
                 }, session_id=selection.session_id)
                 if not sent:
                     raise ValueError('video request failed')
@@ -488,7 +545,17 @@ class ServerVideoReceiver:
                     continue
                 if frame is None or time.monotonic() - started >= FRAME_TIMEOUT:
                     raise ValueError('video frame timed out')
+                if previous_digest and frame.get('repeat') == previous_digest:
+                    self.last_frame_at = time.monotonic()
+                    self._stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
+                    continue
                 image = decode_frame(frame)
+                if not self.last_frame_at:
+                    logger.info("First paired JPEG frame decoded in %.0f ms", (time.monotonic() - started) * 1000)
+                digest = frame.get('digest')
+                previous_digest = digest if isinstance(digest, str) and len(digest) == 64 else None
+                # Legacy GDI senders always composite the remote pointer.
+                self.show_client_cursor = frame.get('client_cursor', True) is True
                 x, y, width, height = fit_rect(self.viewport, image.size)
                 if image.size != (width, height):
                     image = image.resize((width, height), Image.Resampling.LANCZOS)
@@ -497,7 +564,8 @@ class ServerVideoReceiver:
                         self._latest = (selection, image, (x, y), frame.get('cursor'))
                         self.last_frame_at = time.monotonic()
             except Exception as error:
-                logger.warning('Remote video unavailable (%s)', type(error).__name__)
+                logger.warning('Paired JPEG video failed (%s, response received=%s)',
+                               type(error).__name__, self._wake.is_set())
                 self.failed_selection = selection
             self._stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
 

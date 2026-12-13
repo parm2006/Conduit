@@ -23,13 +23,13 @@ class UpdatePanel(ctk.CTkFrame):
         self.results = queue.Queue()
         self.timer = None
         self._notify_status('unknown')
-        ctk.CTkLabel(self, text=f'Conduit {PRODUCT_VERSION}').pack(pady=(20, 5))
+        ctk.CTkLabel(self, text=f'Conduit {PRODUCT_VERSION}', font=('Segoe UI', 16, 'bold')).pack(pady=(12, 0))
         channel = 'Preview and stable releases' if '-' in PRODUCT_VERSION else 'Stable releases'
-        ctk.CTkLabel(self, text=channel).pack(pady=5)
+        ctk.CTkLabel(self, text=channel, text_color='#bdbdbd').pack()
         self.status = ctk.CTkLabel(self, text='Check for a newer version.', wraplength=290)
-        self.status.pack(pady=15)
+        self.status.pack(pady=6)
         self.action = ctk.CTkButton(self, text='Check for updates', command=self.check)
-        self.action.pack(pady=10)
+        self.action.pack(pady=(4, 14))
         # Check on the next Tk turn in every build; installation eligibility
         # only gates the existing install controls, never update discovery.
         self.timer = self.after(0, self.check)
@@ -86,7 +86,8 @@ class UpdatePanel(ctk.CTkFrame):
                 self.status.configure(text='You have the latest version for this channel.')
                 self.action.configure(text='Check again', command=self.check)
             else:
-                self.status.configure(text=f'Conduit {result.version} is available. Open Updates to download it.')
+                prefix = 'Critical update · ' if getattr(result, 'critical', False) else ''
+                self.status.configure(text=f'{prefix}Conduit {result.version} is available.')
                 self.action.configure(text='Download update', command=self._download)
                 if self.on_available is not None:
                     self.on_available(result.version)

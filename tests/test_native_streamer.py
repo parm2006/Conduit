@@ -52,7 +52,13 @@ class TestNativeStreamer(unittest.TestCase):
         sender.stop()
         sender.destroy()
 
+    def test_client_cursor_loopback(self):
+        self._loopback(True)
+
     def test_loopback_stream_delivery(self):
+        self._loopback(False)
+
+    def _loopback(self, client_cursor):
         import win32gui
         import win32con
 
@@ -95,6 +101,8 @@ class TestNativeStreamer(unittest.TestCase):
         sender = NativeStreamerSender()
         self.addCleanup(sender.destroy)
         self.addCleanup(sender.stop)
+        if client_cursor:
+            self.assertTrue(sender.enable_client_cursor())
         send_started = sender.start(
             display_index=0,
             target_ip="127.0.0.1",

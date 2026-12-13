@@ -112,6 +112,7 @@ class SessionAdmission:
     data_token: str | None = None
     file_token: str | None = None
     deadline: float | None = None
+    slot: int | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +484,7 @@ class SessionRegistry:
             data_token,
             file_token,
             session.deadline,
+            slot=slot,
         )
 
     def _candidate_admission(

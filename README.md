@@ -19,7 +19,7 @@ For preview testing, install [7.3.2-beta.1](https://github.com/parm2006/Conduit/
 - **Shared Clipboard & Files**: Syncs the global newest clipboard item (text, images, HTML/RTF) and provides an on-paste file relay for files and folders.
 - **Visual Display Arrangement**: Displays each Windows machine name in the layout; drag and snap screen edges, then click **Apply**.
 - **Secure by Default**: Authenticated pairing, TLS identity, AES-GCM authenticated media encryption, and private network firewall rules.
-- **Remote Mode**: Before starting the Server, enable the bottom Remote Mode switch. Only the Client monitor you control is shown fullscreen on the Server primary display, with its cursor and aspect ratio preserved. The switch stays locked until the Server stops and defaults off on a fresh launch.
+- **Remote Mode**: Before starting the Server, enable the bottom Remote Mode switch. Only the Client monitor you control is shown fullscreen on the Server primary display, with its aspect ratio preserved. Choose the pointer and quality under **Settings → Remote video**. The switch stays locked until the Server stops and defaults off on a fresh launch.
 
 The live monitor map stays at the Server primary screen's upper-left corner, including while the GUI is hidden. It is 70% opaque, click-through, unlabeled, and grouped by computer color. Its active squircle tile grows 15% with a white outline. Moving the cursor into the surrounding hide region temporarily hides the map. Server monitors are never streamed.
 
@@ -34,7 +34,9 @@ Connection reload waits three seconds for Clients, restores accepted positions b
 3. **Connect Clients**: On client PCs, enter the Server IP, port, and password, then click **Connect** (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
 4. **Pair & Arrange**: Approve the pairing code on first connect, arrange the screens so edges touch, and select **Apply**.
 
-Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Setup also offers **Start Conduit when I sign in**, independently on each computer (off by default). Quitting Conduit keeps it closed until you launch it again or the next enabled sign-in; there is no restart watchdog. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
+Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Choose **Open on startup** in Setup or under **⚙ Settings → Startup** on each PC. It starts unchecked. **Always** opens Conduit at Windows sign-in, even offline. **Specific networks only** checks connected Wi-Fi at sign-in and after a successful Wi-Fi connection. Add up to 10 names with **+** or **Add current Wi-Fi**, then save. Names are case-sensitive and encrypted for the current Windows user. If Windows blocks Wi-Fi access, automatic matching is skipped.
+
+Manual launch works everywhere. Quitting keeps Conduit closed until the next matching connection or enabled sign-in. Switching networks does not close it. A matching name can open the app on public Wi-Fi and grants no extra firewall or pairing permissions. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
 
 Conduit runs elevated so remote mouse and keyboard input can reach elevated apps such as Windhawk. Opening the executable directly, including a portable copy, still requests administrator approval. When running from source with `run.bat`, use an administrator terminal for the same input access.
 
@@ -120,9 +122,21 @@ python -m venv venv
 .\venv\Scripts\python.exe run.py
 ```
 
+### Remote video testing
+
+Run the same test build on both PCs. Enable **Remote Mode** before starting the Server. In **Settings → Remote video** on the Server, choose **Server cursor** for immediate local feedback or **Client cursor** to see the pointer captured with the remote image. Save, return to the Server display and cross back to apply changes. A capture driver that already embeds the pointer in the desktop image can still show it in Server cursor mode.
+
+Start with **Balanced** (14 Mbps), then compare **Detail** (22 Mbps) while scrolling text or dragging a window. Try **Low bandwidth** (8 Mbps) if motion stalls. These are native H.264 bitrate targets. If the first H.264 frame never arrives or video stalls, Conduit switches to JPEG over the paired connection for that client session. Enable **Compatibility mode** to skip UDP from the start. JPEG video fits within 1280 × 800 and skips identical images. For a source checkout, rebuild the DLL with `scripts/build_streamer.ps1` before testing.
+
+### IP addresses
+
+Open **⚙ Settings → IP addresses** to see this PC’s IPv4 address when idle, the current server and numbered clients when hosting, or the server and your own client number and address when connected. This view updates automatically. The Client connection form remembers only the most recent successful server and port.
+
 ### Updates
 
-Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show an **Updates** tab. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
+The Settings gear stays neutral. Its dot is green when current, yellow for a pending update, red for a release whose title starts with `[Critical]`, and gray when the status is unknown.
+
+Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
 
 Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
 

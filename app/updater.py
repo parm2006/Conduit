@@ -38,6 +38,7 @@ class Update:
     url: str
     checksum_url: str
     size: int
+    critical: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,10 @@ def select_update(releases, current=PRODUCT_VERSION):
             size = installer['size']
             if not isinstance(size, int) or not 0 < size <= MAX_INSTALLER_SIZE:
                 continue
+            title = release.get('name')
+            critical = isinstance(title, str) and title.lstrip().lower().startswith('[critical]')
             candidates.append((key, Update(version, filename, prefix + filename,
-                                           prefix + 'SHA256SUMS.txt', size)))
+                                           prefix + 'SHA256SUMS.txt', size, critical)))
         except (KeyError, TypeError, ValueError):
             continue
     return max(candidates, key=lambda item: item[0])[1] if candidates else None

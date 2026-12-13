@@ -1,46 +1,109 @@
-"""Persistent Updates page and a shared, keyboard-accessible status shortcut."""
+"""Settings page and a shared, keyboard-accessible status shortcut."""
+import math
 import tkinter
+import webbrowser
+
+from app.ip_panel import IPPanel
+from app.video_panel import VideoPanel
+from app.startup_panel import StartupPanel
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
 
 from app.update_panel import UpdatePanel
 
 
+def _settings_icon():
+    image = Image.new('RGBA', (96, 96))
+    draw = ImageDraw.Draw(image)
+    points = []
+    for tooth in range(8):
+        for offset, radius in ((-.48, 35), (-.30, 35), (-.19, 46), (.19, 46), (.30, 35)):
+            angle = (tooth + offset) * math.pi / 4
+            points.append((48 + radius * math.cos(angle), 48 + radius * math.sin(angle)))
+    draw.polygon(points, fill='#e4e6e8')
+    draw.ellipse((33, 33, 63, 63), fill=(0, 0, 0, 0))
+    return ctk.CTkImage(light_image=image, size=(23, 23))
+
+
 class UpdateNavigation(ctk.CTkFrame):
-    def __init__(self, parent, roles, *, on_close, on_available=None):
+    def __init__(self, parent, roles, *, on_close, on_available=None, status=None):
+        self.status = status
         super().__init__(roles, fg_color='transparent')
         self.roles = roles
         self.page = ctk.CTkFrame(parent)
         self.page.grid(row=0, column=0, padx=20, pady=20, sticky='nsew')
         self.page.grid_remove()
-        self.back = tkinter.Button(
-            self.page, text='Back to Server / Client', command=self.hide,
-            takefocus=True, relief='flat', bg='#2b2b2b', fg='white',
-            activebackground='#404040', activeforeground='white', padx=8, pady=5,
-        )
+        self.back = ctk.CTkButton(self.page, text='Back', width=84, command=self.go_back,
+                                  fg_color='#404040', hover_color='#505050')
+        self.back._canvas.configure(takefocus=True)
         self.back.bind('<Return>', lambda event: self.back.invoke())
-        self.back.pack(anchor='w', padx=12, pady=12)
+        self.back.bind('<space>', lambda event: self.back.invoke())
+        self.back.pack(side='bottom', anchor='e', padx=12, pady=12)
         # CTk draws the icon without the native button's dotted focus rectangle.
         self.button = ctk.CTkButton(
-            self, command=self.show, text='?', width=42, height=34,
+            self, command=self.show, image=_settings_icon(), text='', width=42, height=34,
             fg_color='#404040', hover_color='#505050', text_color='#a0a0a0',
             font=('Segoe UI', 18), corner_radius=0,
         )
         self.button._canvas.configure(takefocus=True)
-        self.notification = ctk.CTkLabel(
-            self, text='•', text_color='#f4cc58', width=8, height=8,
-            font=('Segoe UI', 12), fg_color='#404040',
-        )
+        self.notification = ctk.CTkFrame(self, width=8, height=8, corner_radius=4,
+                                         fg_color='#a0a0a0', bg_color='#404040')
+        self.notification.bind('<Button-1>', lambda event: self.show())
+        self.notification.place(relx=1, x=-3, y=2, anchor='ne')
         self.description = tkinter.StringVar(master=self)
         self.button.pack(side='right')
+        self.notification.lift()
         self.button.bind('<Return>', lambda event: self.button.invoke())
         self.button.bind('<space>', lambda event: self.button.invoke())
         self.place(relx=1, rely=1, anchor='se', x=-12, y=-12)
+        self.menu = ctk.CTkFrame(self.page, fg_color='transparent')
+        self.menu.pack(fill='both', expand=True, padx=12)
+        ctk.CTkLabel(self.menu, text='Settings', font=('Segoe UI', 22, 'bold')).pack(anchor='w', pady=12)
         self.panel = UpdatePanel(
-            self.page, on_close=on_close, on_available=on_available,
+            self.menu, on_close=on_close, on_available=on_available,
             on_status=self._status_changed,
         )
-        self.panel.pack(fill='both', expand=True)
+        self.panel.pack(fill='x', pady=(0, 12))
+        browser = ctk.CTkFrame(self.page, fg_color='transparent')
+        ctk.CTkLabel(browser, text='Browser handoff', font=('Segoe UI', 20, 'bold')).pack(pady=12)
+        ctk.CTkLabel(browser, wraplength=275, justify='left', text=(
+            'Chrome preview requires the extension and a registered local helper on each PC. '
+            'Use the guide to set up both ends and check the connection.'
+        )).pack(padx=12, pady=12)
+        ctk.CTkButton(browser, text='Open setup guide ↗', command=lambda: webbrowser.open(
+            'https://github.com/parm2006/Conduit/blob/e1b8fdd182ea7e6c7e57ec26a903e21a7b21dcc1/docs/chrome-handoff.md'
+        )).pack(pady=10)
+        self.sections = {'Startup': StartupPanel(self.page), 'IP addresses': IPPanel(self.page, parent),
+                         'Remote video': VideoPanel(self.page), 'Browser handoff': browser}
+        self.categories = {}
+        self.active = None
+        for title in self.sections:
+            button = ctk.CTkButton(self.menu, text=title + '   ›', anchor='w', height=44,
+                                   command=lambda key=title: self.open_section(key))
+            button.pack(fill='x', pady=4)
+            self.categories[title] = button
+
+    def open_section(self, title):
+        self.menu.pack_forget()
+        self.active = self.sections[title]
+        self.active.pack(fill='both', expand=True)
+        if isinstance(self.active, StartupPanel):
+            self.active.reload()
+        elif isinstance(self.active, IPPanel):
+            self.active.start()
+        self.back.focus_set()
+
+    def go_back(self):
+        if self.active is None:
+            self.hide()
+            return
+        if isinstance(self.active, IPPanel):
+            self.active.stop()
+        self.active.pack_forget()
+        self.active = None
+        self.menu.pack(fill='both', expand=True, padx=12)
+        self.back.focus_set()
 
     def _status_changed(self, state, available):
         labels = {
@@ -52,24 +115,24 @@ class UpdateNavigation(ctk.CTkFrame):
             'downloaded': '! Update verified',
             'error': '! Update failed' if available else '? Update check failed',
         }
-        self.description.set(labels[state])
-        color = '#228b22' if state == 'current' else '#f4cc58' if available else '#a0a0a0'
-        self.button.configure(
-            text=labels[state].split(' ', 1)[0],
-            text_color=color,
-        )
-
+        critical = available and getattr(self.panel.update, 'critical', False)
+        self.description.set('! Critical update available' if critical and state == 'available' else labels[state])
         if available:
-            self.notification.place(relx=1, x=-3, y=1, anchor='ne')
+            color = '#f05252' if critical else '#f4cc58'
         else:
-            self.notification.place_forget()
+            color = '#42ce76' if state == 'current' else '#a0a0a0'
+        self.notification.configure(fg_color=color)
 
     def show(self):
         self.roles.grid_remove()
+        if self.status is not None:
+            self.status.grid_remove()
         self.page.grid()
         self.back.focus_set()
 
     def hide(self):
         self.page.grid_remove()
         self.roles.grid()
-        self.button.focus_set()
+        if self.status is not None:
+            self.status.grid()
+        self.button._canvas.focus_set()

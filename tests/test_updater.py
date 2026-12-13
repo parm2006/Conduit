@@ -18,6 +18,12 @@ def release(version, *, preview=False, data=b'installer'):
 
 
 class UpdaterTests(unittest.TestCase):
+    def test_critical_title_marker(self):
+        item = release('9.0.0')
+        self.assertFalse(select_update([item], '8.0.0').critical)
+        item['name'] = '[Critical] Conduit 9.0.0'
+        self.assertTrue(select_update([item], '8.0.0').critical)
+
     def test_source_launch_cannot_install(self):
         with patch('app.updater.can_install', return_value=False), patch('app.updater.stage_installer') as stage:
             with self.assertRaises(RuntimeError): launch_installer(None)
