@@ -1,4 +1,5 @@
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 import logging
 import socket
 import threading
@@ -174,6 +175,7 @@ def ask_firewall_start_choice(
 ):
     """Show the explicit three-way Server start decision."""
     dialog = ctk.CTkToplevel(parent)
+    install_keyboard_navigation(dialog)
     dialog.title("Conduit Firewall")
     tall_dialog = spec.development_scope or repair_required
     dialog.geometry("480x390" if tall_dialog else "430x270")
@@ -399,6 +401,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
         configure_main_window(self)
+        install_keyboard_navigation(self)
         
         self.server = None
         self.client = None
@@ -1455,6 +1458,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
         dialog = ctk.CTkToplevel(self)
+        install_keyboard_navigation(dialog)
         self._replacement_dialog = dialog
         dialog.title("Two-Client Limit")
         dialog.geometry("360x260")

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import logging
 
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 
 from app import input_geometry
 from app.file_transfer.toast import TOAST_HEIGHT, TOAST_WIDTH
@@ -87,6 +88,7 @@ class TopologyIdentificationToast:
         self.on_disconnect = on_disconnect
         self.group = None
         self.window = ctk.CTkToplevel(root)
+        install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
@@ -157,6 +159,7 @@ class DisplayChangeWarningToast:
         self.root = root
         self._hide_after = None
         self.window = ctk.CTkToplevel(root)
+        install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)

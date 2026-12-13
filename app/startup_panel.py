@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 
 from app.startup import installed_startup
 from app.wifi_startup import connected_ssids, validate_names
@@ -123,6 +124,7 @@ class StartupPanel(ctk.CTkFrame):
 def setup_dialog():
     ctk.set_appearance_mode('dark')
     root = ctk.CTk()
+    install_keyboard_navigation(root)
     icon = Path(__file__).parent / 'assets' / 'app_icon.ico'
     if icon.is_file():
         root.after(250, lambda: root.iconbitmap(str(icon)))

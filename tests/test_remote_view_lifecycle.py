@@ -77,6 +77,44 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         view.canvas.config.assert_called_with(cursor='arrow')
         view.gui.overlay.config.assert_called_with(cursor='arrow')
 
+    def test_fallback_is_on_a_distinct_visible_window_after_native(self):
+        import tkinter as tk
+        from PIL import Image
+        from app.input_router import RemoteClient
+        from app.remote_view import RemoteView
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.geometry('320x200')
+        view = RemoteView.__new__(RemoteView)
+        view.canvas = tk.Canvas(root, bg='black')
+        view.canvas.pack(fill='both', expand=True)
+        view.native_surface = tk.Frame(root, bg='black')
+        view.native_surface.place(x=0, y=0, relwidth=1, relheight=1)
+        view._native_visible = True
+        view._returning = False
+        view._pointer_style = None
+        view._cursor = None
+        view.map_window = Mock()
+        view.primary = NativeRect(0, 0, 320, 200)
+        view.gui = SimpleNamespace(overlay=root, overlay_active=True)
+        remote = RemoteClient('session', 'client', 'display', (2, 3), 'after-reload')
+        view._shown_selection = remote
+        view.server = SimpleNamespace(input_router=SimpleNamespace(state=remote))
+        view.receiver = Mock(show_client_cursor=False)
+        view.receiver.stalled.return_value = False
+        view.receiver.native_picture_ready.return_value = False
+        view.receiver.take_frame.return_value = (remote, Image.new('RGB', (320, 200), 'red'), (0, 0), None)
+        root.update()
+        view._update()
+        root.update()
+        self.assertTrue(view.canvas.find_withtag('video'))
+        x, y = root.winfo_rootx()+40, root.winfo_rooty()+40
+        self.assertIs(root.winfo_containing(x, y), view.canvas)
+        view.receiver.native_picture_ready.return_value = True
+        view._update()
+        root.update()
+        self.assertIs(root.winfo_containing(x, y), view.native_surface)
+
     def test_remote_view_has_explicit_close(self):
         self.assertIsNotNone(importlib.util.find_spec('app.remote_view'))
         from app.remote_view import RemoteView

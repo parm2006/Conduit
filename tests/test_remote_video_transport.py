@@ -55,7 +55,13 @@ class VideoTransportTests(unittest.TestCase):
                     captures.append(rect)
                     return Image.new('RGB', (64, 48), '#2470b0'), (.5, .5)
                 producer = ClientVideoCapture(client, capture=capture)
-                peer_control.register_callback('remote_video_request', producer.request)
+                requests = []
+                def respond(message):
+                    requests.append(message)
+                    if silent_native and len(requests) == 1:
+                        return  # Simulate the first JPEG request timing out after the stall.
+                    producer.request(message)
+                peer_control.register_callback('remote_video_request', respond)
                 router = SimpleNamespace(state=RemoteClient(session['session_id'], 'client', 'screen', (3, 20), 'acknowledged'),
                                          topology=SimpleNamespace(version=1))
                 server = SimpleNamespace(input_router=router, data_network=data, control_network=control)
@@ -87,6 +93,8 @@ class VideoTransportTests(unittest.TestCase):
                 if silent_native:
                     self.assertEqual(len(attempts), 1)
                     native.return_value.stop.assert_called_once()
+                    self.assertGreaterEqual(len(requests), 2)
+                    self.assertTrue(requests[1]['compact'])
                     client.active_topology_config['handoff_id'] = 'again'
                     router.state = RemoteClient(session['session_id'], 'client', 'screen', (3, 20), 'again')
                     deadline = time.monotonic() + 2

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import logging
 
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 
 from app.input_geometry import place_windows_window_in_work_area
 from app.safe_errors import error_name
@@ -62,6 +63,7 @@ class TransferToast:
         self._dismissed_job_id = None
         self._hide_after = None
         self.window = ctk.CTkToplevel(root)
+        install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)

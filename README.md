@@ -122,11 +122,15 @@ python -m venv venv
 .\venv\Scripts\python.exe run.py
 ```
 
+### Keyboard navigation
+
+Use **Tab** or **Shift+Tab** to move through visible controls. **Enter** or **Space** activates a focused button, tab or switch. In text fields, Space types a space. Use **Down** or **F4** to open the server address list. In the display grid, **Enter** or **Space** cycles through clients and the arrow keys move the selected client. Tab to the checkmark to apply.
+
 ### Remote video testing
 
 Run the same test build on both PCs. Enable **Remote Mode** before starting the Server. In **Settings → Remote video** on the Server, choose **Server cursor** for immediate local feedback or **Client cursor** to see the pointer captured with the remote image. Save, return to the Server display and cross back to apply changes. A capture driver that already embeds the pointer in the desktop image can still show it in Server cursor mode.
 
-Start with **Balanced** (14 Mbps), then compare **Detail** (22 Mbps) while scrolling text or dragging a window. Try **Low bandwidth** (8 Mbps) if motion stalls. These are native H.264 bitrate targets. If the first H.264 frame never arrives or video stalls, Conduit switches to JPEG over the paired connection for that client session. Enable **Compatibility mode** to skip UDP from the start. JPEG video fits within 1280 × 800 and skips identical images. For a source checkout, rebuild the DLL with `scripts/build_streamer.ps1` before testing.
+Start with **Balanced** (14 Mbps), then compare **Detail** (22 Mbps) while scrolling text or dragging a window. Try **Low bandwidth** (8 Mbps) if motion stalls. These are native H.264 bitrate targets. If the first H.264 frame never arrives or video stalls, Conduit switches to JPEG over the paired connection for that client session. Enable **Compatibility mode** to skip UDP from the start. JPEG video fits within 1280 × 800, drops to 800 × 500 on a slow connection, and periodically refreshes unchanged images. For a source checkout, rebuild the DLL with `scripts/build_streamer.ps1` before testing.
 
 ### IP addresses
 

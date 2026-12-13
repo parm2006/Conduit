@@ -205,6 +205,30 @@ class NativeStreamIntegrationTests(unittest.TestCase):
         finally:
             receiver.stop()
 
+    def test_one_frame_then_stall_requests_recovery_before_fallback(self):
+        with patch('app.native_streamer.is_native_streaming_supported', return_value=True), patch(
+                'app.native_streamer.NativeStreamerReceiver') as native:
+            native.return_value.get_frame_count.return_value = 1
+            receiver = ServerVideoReceiver(self.mock_server, (1920, 1080), viewport_hwnd=1)
+            try:
+                deadline = time.monotonic() + 2
+                while not receiver.native_picture_ready(self.selection) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(receiver.native_picture_ready(self.selection))
+                while time.monotonic() < deadline:
+                    self.assertFalse(receiver.stalled())
+                    types = [message['type'] for message in self.server_sent_messages]
+                    if 'remote_video_request' in types:
+                        break
+                    time.sleep(.01)
+                self.assertLess(types.index('stream_keyframe_request'), types.index('stream_stop'))
+                self.assertLess(types.index('stream_stop'), types.index('remote_video_request'))
+                self.assertFalse(receiver.native_picture_ready(self.selection))
+                self.assertEqual(self.server_sent_messages[-1]['max_width'], 800)
+            finally:
+                receiver.stop()
+                receiver._thread.join(1)
+
     def test_native_runtime_stall_triggers_fallback_without_crash(self):
         """9 & 10: If native stream stops delivering frames, falls back to GDI/JPEG."""
         if not is_native_streaming_supported() or not self.test_hwnd:

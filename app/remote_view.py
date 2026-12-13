@@ -31,13 +31,19 @@ class RemoteView:
         overlay.config(cursor='arrow')
         self.canvas = tk.Canvas(overlay, bg='black', highlightthickness=0, borderwidth=0, cursor='arrow')
         self.canvas.pack(fill='both', expand=True)
+        # A flip-model Direct3D swap chain owns its HWND. Tk drawing on that
+        # same HWND can remain invisible even after a JPEG is decoded.
+        self.native_surface = tk.Frame(overlay, bg='black', borderwidth=0, cursor='arrow')
+        self.native_surface.place(x=0, y=0, relwidth=1, relheight=1)
+        self.native_surface.lower(self.canvas)
+        self._native_visible = False
         # Default Tk bindtags propagate Canvas input to the existing Toplevel
         # handlers. Binding twice would duplicate clicks and wheel events.
         overlay.update_idletasks()
         self.set_primary(primary)
         self.receiver = ServerVideoReceiver(
             server, self.viewport,
-            viewport_hwnd=self.canvas.winfo_id(),
+            viewport_hwnd=self.native_surface.winfo_id(),
         )
         self._timer = gui.after(25, self._tick)
 
@@ -66,6 +72,8 @@ class RemoteView:
             self._timer = None
         self.receiver.stop()
         self.map_window.close()
+        if hasattr(self, 'native_surface'):
+            self.native_surface.destroy()
         self.canvas.destroy()
         self.gui.overlay.config(cursor='none')
         self.gui.overlay.attributes('-alpha', .01)
@@ -102,7 +110,17 @@ class RemoteView:
         if style != self._pointer_style:
             self.gui.overlay.config(cursor=style)
             self.canvas.config(cursor=style)
+            if hasattr(self, 'native_surface'):
+                self.native_surface.config(cursor=style)
             self._pointer_style = style
+
+    def _show_native(self, visible):
+        if visible != self._native_visible:
+            if visible:
+                self.native_surface.lift(self.canvas)
+            else:
+                self.native_surface.lower(self.canvas)
+            self._native_visible = visible
 
     def _update(self):
         import win32gui
@@ -117,19 +135,23 @@ class RemoteView:
             if self._returning:
                 return
             if remote != self._shown_selection:
+                self._show_native(False)
                 self._shown_selection = remote
                 self.canvas.delete('all')
                 self._photo = None
                 self._cursor = None
             if not self.gui.overlay_active:
                 self.gui.show_overlay()
-            if not self.receiver.is_native_active():
+            if self.receiver.native_picture_ready(remote):
+                self._show_native(True)
+            else:
                 frame = self.receiver.take_frame()
                 if frame is not None and frame[0] == remote:
                     _, image, (x, y), cursor = frame
                     self._photo = ImageTk.PhotoImage(image, master=self.canvas)
                     self.canvas.delete('video')
                     self.canvas.create_image(x, y, image=self._photo, anchor='nw', tags='video')
+                    self._show_native(False)
                     if (isinstance(cursor, (list, tuple)) and len(cursor) == 2
                             and all(type(v) in (int, float) and math.isfinite(v) for v in cursor)):
                         self._cursor = (self.primary.left + x + cursor[0] * image.width,
@@ -142,6 +164,7 @@ class RemoteView:
         else:
             self._returning = False
             self._shown_selection = None
+            self._show_native(False)
             self._set_pointer(False)
             if self.gui.overlay_active:
                 self.gui.hide_overlay()

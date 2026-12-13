@@ -37,8 +37,8 @@ class UpdateNavigation(ctk.CTkFrame):
         self.back = ctk.CTkButton(self.page, text='Back', width=84, command=self.go_back,
                                   fg_color='#404040', hover_color='#505050')
         self.back._canvas.configure(takefocus=True)
-        self.back.bind('<Return>', lambda event: self.back.invoke())
-        self.back.bind('<space>', lambda event: self.back.invoke())
+        self.back.bind('<Return>', lambda event: (self.back.invoke(), "break")[1])
+        self.back.bind('<space>', lambda event: (self.back.invoke(), "break")[1])
         self.back.pack(side='bottom', anchor='e', padx=12, pady=12)
         # CTk draws the icon without the native button's dotted focus rectangle.
         self.button = ctk.CTkButton(
@@ -54,8 +54,8 @@ class UpdateNavigation(ctk.CTkFrame):
         self.description = tkinter.StringVar(master=self)
         self.button.pack(side='right')
         self.notification.lift()
-        self.button.bind('<Return>', lambda event: self.button.invoke())
-        self.button.bind('<space>', lambda event: self.button.invoke())
+        self.button.bind('<Return>', lambda event: (self.button.invoke(), "break")[1])
+        self.button.bind('<space>', lambda event: (self.button.invoke(), "break")[1])
         self.place(relx=1, rely=1, anchor='se', x=-12, y=-12)
         self.menu = ctk.CTkFrame(self.page, fg_color='transparent')
         self.menu.pack(fill='both', expand=True, padx=12)

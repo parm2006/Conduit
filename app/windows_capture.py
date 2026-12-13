@@ -19,8 +19,9 @@ def capture_monitor(rect, *, draw_cursor=True):
         try:
             memory.BitBlt((0, 0), (width, height), screen, (rect.left, rect.top),
                          win32con.SRCCOPY | 0x40000000)  # CAPTUREBLT
-        except Exception:
-            pass
+        except win32ui.error:
+            # Some display drivers reject CAPTUREBLT. Never send an untouched bitmap.
+            memory.BitBlt((0, 0), (width, height), screen, (rect.left, rect.top), win32con.SRCCOPY)
         try:
             flags, cursor_handle, position = win32gui.GetCursorInfo()
         except Exception:
