@@ -12,6 +12,11 @@ from PIL import Image, ImageDraw
 
 from app.update_panel import UpdatePanel
 
+UPDATE_AVAILABLE_COLOR = '#f4cc58'
+UPDATE_CRITICAL_COLOR = '#f05252'
+UPDATE_CURRENT_COLOR = '#42ce76'
+UPDATE_UNKNOWN_COLOR = '#a0a0a0'
+
 
 def _settings_icon():
     image = Image.new('RGBA', (96, 96))
@@ -21,8 +26,8 @@ def _settings_icon():
         for offset, radius in ((-.48, 35), (-.30, 35), (-.19, 46), (.19, 46), (.30, 35)):
             angle = (tooth + offset) * math.pi / 4
             points.append((48 + radius * math.cos(angle), 48 + radius * math.sin(angle)))
-    draw.polygon(points, fill='#e4e6e8')
-    draw.ellipse((33, 33, 63, 63), fill=(0, 0, 0, 0))
+    draw.polygon(points, fill='#b8bcc2')
+    draw.ellipse((34, 34, 62, 62), fill=(0, 0, 0, 0))
     return ctk.CTkImage(light_image=image, size=(23, 23))
 
 
@@ -48,7 +53,7 @@ class UpdateNavigation(ctk.CTkFrame):
         )
         self.button._canvas.configure(takefocus=True)
         self.notification = ctk.CTkFrame(self, width=8, height=8, corner_radius=4,
-                                         fg_color='#a0a0a0', bg_color='#404040')
+                                         fg_color=UPDATE_UNKNOWN_COLOR, bg_color='#404040')
         self.notification.bind('<Button-1>', lambda event: self.show())
         self.notification.place(relx=1, x=-3, y=2, anchor='ne')
         self.description = tkinter.StringVar(master=self)
@@ -118,9 +123,9 @@ class UpdateNavigation(ctk.CTkFrame):
         critical = available and getattr(self.panel.update, 'critical', False)
         self.description.set('! Critical update available' if critical and state == 'available' else labels[state])
         if available:
-            color = '#f05252' if critical else '#f4cc58'
+            color = UPDATE_CRITICAL_COLOR if critical else UPDATE_AVAILABLE_COLOR
         else:
-            color = '#42ce76' if state == 'current' else '#a0a0a0'
+            color = UPDATE_CURRENT_COLOR if state == 'current' else UPDATE_UNKNOWN_COLOR
         self.notification.configure(fg_color=color)
 
     def show(self):

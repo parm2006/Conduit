@@ -623,11 +623,24 @@ class ConduitGUI(ctk.CTk):
         from app.update_navigation import UpdateNavigation
         self.update_navigation = UpdateNavigation(
             self, self.tabview, on_close=self.on_close, status=self.status_text,
-            on_available=lambda version: self._set_status(
-                f"Conduit {version} is available. Open Settings to download it.", "cyan", error_code=OK,
-            ),
+            on_available=self._on_update_available,
         )
         self.update_panel = self.update_navigation.panel
+
+    def _on_update_available(self, version, critical=None):
+        from app.update_navigation import UPDATE_AVAILABLE_COLOR, UPDATE_CRITICAL_COLOR
+
+        if critical is None:
+            panel = self.__dict__.get("update_panel")
+            update = getattr(panel, "update", None)
+            critical = bool(getattr(update, "critical", False))
+        color = UPDATE_CRITICAL_COLOR if critical else UPDATE_AVAILABLE_COLOR
+        prefix = "Critical update: " if critical else ""
+        self._set_status(
+            f"{prefix}Conduit {version} is available. Open Settings to download it.",
+            color,
+            error_code=OK,
+        )
 
     def load_known_hosts(self):
         try:

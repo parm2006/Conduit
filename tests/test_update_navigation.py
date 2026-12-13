@@ -1,11 +1,11 @@
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import customtkinter as ctk
 
-from app.update_navigation import UpdateNavigation
+from app.update_navigation import UpdateNavigation, _settings_icon
 
 
 class AddressTests(unittest.TestCase):
@@ -249,6 +249,41 @@ class UpdateNavigationTests(unittest.TestCase):
             self.root.update()
         self.assertTrue(panel.busy)
         self.assertIsInstance(self.navigation.button.cget('image'), ctk.CTkImage)
+
+    def test_settings_icon_is_solid_neutral_gray(self):
+        icon = _settings_icon()
+        image = icon._light_image
+        self.assertEqual(image.getpixel((48, 48))[3], 0)
+        r, g, b, a = image.getpixel((48, 22))
+        self.assertEqual(a, 255)
+        self.assertGreaterEqual(r, 140)
+        self.assertLessEqual(r, 220)
+        self.assertLessEqual(max(r, g, b) - min(r, g, b), 16)
+        pixels = image.get_flattened_data() if hasattr(image, 'get_flattened_data') else image.getdata()
+        for pr, pg, pb, pa in pixels:
+            if pa > 0:
+                self.assertLessEqual(max(pr, pg, pb) - min(pr, pg, pb), 16)
+
+    def test_update_available_status_uses_yellow_or_red_never_blue(self):
+        from app.gui import ConduitGUI
+
+        gui = ConduitGUI.__new__(ConduitGUI)
+        gui._set_status = Mock()
+        gui.update_panel = SimpleNamespace(update=SimpleNamespace(critical=False))
+
+        gui._on_update_available("99.0")
+        args, kwargs = gui._set_status.call_args
+        self.assertEqual(args[1], "#f4cc58")
+        self.assertNotIn("cyan", args[1].lower())
+        self.assertNotIn("blue", args[1].lower())
+        self.assertIn("99.0", args[0])
+
+        gui._set_status.reset_mock()
+        gui.update_panel = SimpleNamespace(update=SimpleNamespace(critical=True))
+        gui._on_update_available("99.1")
+        args, kwargs = gui._set_status.call_args
+        self.assertEqual(args[1], "#f05252")
+        self.assertIn("Critical update", args[0])
 
 
 class MainWindowUpdateNavigationTests(unittest.TestCase):
