@@ -185,12 +185,12 @@ class VirtualPastePublisher:
         self._thread.start()
 
     def publish_and_paste(self, manifest, receiver):
-        self.start()
         enqueued_at = self._clock()
         foreground_hwnd = self._get_foreground_window()
         with self._idle:
             self._pending += 1
         self._queue.put((manifest, receiver, enqueued_at, foreground_hwnd))
+        self.start()
 
     def wait_until_idle(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout

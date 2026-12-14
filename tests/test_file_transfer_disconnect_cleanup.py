@@ -264,12 +264,19 @@ class DisconnectCleanupTests(unittest.TestCase):
             dismissed = []
             session.request_cancel = lambda: dismissed.append(True)
 
+            published = threading.Event()
+
             def publish(file_set, on_performed_drop):
+                published.set()
                 on_performed_drop(1)
                 return object()
 
             def pump():
-                if not reading.is_set():
+                if (
+                    threading.current_thread() is publisher._thread
+                    and published.is_set()
+                    and not reading.is_set()
+                ):
                     reading.set()
                     receiver.read_range(JOB, "copy.bin", 0, 4)
 
