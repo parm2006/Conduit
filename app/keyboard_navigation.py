@@ -59,6 +59,9 @@ def install_keyboard_navigation(window):
     if not isinstance(window, (tk.Tk, tk.Toplevel)) or getattr(window, '_keyboard_installed', False):
         return
     window._keyboard_installed = True
+    # On Windows Tk, 0x08 is NumLock (Mod1) while Alt is 0x20000.
+    is_win32 = window.tk.call('tk', 'windowingsystem') == 'win32'
+    ctrl_alt_mask = (0x0004 | 0x20000) if is_win32 else (0x0004 | 0x0008)
     ring = []
 
     def clear(event):
@@ -77,7 +80,7 @@ def install_keyboard_navigation(window):
             ring.append(edge)
 
     def traverse(event):
-        if event.state & 0x0c:  # Preserve Control and Alt shortcuts.
+        if event.state & ctrl_alt_mask:  # Preserve Control and Alt shortcuts.
             return
         controls = sorted(_visible_controls(window), key=lambda w: (w.winfo_rooty(), w.winfo_rootx()))
         if not controls:
@@ -97,7 +100,7 @@ def install_keyboard_navigation(window):
 
     def activate(event):
         control = _control(event.widget)
-        if control is None or not _enabled(control) or event.state & 0x0c:
+        if control is None or not _enabled(control) or event.state & ctrl_alt_mask:
             return
         if isinstance(control, _FIELDS):
             if isinstance(control, ctk.CTkComboBox) and event.keysym in ('Down', 'F4'):

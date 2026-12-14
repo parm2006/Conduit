@@ -9,6 +9,7 @@
 - **Open extension folder** and **Copy folder path** controls in **⚙ Settings → Browser handoff**, plus an updated [docs/chrome-handoff.md](docs/chrome-handoff.md) guide.
 - Live **Remote Mode** toggling while the Server is running so you can switch Remote Mode on or off without restarting the Server or disconnecting Clients.
 - MAC-address-based saved machines & **⚙ Settings → Machine info**: first connection by IP saves each peer's Windows name, current IPv4 address, and MAC address; saved Servers appear by name (while showing the resolved IP underneath), automatically update if renamed, resolve DHCP IP changes via ARP and privacy-preserving LAN discovery, and keep TLS certificate trust pinned across IP changes. Both **IP** and **MAC** are shown in **Settings → Machine info**.
+- **Force update** button in **⚙ Settings → Updates** to re-download, SHA-256 verify, and reinstall the latest published release for the current channel even when the version number matches (e.g. a refreshed `7.3.3` build).
 
 ### Changed
 
@@ -21,6 +22,7 @@
 - Automatically wake Chrome unelevated (via Windows Explorer shell automation) and reuse its lone blank window when a browser handoff targets a PC where Chrome has no open windows, while revoking stale browser capabilities cleanly on Chrome/client disconnect and keeping Server capture-overlay focus during incoming handoffs.
 - Reduced false Client disconnects over Wi-Fi by increasing the heartbeat watchdog timeout (`6s` -> `15s`) and edge handoff timeout (`0.75s` -> `2.5s`), and recovering cleanly back to the Server on a single transient handoff timeout without dropping the Client connection.
 - Eliminated file-transfer throughput bottlenecks: enabled `TCP_NODELAY` and 1 MiB socket buffers on the Client/Server file lane, increased the sender sliding window (`1 MiB` -> `4 MiB`) with multi-file pipelining and per-chunk incompressible bailout, kept a persistent read handle + 1-record decrypt cache (and removed unnecessary ephemeral `fsync`) in `StagedFile`, switched `VirtualPastePublisher`'s COM STA loop to event-driven `MsgWaitForMultipleObjects` with throttled Explorer popup observation, and switched transfer toast speeds to a rolling 2-second window.
+- Fixed keyboard `Tab` / `Shift+Tab` traversal and `Enter`/`Space` button activation being skipped on Windows whenever **NumLock** is on (Windows Tk sets `0x08` for NumLock and `0x20000` for Alt), ensuring every visible control except the status/error box is keyboard-accessible.
 
 ## [7.3.2] - 2026-12-13
 

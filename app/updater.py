@@ -49,7 +49,7 @@ class Download:
     size: int
 
 
-def select_update(releases, current=PRODUCT_VERSION):
+def select_update(releases, current=PRODUCT_VERSION, *, allow_same_version=False):
     current_key = version_key(current)
     preview = '-' in current
     candidates = []
@@ -59,7 +59,8 @@ def select_update(releases, current=PRODUCT_VERSION):
                 continue
             version = release['tag_name'].removeprefix('v')
             key = version_key(version)
-            if key <= current_key or ('-' in version and not preview):
+            too_old = key < current_key if allow_same_version else key <= current_key
+            if too_old or ('-' in version and not preview):
                 continue
             filename = f'Conduit-v{version}-Setup.exe'
             assets = {asset['name']: asset for asset in release['assets']}
@@ -96,7 +97,7 @@ def fetch_url(url):
     return response
 
 
-def check_for_updates(current=PRODUCT_VERSION, *, fetch=fetch_url):
+def check_for_updates(current=PRODUCT_VERSION, *, fetch=fetch_url, allow_same_version=False):
     with fetch(API_URL) as response:
         data = response.read(2 * 1024 * 1024 + 1)
     if len(data) > 2 * 1024 * 1024:
@@ -104,7 +105,7 @@ def check_for_updates(current=PRODUCT_VERSION, *, fetch=fetch_url):
     releases = json.loads(data)
     if not isinstance(releases, list):
         raise ValueError('Invalid release listing')
-    return select_update(releases, current)
+    return select_update(releases, current, allow_same_version=allow_same_version)
 
 
 def download_update(update, directory=None, *, fetch=fetch_url):

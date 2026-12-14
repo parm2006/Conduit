@@ -29,7 +29,15 @@ class UpdatePanel(ctk.CTkFrame):
         self.status = ctk.CTkLabel(self, text='Check for a newer version.', wraplength=290)
         self.status.pack(pady=6)
         self.action = ctk.CTkButton(self, text='Check for updates', command=self.check)
-        self.action.pack(pady=(4, 14))
+        self.action.pack(pady=(4, 6))
+        self.force_action = ctk.CTkButton(
+            self,
+            text='Force update',
+            fg_color='transparent',
+            border_width=1,
+            command=self.force_update,
+        )
+        self.force_action.pack(pady=(0, 14))
         # Check on the next Tk turn in every build; installation eligibility
         # only gates the existing install controls, never update discovery.
         self.timer = self.after(0, self.check)
@@ -47,7 +55,14 @@ class UpdatePanel(ctk.CTkFrame):
         self.busy = True
         self._notify_status('checking' if operation == 'check' else 'downloading')
         self.action.configure(state='disabled')
-        self.status.configure(text='Checking GitHub…' if operation == 'check' else 'Downloading and verifying…')
+        self.force_action.configure(state='disabled')
+        if operation == 'check':
+            busy_text = 'Checking GitHub…'
+        elif operation == 'force':
+            busy_text = 'Fetching and verifying latest release…'
+        else:
+            busy_text = 'Downloading and verifying…'
+        self.status.configure(text=busy_text)
 
         def worker():
             try:
@@ -62,6 +77,15 @@ class UpdatePanel(ctk.CTkFrame):
     def check(self):
         self._start('check', check_for_updates)
 
+    def force_update(self):
+        def work():
+            release = check_for_updates(allow_same_version=True)
+            if release is None:
+                return None
+            return release, download_update(release)
+
+        self._start('force', work)
+
     def _download(self):
         update = self.update
         self._start('download', lambda: download_update(update))
@@ -75,9 +99,11 @@ class UpdatePanel(ctk.CTkFrame):
             return
         self.busy = False
         self.action.configure(state='normal')
+        self.force_action.configure(state='normal')
         if error:
             self._notify_status('error')
-            self.status.configure(text=f'Could not {operation} the update. Check your connection and try again.')
+            action_label = 'download' if operation == 'force' else operation
+            self.status.configure(text=f'Could not {action_label} the update. Check your connection and try again.')
             self.action.configure(text='Check again', command=self.check)
         elif operation == 'check':
             self.update, self.download = result, None
@@ -91,6 +117,25 @@ class UpdatePanel(ctk.CTkFrame):
                 self.action.configure(text='Download update', command=self._download)
                 if self.on_available is not None:
                     self.on_available(result.version)
+        elif operation == 'force':
+            if result is None:
+                self.update, self.download = None, None
+                self._notify_status('current')
+                self.status.configure(text='No release is available for this channel.')
+                self.action.configure(text='Check again', command=self.check)
+            else:
+                self.update, self.download = result
+                self._notify_status('downloaded')
+                if can_install():
+                    self.status.configure(
+                        text=f'Conduit {self.update.version} verified. Installing will close Conduit and disconnect active sessions.'
+                    )
+                    self.action.configure(text='Install update', command=self._install)
+                else:
+                    self.status.configure(
+                        text=f'Download verified: {self.download.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.'
+                    )
+                    self.action.configure(text='Check again', command=self.check)
         else:
             self.download = result
             self._notify_status('downloaded')

@@ -84,6 +84,46 @@ class KeyboardTests(unittest.TestCase):
         self.key('<space>')
         self.assertEqual(options.get(), 'One')
 
+    def test_numlock_and_capslock_do_not_block_tab_or_button_activation(self):
+        entry = ctk.CTkEntry(self.root)
+        entry.pack()
+        clicked = Mock()
+        button = ctk.CTkButton(self.root, text='Connect', command=clicked)
+        button.pack()
+        status_box = ctk.CTkTextbox(self.root, height=60)
+        status_box.pack()
+        self.root.update()
+        self.root.focus_force()
+        entry._entry.focus_set()
+        self.root.update()
+
+        # On Windows Tk, 0x08 is NumLock and 0x02 is CapsLock; Tab/Return/Space must still work.
+        self.root.focus_get().event_generate('<Tab>', state=0x08)
+        self.root.update()
+        self.assertIs(_control(self.root.focus_get()), button)
+
+        self.root.focus_get().event_generate('<Return>', state=0x0A)
+        self.root.update()
+        clicked.assert_called_once()
+
+        # Pressing Tab again wraps to entry and never visits the status textbox.
+        self.root.focus_get().event_generate('<Tab>', state=0x08)
+        self.root.update()
+        self.assertIs(_control(self.root.focus_get()), entry)
+
+        # Control+Tab (0x04) and Windows Alt+Tab (0x20000) are not hijacked by our traverse().
+        status_box._textbox.configure(takefocus=False)
+        self.root.focus_get().event_generate('<Tab>', state=0x04)
+        self.root.update()
+        self.assertIsNot(_control(self.root.focus_get()), button)
+
+        entry._entry.focus_set()
+        self.root.update()
+        if self.root.tk.call('tk', 'windowingsystem') == 'win32':
+            self.root.focus_get().event_generate('<Tab>', state=0x20000)
+            self.root.update()
+            self.assertIsNot(_control(self.root.focus_get()), button)
+
 
 class MainKeyboardTests(unittest.TestCase):
     @patch('app.update_panel.check_for_updates', return_value=None)

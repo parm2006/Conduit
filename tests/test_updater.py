@@ -78,6 +78,14 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(select_update([release('7.3.2')], '7.3.2-beta.10').version, '7.3.2')
         self.assertIsNone(select_update([release('7.3.1')], '7.3.2-beta.1'))
 
+    def test_allow_same_version_selects_matching_release_for_force_update(self):
+        releases = [release('7.3.3'), release('7.3.2')]
+        self.assertIsNone(select_update(releases, '7.3.3'))
+        forced = select_update(releases, '7.3.3', allow_same_version=True)
+        self.assertIsNotNone(forced)
+        self.assertEqual(forced.version, '7.3.3')
+        self.assertIsNone(select_update([release('7.3.2')], '7.3.3', allow_same_version=True))
+
     def test_drafts_missing_checksums_and_foreign_urls_are_ignored(self):
         bad = release('9.0.0'); bad['assets'][0]['browser_download_url'] = 'https://evil.example/setup.exe'
         draft = release('8.0.0'); draft['draft'] = True

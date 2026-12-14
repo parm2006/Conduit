@@ -677,6 +677,7 @@ class ConduitGUI(ctk.CTk):
         self.repair_btn.pack(pady=5)
 
         self.status_text = ctk.CTkTextbox(self, height=92, wrap="word")
+        self.status_text._textbox.configure(takefocus=False)
         self.status_text.grid(row=1, column=0, padx=20, pady=(0, 14), sticky="nsew")
         self._set_status("Status: Idle", "gray", error_code=OK)
         
