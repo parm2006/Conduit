@@ -635,7 +635,10 @@ class TopologyEditor(ctk.CTkFrame):
             self.cancel_button.lift()
 
     def keyboard_clients(self):
-        return [m for m in self.state.draft.machines if m.machine_id != self.state.draft.server_id]
+        return [
+            m for m in self.state.draft.machines
+            if m.group.machine_id != self.state.draft.server_id
+        ]
 
     def _keyboard_clear(self, event):
         self._keyboard_client = None
@@ -645,12 +648,16 @@ class TopologyEditor(ctk.CTkFrame):
         clients = self.keyboard_clients()
         if not clients:
             return
-        index = next((i for i, m in enumerate(clients) if m.machine_id == self._keyboard_client), 0)
+        index = next(
+            (i for i, m in enumerate(clients) if m.group.machine_id == self._keyboard_client),
+            0,
+        )
         key = event.keysym
         if key in ('Return', 'space'):
             index = (index + 1) % len(clients)
         current = clients[index]
-        self._keyboard_client = current.machine_id
+        current_id = current.group.machine_id
+        self._keyboard_client = current_id
         moves = {'Left': (-1, 0), 'Right': (1, 0), 'Up': (0, -1), 'Down': (0, 1)}
         if key in moves:
             dx, dy = moves[key]
@@ -658,7 +665,7 @@ class TopologyEditor(ctk.CTkFrame):
             x, y = current.x + dx, current.y + dy
             if (0 <= x + grid.origin_column < grid.columns and
                     0 <= y + grid.origin_row < grid.rows):
-                self.state.move_machine(current.machine_id, x, y)
+                self.state.move_machine(current_id, x, y)
         self._render()
         return 'break'
 

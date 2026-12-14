@@ -127,6 +127,7 @@ class PairingDialog:
         )
         self.code.grid(row=2, column=0, padx=20, pady=6, sticky="ew")
         self.details = ctk.CTkTextbox(self.window, wrap="word", height=115)
+        self.details._textbox.configure(takefocus=False)
         self.details.grid(row=3, column=0, padx=20, pady=8, sticky="nsew")
         self.details.insert(
             "1.0",

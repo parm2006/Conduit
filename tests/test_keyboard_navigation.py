@@ -171,6 +171,61 @@ class MainKeyboardTests(unittest.TestCase):
             root.client_disconnect_btn.pack(pady=10)
             root.client_password_entry._entry.focus_set()
             self.assertIn(root.client_disconnect_btn, [press('<Tab>') for _ in range(3)])
+
+            # Server (Host) tab (idle + connected client) must traverse every control without error,
+            # including with Windows NumLock (0x08) active, and never land on status_text.
+            from app.display_topology import Display, MachineDisplayGroup, NativeRect
+            from app.keyboard_navigation import _visible_controls, _visual_order
+
+            root.tabview.set('Server (Host)')
+            root.update()
+            root.firewall_action_btn.pack(side='right', padx=(8, 0))
+            client_group = MachineDisplayGroup(
+                'client-kbd-1',
+                'Laptop',
+                (Display('disp-1', NativeRect(0, 0, 1920, 1080), 96, 0, True),),
+            )
+            root.topology_editor.state.add_client(client_group)
+            root.topology_editor.state.move_machine('client-kbd-1', -1, 0)
+            root.topology_editor._render()
+            root.update()
+            root.focus_set()
+            root.update()
+            expected_server = _visual_order(_visible_controls(root))
+            visited_server = []
+            for _ in range(len(expected_server)):
+                (root.focus_get() or root).event_generate('<Tab>', state=0x08)
+                root.update()
+                if errors:
+                    raise errors[0]
+                self.assertIsNot(root.focus_get(), root.status_text._textbox)
+                visited_server.append(_control(root.focus_get()))
+            self.assertEqual(visited_server, expected_server)
+            self.assertIn(root.server_port_entry, visited_server)
+            self.assertIn(root.server_password_entry, visited_server)
+            self.assertIn(root.firewall_action_btn, visited_server)
+            self.assertIn(root.topology_editor.canvas, visited_server)
+            self.assertIn(root.server_start_btn, visited_server)
+            self.assertIn(root.remote_mode_toggle, visited_server)
+            self.assertIn(nav.button, visited_server)
+
+            # Startup section row order must put Open on startup before its OptionMenu.
+            nav.show()
+            nav.open_section('Startup')
+            sp = nav.sections['Startup']
+            sp.enabled.set(True)
+            sp.choice.set('Specific networks only')
+            sp.names = ['HomeWiFi']
+            sp.save.configure(state='normal')
+            sp.refresh()
+            root.update()
+            startup_controls = _visual_order(_visible_controls(root))
+            self.assertEqual(startup_controls[0].cget('text'), 'Open on startup')
+            self.assertIs(startup_controls[1], sp.choice)
+            self.assertIn(sp.entry, startup_controls)
+            self.assertIn(sp.current, startup_controls)
+            self.assertIn(sp.save, startup_controls)
+            self.assertIs(startup_controls[-1], nav.back)
         finally:
             for token in root.tk.call('after', 'info'):
                 root.tk.call('after', 'cancel', token)

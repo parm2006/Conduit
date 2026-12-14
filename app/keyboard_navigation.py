@@ -55,6 +55,23 @@ def _reveal(widget):
         parent = parent.master
 
 
+def _visual_order(widgets):
+    """Order controls top-to-bottom, grouping same-row widgets left-to-right."""
+    ordered = sorted(widgets, key=lambda w: (w.winfo_rooty() + w.winfo_height() // 2, w.winfo_rootx()))
+    rows = []
+    for widget in ordered:
+        cy = widget.winfo_rooty() + widget.winfo_height() // 2
+        if rows and abs(cy - rows[-1][0]) <= 14:
+            rows[-1][1].append(widget)
+        else:
+            rows.append((cy, [widget]))
+    result = []
+    for _cy, row in rows:
+        row.sort(key=lambda w: (w.winfo_rootx(), w.winfo_rooty()))
+        result.extend(row)
+    return result
+
+
 def install_keyboard_navigation(window):
     if not isinstance(window, (tk.Tk, tk.Toplevel)) or getattr(window, '_keyboard_installed', False):
         return
@@ -82,7 +99,7 @@ def install_keyboard_navigation(window):
     def traverse(event):
         if event.state & ctrl_alt_mask:  # Preserve Control and Alt shortcuts.
             return
-        controls = sorted(_visible_controls(window), key=lambda w: (w.winfo_rooty(), w.winfo_rootx()))
+        controls = _visual_order(_visible_controls(window))
         if not controls:
             return
         current = _control(event.widget)
@@ -123,5 +140,6 @@ def install_keyboard_navigation(window):
     window.bind('<FocusOut>', clear, add='+')
     window.bind('<Tab>', traverse, add='+')
     window.bind('<Shift-Tab>', traverse, add='+')
+    window.bind('<ISO_Left_Tab>', traverse, add='+')
     for key in ('Return', 'KP_Enter', 'space', 'Down', 'F4'):
         window.bind(f'<{key}>', activate, add='+')
