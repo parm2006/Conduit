@@ -110,8 +110,69 @@ def _find(folder, name, executable, arguments=''):
     return task
 
 
+# Setup never calls Wi-Fi APIs itself (keeps the installer free of raw
+# wlanapi calls). Its "+ Current Wi-Fi" button writes this placeholder, which
+# the installed helper resolves to the connected network. Keep in sync with
+# CURRENT_WIFI_PLACEHOLDER in installer/Conduit.nsi.
+CURRENT_WIFI_PLACEHOLDER = '(current Wi-Fi network)'
+
+
+def _current_wifi_names():
+    from app.wifi_startup import connected_ssids
+    names = []
+    for raw in connected_ssids():
+        try:
+            name = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _read_networks_file(path, *, current_names=None):
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ValueError("Networks file was not found.")
+    raw = file_path.read_bytes()
+    if len(raw) > 8192:
+        raise ValueError("Networks file is too large.")
+    if raw.startswith(b'\xff\xfe') or b'\x00' in raw:
+        text = raw.decode('utf-16-le').lstrip('\ufeff')
+    else:
+        text = raw.decode('utf-8-sig')
+    from app.wifi_startup import validate_names
+    names = [line for line in text.splitlines() if line != '']
+    if CURRENT_WIFI_PLACEHOLDER in names:
+        if names.count(CURRENT_WIFI_PLACEHOLDER) > 1:
+            raise ValueError("That network is already listed.")
+        names = [name for name in names if name != CURRENT_WIFI_PLACEHOLDER]
+        try:
+            detected = (current_names or _current_wifi_names)()
+        except Exception:
+            detected = []
+        for name in detected:
+            if name not in names and len(names) < 10:
+                names.append(name)
+        if not names:
+            # Nothing to match (e.g. Ethernet only): fall back to manual
+            # launch instead of failing the whole install.
+            return []
+    return validate_names(names)
+
+
 def run_startup_helper(arguments, *, networks=None):
-    if arguments not in (['enable'], ['manual'], ['remove'], ['setup'], ['wifi'], ['read'], ['check']):
+    is_wifi_file = (
+        isinstance(arguments, list)
+        and len(arguments) == 3
+        and arguments[0] == 'wifi'
+        and arguments[1] == '--networks-file'
+        and isinstance(arguments[2], str)
+        and bool(arguments[2])
+    )
+    if not is_wifi_file and arguments not in (
+        ['enable'], ['manual'], ['remove'], ['setup'], ['wifi'], ['read'], ['check']
+    ):
         return 2
     # An elevated task may only execute the protected installed binary, never
     # a downloaded portable copy or a Python script in a user-writable checkout.
@@ -121,6 +182,14 @@ def run_startup_helper(arguments, *, networks=None):
     executable = Path(sys.executable).resolve()
     if executable != _installed_path().resolve() or not ctypes.windll.shell32.IsUserAnAdmin():
         return 2
+    if is_wifi_file:
+        try:
+            networks = _read_networks_file(arguments[2])
+        except (OSError, ValueError):
+            return 2
+        arguments = ['wifi'] if networks else ['manual']
+        if not networks:
+            networks = None
     return _manage_tasks(arguments, str(executable), networks)
 
 
@@ -217,7 +286,7 @@ def _manage_tasks(arguments, executable, networks, *, require_existing=False):
             else:
                 folder.DeleteTask(name, 0)
             raise
-        if existing is not None and not installing:
+        if require_existing:
             return 0
         import winreg
 

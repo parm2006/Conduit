@@ -194,3 +194,106 @@ class ClusterBrowserRouterTests(unittest.TestCase):
         self.assertFalse(router.stage_candidate("client-a-session", "client-a", candidate))
         self.clock[0] += 61
         self.assertTrue(router.stage_candidate("client-a-session", "client-a", candidate))
+
+    def test_wake_on_missing_destination_dispatches_after_late_capability_and_enforces_cooldown(self):
+        wakes = []
+        router = ClusterBrowserRouter(
+            server_session_id="server",
+            endpoint_available=lambda session: session != "gone",
+            send=lambda session, message: self.sent.append((session, message)) or True,
+            now=lambda: self.clock[0],
+            enqueue=self.queued.append,
+            wake_destination=lambda session: wakes.append(session) or True,
+            wake_cooldown_seconds=10.0,
+            wake_route_ttl_seconds=15.0,
+        )
+        router.register_capability("client-a-session", "client-a", "source-1")
+        candidate = {
+            "protocol": 1, "gesture_id": "1" * 32,
+            "source_display_id": "display-a", "source_side": "right",
+            "topology_version": 7, "incognito": False, "total_count": 1,
+            "entries": [{"source_index": 0, "url": "https://example.test", "active": True}],
+            "complete_capture": True,
+        }
+        ticket1 = router.authorize_edge(
+            "client-a-session", "client-a", "client-b-session", "client-b", 7,
+            gesture_id="1" * 32, source_display_id="display-a", source_side="right",
+        )
+        self.assertIsNotNone(ticket1)
+        self._run_queued()
+        self.assertEqual(wakes, ["client-b-session"])
+        self.assertTrue(router.stage_candidate("client-a-session", "client-a", candidate))
+
+        # Second edge before cooldown elapses does not double-wake
+        candidate2 = dict(candidate, gesture_id="2" * 32)
+        ticket2 = router.authorize_edge(
+            "client-a-session", "client-a", "client-b-session", "client-b", 7,
+            gesture_id="2" * 32, source_display_id="display-a", source_side="right",
+        )
+        self.assertIsNotNone(ticket2)
+        self._run_queued()
+        self.assertEqual(wakes, ["client-b-session"])
+
+        # Mismatched machine identity must not dispatch a staged wake route
+        impostor_router = ClusterBrowserRouter(
+            server_session_id="server",
+            endpoint_available=lambda session: session != "gone",
+            send=lambda session, message: self.sent.append((session, message)) or True,
+            now=lambda: self.clock[0],
+            enqueue=self.queued.append,
+            wake_destination=lambda session: wakes.append(session) or True,
+            wake_cooldown_seconds=10.0,
+            wake_route_ttl_seconds=15.0,
+        )
+        impostor_router.register_capability("client-a-session", "client-a", "source-1")
+        impostor_ticket = impostor_router.authorize_edge(
+            "client-a-session", "client-a", "client-b-session", "client-b", 7,
+            gesture_id="4" * 32, source_display_id="display-a", source_side="right",
+        )
+        self.assertIsNotNone(impostor_ticket)
+        self.assertTrue(impostor_router.stage_candidate("client-a-session", "client-a", dict(candidate, gesture_id="4" * 32)))
+        impostor_router.register_capability("client-b-session", "impostor", "bad-epoch", "bad-inst")
+        self._run_queued()
+        self.assertEqual(self.sent, [])
+
+        # Matching destination capability arrives before 15s wake TTL and dispatches candidate1
+        self.clock[0] += 3.0
+        router.register_capability("client-b-session", "client-b", "receiver-1", "browser-b")
+        self._run_queued()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "client-b-session")
+        self.assertEqual(self.sent[0][1]["browser_instance_id"], "browser-b")
+
+    def test_wake_route_expires_after_ttl_and_revoked_capability_triggers_fresh_wake(self):
+        wakes = []
+        router = ClusterBrowserRouter(
+            server_session_id="server",
+            endpoint_available=lambda session: True,
+            send=lambda session, message: self.sent.append((session, message)) or True,
+            now=lambda: self.clock[0],
+            enqueue=self.queued.append,
+            wake_destination=lambda session: wakes.append(session) or True,
+            wake_cooldown_seconds=10.0,
+            wake_route_ttl_seconds=15.0,
+        )
+        router.register_capability("client-a-session", "client-a", "source-1")
+        router.register_capability("client-b-session", "client-b", "receiver-1", "browser-b")
+        self.assertTrue(router.revoke_capability("client-b-session", browser_instance_id="browser-b", receiver_epoch="receiver-1"))
+        ticket = router.authorize_edge(
+            "client-a-session", "client-a", "client-b-session", "client-b", 7,
+            gesture_id="3" * 32, source_display_id="display-a", source_side="right",
+        )
+        self.assertIsNotNone(ticket)
+        self.assertTrue(router.stage_candidate("client-a-session", "client-a", {
+            "protocol": 1, "gesture_id": "3" * 32,
+            "source_display_id": "display-a", "source_side": "right",
+            "topology_version": 7, "incognito": False, "total_count": 1,
+            "entries": [{"source_index": 0, "url": "https://example.test", "active": True}],
+            "complete_capture": True,
+        }))
+        self._run_queued()
+        self.assertEqual(wakes, ["client-b-session"])
+        self.clock[0] += 16.0
+        router.register_capability("client-b-session", "client-b", "receiver-2", "browser-b")
+        self._run_queued()
+        self.assertEqual(self.sent, [])

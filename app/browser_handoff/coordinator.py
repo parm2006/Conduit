@@ -288,6 +288,10 @@ class BrowserHandoffCoordinator:
                 closed = True
             except Exception:
                 pass
+        if closed and task.token and getattr(task.token, "hwnd", None):
+            discard = getattr(self.move_tracker, "discard_session", None)
+            if callable(discard):
+                discard(task.token.hwnd, reason="source_window_closed")
         self._stage(task, "source_window_closed", success=closed)
 
     def _log_invalidation(self, task, completion):

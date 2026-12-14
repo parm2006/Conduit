@@ -29,6 +29,24 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(hello.browser_instance_id, "browser-a")
         self.assertEqual(hello.browser_process_id, 456)
 
+    def test_relay_hello_without_browser_identity_is_marked_for_desktop_derivation(self):
+        hello = validate_bridge_hello({
+            "type": "bridge_hello", "browser_instance_id": "browser-a", "host_pid": 123,
+        }, client_pid=123)
+
+        self.assertEqual((hello.browser_process_id, hello.browser_process_created), (0, 0))
+        with self.assertRaisesRegex(BridgeProtocolError, "hello_fields"):
+            validate_bridge_hello({
+                "type": "bridge_hello", "browser_instance_id": "browser-a",
+                "host_pid": 123, "browser_process_id": 456,
+            }, client_pid=123)
+        with self.assertRaisesRegex(BridgeProtocolError, "process_identity"):
+            validate_bridge_hello({
+                "type": "bridge_hello", "browser_instance_id": "browser-a",
+                "host_pid": 123, "browser_process_id": 0,
+                "browser_process_created": 0,
+            }, client_pid=123)
+
     def test_hello_rejects_spoofed_host_pid_and_unknown_fields(self):
         with self.assertRaisesRegex(BridgeProtocolError, "host_identity"):
             validate_bridge_hello({

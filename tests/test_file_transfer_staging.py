@@ -126,6 +126,32 @@ class StagedFileTests(unittest.TestCase):
                 staged.read_available(0, len(content))
             staged.abort()
 
+    def test_sequential_subchunk_reads_reuse_cached_decrypted_record(self):
+        content = b"0123456789abcdef" * 16  # 256 bytes in one record
+        with tempfile.TemporaryDirectory() as directory:
+            staged = StagedFile(
+                Path(directory), "job", "cached.bin", len(content),
+                hashlib.sha256(content).hexdigest(),
+            )
+            staged.write(0, content)
+            decrypt_calls = 0
+            orig_cipher = staged._cipher
+
+            class CountingCipher:
+                def encrypt(self, nonce, data, aad):
+                    return orig_cipher.encrypt(nonce, data, aad)
+
+                def decrypt(self, nonce, ciphertext, aad):
+                    nonlocal decrypt_calls
+                    decrypt_calls += 1
+                    return orig_cipher.decrypt(nonce, ciphertext, aad)
+
+            staged._cipher = CountingCipher()
+            pieces = [staged.read_available(offset, 64) for offset in range(0, len(content), 64)]
+            self.assertEqual(b"".join(pieces), content)
+            self.assertEqual(decrypt_calls, 1)
+            staged.abort()
+
 
 if __name__ == "__main__":
     unittest.main()

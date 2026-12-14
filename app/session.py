@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from app.hashing import new_hasher
+from app.machine_network import normalize_mac
 import hmac
 import ipaddress
 import secrets
@@ -68,6 +69,7 @@ class ClientSession:
     draft_placement: object = None
     cancellation_state: object = None
     replacement_color: str | None = None
+    peer_mac: str | None = None
 
     @property
     def ready(self):
@@ -129,6 +131,7 @@ class _PendingCandidate:
     admission: SessionAdmission
     peer_address: str | None
     control_lane: object
+    peer_mac: str | None = None
 
 
 class SessionRegistry:
@@ -168,6 +171,7 @@ class SessionRegistry:
         peer_identity,
         windows_name,
         peer_address=None,
+        peer_mac=None,
         lane=None,
     ):
         candidate_bytes = (
@@ -198,6 +202,7 @@ class SessionRegistry:
         if not isinstance(windows_name, str) or not windows_name.strip():
             raise SessionAuthenticationError("Windows name is invalid")
         peer_address = self._normalize_peer_address(peer_address)
+        normalized_mac = normalize_mac(peer_mac) if peer_mac else None
         now = self._clock()
         with self._defer_disconnects() as disconnect:
             if len(self._sessions) >= self._capacity:
@@ -217,7 +222,7 @@ class SessionRegistry:
                     self._unique_label(windows_name),
                     now + self._candidate_timeout,
                 )
-                self._pending = _PendingCandidate(admission, peer_address, lane)
+                self._pending = _PendingCandidate(admission, peer_address, lane, peer_mac=normalized_mac)
                 self._candidate_events[admission.session_id] = threading.Event()
                 self._candidate_expiry_handle = self._scheduler(
                     self._candidate_timeout,
@@ -234,6 +239,7 @@ class SessionRegistry:
                 slot,
                 CLIENT_SLOT_COLORS[slot - 1],
                 now,
+                peer_mac=normalized_mac,
             )
 
     def bind_lane(
@@ -411,6 +417,7 @@ class SessionRegistry:
                 self._clock(),
                 label=pending.admission.label,
                 session_id=pending.admission.session_id,
+                peer_mac=pending.peer_mac,
             )
             self._sessions[admission.session_id].replacement_color = color
             return self._publish_candidate_resolution_locked(admission)
@@ -452,6 +459,7 @@ class SessionRegistry:
         *,
         label=None,
         session_id=None,
+        peer_mac=None,
     ):
         session_id = session_id or uuid.uuid4().hex
         label = label or self._unique_label(windows_name)
@@ -466,6 +474,7 @@ class SessionRegistry:
             color=color,
             created_at=now,
             deadline=now + self._lane_timeout,
+            peer_mac=peer_mac,
         )
         self._sessions[session_id] = session
         data_token = self._issue_locked(session, "data")

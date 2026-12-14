@@ -167,3 +167,154 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         view.receiver.stop.assert_called_once()
         view.map_window.close.assert_called_once()
         view.gui.after_cancel.assert_called_once_with('tick')
+
+    def test_network_unregister_callback_and_video_receiver_stop_prevents_duplicates(self):
+        from app.network import NetworkClient, NetworkServer
+        from app.remote_video import ServerVideoReceiver
+
+        srv_ctrl = NetworkServer('secret', role='control')
+        srv_data = NetworkServer('secret', role='data')
+        cli = NetworkClient('secret', role='data')
+
+        cb = lambda _msg: None
+        srv_ctrl.register_callback('stream_started', cb)
+        cli.register_callback('remote_video_frame', cb)
+        self.assertTrue(srv_ctrl.unregister_callback('stream_started', cb))
+        self.assertFalse(srv_ctrl.unregister_callback('stream_started', cb))
+        self.assertTrue(cli.unregister_callback('remote_video_frame', cb))
+        self.assertFalse(cli.unregister_callback('remote_video_frame', cb))
+
+        receiver = ServerVideoReceiver.__new__(ServerVideoReceiver)
+        receiver.server = SimpleNamespace(control_network=srv_ctrl, data_network=srv_data)
+        receiver._stop = Mock()
+        receiver._wake = Mock()
+        receiver._lock = Mock(__enter__=Mock(), __exit__=Mock(return_value=False))
+        srv_data.register_callback('remote_video_frame', receiver.receive)
+        srv_ctrl.register_callback('stream_started', receiver._on_stream_started)
+
+        receiver.stop()
+        self.assertEqual(srv_data.callbacks.get('remote_video_frame'), [])
+        self.assertEqual(srv_ctrl.callbacks.get('stream_started'), [])
+
+    def test_server_set_remote_viewport_updates_live_topology_and_returns_cursor(self):
+        from app.display_topology import Display, DraftTopology, MachineDisplayGroup, PlacedMachine
+        from app.server import ConduitServer
+
+        srv_group = MachineDisplayGroup('server', 'Server', (
+            Display('s', NativeRect(0, 0, 100, 100), 100, 0, True),
+        ))
+        cli_group = MachineDisplayGroup('client', 'Client', (
+            Display('c', NativeRect(0, 0, 100, 100), 100, 0, True),
+            Display('c2', NativeRect(100, 0, 200, 100), 100, 0, False),
+        ))
+        topology = (
+            DraftTopology('server', (PlacedMachine(srv_group, 0, 0), PlacedMachine(cli_group, 1, 0)))
+            .validate().validated.activate(7)
+        )
+
+        server = ConduitServer.__new__(ConduitServer)
+        server.input_handler = Mock()
+        server.session_registry = SimpleNamespace(active_sessions=lambda: ())
+        server.pressed_keys = set()
+        server.on_capture_stop = None
+        server.routing_suspended = False
+        server.control_connected = True
+        server.active_topology = topology
+        server.input_router = None
+        server.remote_viewport = None
+        returned = []
+        active_remote = [True]
+        server._remote_destination_active = lambda: active_remote[0]
+        server._return_cursor_to_server = lambda: (active_remote.__setitem__(0, False), returned.append(True))
+
+        self.assertTrue(server.set_remote_viewport((100, 100)))
+        self.assertEqual(returned, [True])
+        self.assertEqual(server.remote_viewport, (100, 100))
+        self.assertEqual(server.input_router.topology.version, 7)
+        self.assertEqual(server.input_router.remote_viewport, (100, 100))
+        self.assertEqual(
+            server.input_router.topology.resolve_edge('client', 'c', 'right', 0.5).mapping.destination_display_id,
+            'c2',
+        )
+
+        self.assertTrue(server.set_remote_viewport(None))
+        self.assertIsNone(server.remote_viewport)
+        self.assertEqual(server.input_router.topology.version, 7)
+        self.assertIsNone(server.input_router.remote_viewport)
+        with self.assertRaises(KeyError):
+            server.input_router.topology.resolve_edge('client', 'c', 'right', 0.5)
+
+    def test_gui_remote_mode_live_toggle_lifecycle_and_rollback(self):
+        from app.error_codes import REMOTE_VIEW_START_FAILED
+        from app.gui import ConduitGUI
+
+        class Var:
+            def __init__(self, value=False):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = bool(value)
+
+        primary = NativeRect(0, 0, 1920, 1080)
+        topology = SimpleNamespace(
+            server_id='server',
+            machines=(SimpleNamespace(group=SimpleNamespace(
+                machine_id='server',
+                displays=(SimpleNamespace(enabled=True, primary=True, rect=primary),),
+            )),),
+        )
+
+        gui = ConduitGUI.__new__(ConduitGUI)
+        gui.remote_mode_var = Var(True)
+        gui.remote_view = None
+        gui.overlay = None
+        gui.overlay_active = False
+        gui.server = None
+        gui._init_overlay = Mock(side_effect=lambda: setattr(gui, 'overlay', Mock(winfo_exists=lambda: True)))
+        gui.stop_server = Mock()
+        gui._set_status = Mock()
+
+        # Server not running -> no-op, selection stays for next Start Server
+        gui._on_remote_mode_toggled()
+        self.assertIsNone(gui.remote_view)
+        gui._init_overlay.assert_not_called()
+
+        # Live toggle OFF -> ON while Server is running
+        gui.server = SimpleNamespace(
+            _running=True,
+            active_topology=topology,
+            set_remote_viewport=Mock(return_value=True),
+        )
+        fake_view = SimpleNamespace(viewport=(1920, 1080), close=Mock())
+        with patch('app.remote_view.RemoteView', return_value=fake_view) as rv_cls:
+            gui._on_remote_mode_toggled()
+        rv_cls.assert_called_once_with(gui, gui.server, primary)
+        self.assertIs(gui.remote_view, fake_view)
+        gui.server.set_remote_viewport.assert_called_once_with((1920, 1080))
+
+        # Live toggle ON -> OFF while Server is running recreates clean standard overlay
+        gui.server.set_remote_viewport.reset_mock()
+        gui._init_overlay.reset_mock()
+        first_overlay = gui.overlay
+        gui.remote_mode_var.set(False)
+        gui._on_remote_mode_toggled()
+        gui.server.set_remote_viewport.assert_called_once_with(None)
+        fake_view.close.assert_called_once()
+        first_overlay.destroy.assert_called_once()
+        gui._init_overlay.assert_called_once()
+        self.assertIsNone(gui.remote_view)
+
+        # Rollback when RemoteView fails during live toggle keeps Server running
+        gui.server.set_remote_viewport.reset_mock()
+        gui._init_overlay.reset_mock()
+        gui.remote_mode_var.set(True)
+        with patch('app.remote_view.RemoteView', side_effect=RuntimeError('dxgi unavailable')):
+            gui._on_remote_mode_toggled()
+        self.assertFalse(gui.remote_mode_var.get())
+        self.assertIsNone(gui.remote_view)
+        gui.server.set_remote_viewport.assert_called_once_with(None)
+        gui.stop_server.assert_not_called()
+        gui._init_overlay.assert_called_once()
+        self.assertEqual(gui._set_status.call_args.kwargs['error_code'], REMOTE_VIEW_START_FAILED)
+        self.assertEqual(gui._set_status.call_args.args[1], 'orange')

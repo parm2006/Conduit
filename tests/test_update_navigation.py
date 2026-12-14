@@ -35,6 +35,75 @@ class AddressTests(unittest.TestCase):
         control.sock = None
         self.assertEqual(live_addresses(app, local), [('This PC · IPv4', '192.0.2.3')])
 
+    def test_live_machine_info_includes_names_ips_and_macs(self):
+        from app.ip_panel import live_machine_info
+
+        sock = SimpleNamespace(getsockname=lambda: ('192.0.2.1', 28903))
+        session = SimpleNamespace(
+            slot=1,
+            windows_name='ParthSurface',
+            peer_address='192.0.2.8',
+            peer_mac='CC:F4:11:5F:82:FB',
+            control_lane=SimpleNamespace(sock=sock),
+        )
+        server_app = SimpleNamespace(
+            server=SimpleNamespace(session_registry=SimpleNamespace(ready_sessions=lambda: [session]))
+        )
+        rows = live_machine_info(
+            server_app,
+            lambda: '192.0.2.4',
+            local_name='ParthPC',
+            mac_lookup=lambda ip: 'B8:9A:2A:12:AD:9F' if ip == '192.0.2.1' else None,
+        )
+        self.assertEqual(
+            rows,
+            [
+                {'role_label': 'Server · This PC', 'name': 'ParthPC', 'ip': '192.0.2.1', 'mac': 'B8:9A:2A:12:AD:9F'},
+                {'role_label': 'Client 1', 'name': 'ParthSurface', 'ip': '192.0.2.8', 'mac': 'CC:F4:11:5F:82:FB'},
+            ],
+        )
+
+        client_sock = SimpleNamespace(getsockname=lambda: ('192.0.2.8', 55000), getpeername=lambda: ('192.0.2.1', 28903))
+        client_control = SimpleNamespace(
+            sock=client_sock,
+            session_info={
+                'slot': 1,
+                'server_windows_name': 'ParthPC',
+                'server_mac_address': 'B8:9A:2A:12:AD:9F',
+            },
+        )
+        client_app = SimpleNamespace(
+            client=SimpleNamespace(
+                _all_lanes_live=lambda: True,
+                control_network=client_control,
+                windows_name='ParthSurface',
+            )
+        )
+        client_rows = live_machine_info(
+            client_app,
+            lambda: '192.0.2.8',
+            local_name='ParthSurface',
+            mac_lookup=lambda ip: 'CC:F4:11:5F:82:FB' if ip == '192.0.2.8' else None,
+        )
+        self.assertEqual(
+            client_rows,
+            [
+                {'role_label': 'Server', 'name': 'ParthPC', 'ip': '192.0.2.1', 'mac': 'B8:9A:2A:12:AD:9F'},
+                {'role_label': 'Client 1 · This PC', 'name': 'ParthSurface', 'ip': '192.0.2.8', 'mac': 'CC:F4:11:5F:82:FB'},
+            ],
+        )
+
+        idle_rows = live_machine_info(
+            SimpleNamespace(),
+            lambda: '192.0.2.5',
+            local_name='ParthPC',
+            mac_lookup=lambda ip: 'B8:9A:2A:12:AD:9F',
+        )
+        self.assertEqual(
+            idle_rows,
+            [{'role_label': 'This PC', 'name': 'ParthPC', 'ip': '192.0.2.5', 'mac': 'B8:9A:2A:12:AD:9F'}],
+        )
+
 
 class UpdateNavigationTests(unittest.TestCase):
     @classmethod
@@ -81,7 +150,7 @@ class UpdateNavigationTests(unittest.TestCase):
         self.assertIs(nav.panel.master, nav.menu)
         self.assertEqual(nav.panel.cget('fg_color'), 'transparent')
         self.assertEqual(nav.back.pack_info()['anchor'], 'e')
-        for title in ('Startup', 'IP addresses', 'Remote video', 'Browser handoff'):
+        for title in ('Startup', 'Machine info', 'Remote video', 'Browser handoff'):
             nav.categories[title].invoke()
             self.assertFalse(nav.menu.winfo_manager())
             self.assertTrue(nav.sections[title].winfo_manager())
@@ -90,6 +159,12 @@ class UpdateNavigationTests(unittest.TestCase):
             self.assertFalse(self.roles.grid_info())
         nav.back.invoke()
         self.assertTrue(self.roles.grid_info())
+
+    def test_categories_include_machine_info(self):
+        nav = self.navigation
+        nav.show()
+        self.assertIn('Machine info', nav.categories)
+        self.assertNotIn('IP addresses', nav.categories)
 
     def test_video_options_persist_on_save(self):
         import tempfile
@@ -284,6 +359,30 @@ class UpdateNavigationTests(unittest.TestCase):
         args, kwargs = gui._set_status.call_args
         self.assertEqual(args[1], "#f05252")
         self.assertIn("Critical update", args[0])
+
+    def test_browser_handoff_section_opens_and_copies_extension_folder(self):
+        import tempfile
+        from pathlib import Path
+
+        nav = self.navigation
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "extension"
+            folder.mkdir()
+            with patch("app.update_navigation.extension_folder_path", return_value=folder), \
+                    patch("app.update_navigation.os.startfile") as startfile:
+                nav.browser_open_folder_button.invoke()
+                startfile.assert_called_once_with(str(folder))
+                self.assertIn("Opened", nav.browser_feedback.cget("text"))
+
+                nav.browser_copy_folder_button.invoke()
+                self.assertEqual(nav.clipboard_get(), str(folder))
+                self.assertIn("Copied", nav.browser_feedback.cget("text"))
+
+        with patch("app.update_navigation.webbrowser.open") as open_web:
+            nav.browser_guide_button.invoke()
+            open_web.assert_called_once_with(
+                "https://github.com/parm2006/Conduit/blob/main/docs/chrome-handoff.md"
+            )
 
 
 class MainWindowUpdateNavigationTests(unittest.TestCase):

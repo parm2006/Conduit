@@ -4,7 +4,7 @@ import math
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from app.safe_errors import error_name
@@ -125,6 +125,7 @@ class TransferReceiver:
             "cleanup_generation": 0,
             "last_progress_bytes": -1,
             "last_progress_time": 0.0,
+            "speed_samples": deque(),
             "staging_key": AESGCM.generate_key(bit_length=256),
             }
         self._update_paste(manifest.job_id, TransferPhase.WAITING_FOR_EXPLORER, 0, 0.0)
@@ -669,11 +670,21 @@ class TransferReceiver:
         job = self._jobs[job_id]
         now = self.clock()
         elapsed = max(0.0, now - job["paste_started"]) if job["paste_started"] is not None else 0.0
-        speed = covered / elapsed if elapsed > 0 else 0.0
         enough_bytes = covered - job["last_progress_bytes"] >= 1 << 20
         enough_time = now - job["last_progress_time"] >= 0.1
         if not (force or job["last_progress_bytes"] < 0 or enough_bytes or enough_time):
             return
+        samples = job["speed_samples"]
+        samples.append((now, covered))
+        cutoff = now - 2.0
+        while len(samples) > 2 and samples[1][0] <= cutoff:
+            samples.popleft()
+        window_elapsed = now - samples[0][0]
+        window_bytes = covered - samples[0][1]
+        if window_elapsed >= 0.25 and window_bytes > 0:
+            speed = window_bytes / window_elapsed
+        else:
+            speed = covered / elapsed if elapsed > 0 else 0.0
         job["last_progress_bytes"] = covered
         job["last_progress_time"] = now
         self._update_paste(job_id, phase, covered, speed)

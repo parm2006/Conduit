@@ -916,7 +916,7 @@ class FixedWindowConfigurationTests(unittest.TestCase):
 
         configure_main_window(window)
 
-        self.assertEqual(window.title_value, "Conduit 7.3.2")
+        self.assertEqual(window.title_value, "Conduit 7.3.3")
         self.assertEqual(window.geometry_value, "400x650")
         self.assertEqual(window.resizable_value, (False, False))
 
@@ -942,6 +942,112 @@ class FixedWindowConfigurationTests(unittest.TestCase):
         restore_saved_role(tabs, None)
 
         self.assertEqual(tabs.selected, ["Client", "Server (Host)"])
+
+    def test_saved_machines_keyed_by_mac_update_name_and_ip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = UserPreferences(Path(directory))
+            saved = store.save_machine(
+                "server",
+                mac="b8-9a-2a-12-ad-9f",
+                name="OldPC",
+                ip="192.168.4.10",
+                port=28903,
+                machine_id="windows:srv-1",
+                fingerprint="aa" * 32,
+            )
+            self.assertEqual(saved["mac"], "B8:9A:2A:12:AD:9F")
+            self.assertEqual(saved["name"], "OldPC")
+
+            # Same MAC with a renamed PC and new DHCP IP updates name and IP in place.
+            updated = store.save_machine(
+                "server",
+                mac="B8:9A:2A:12:AD:9F",
+                name="ParthPC",
+                ip="192.168.4.25",
+                port=28903,
+            )
+            servers = store.load_saved_machines("server")
+            self.assertEqual(len(servers), 1)
+            self.assertEqual(updated["name"], "ParthPC")
+            self.assertEqual(updated["ip"], "192.168.4.25")
+            self.assertEqual(updated["machine_id"], "windows:srv-1")
+            self.assertEqual(updated["fingerprint"], "aa" * 32)
+            self.assertEqual(store.find_saved_machine("server", name="parthpc")["ip"], "192.168.4.25")
+
+            # Switching adapters (new MAC) matches by machine_id instead of duplicating.
+            store.save_machine(
+                "server",
+                mac="CC:F4:11:5F:82:FB",
+                name="ParthPC",
+                ip="192.168.4.26",
+                port=28903,
+                machine_id="windows:srv-1",
+            )
+            servers = store.load_saved_machines("server")
+            self.assertEqual(len(servers), 1)
+            self.assertEqual(servers[0]["mac"], "CC:F4:11:5F:82:FB")
+
+            # Clients save separately without requiring a listening port.
+            client_rec = store.save_machine(
+                "client",
+                mac="02:11:22:33:44:55",
+                name="ParthSurface",
+                ip="192.168.4.30",
+                machine_id="windows:cli-1",
+            )
+            self.assertIsNone(client_rec["port"])
+            self.assertEqual(len(store.load_saved_machines("client")), 1)
+            self.assertTrue(store.remove_saved_machine("client", mac="02:11:22:33:44:55"))
+            self.assertEqual(store.load_saved_machines("client"), [])
+
+            with self.assertRaises(ValueError):
+                store.save_machine("server", mac="00:00:00:00:00:00", name="X", ip="192.168.4.1", port=28903)
+            with self.assertRaises(ValueError):
+                store.save_machine("server", mac="B8:9A:2A:12:AD:9F", name="X", ip="192.168.4.1", port=None)
+
+    def test_client_gui_saves_and_displays_machine_name_with_resolved_ip_hint(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            statuses = []
+            gui = ConduitGUI.__new__(ConduitGUI)
+            gui.preferences = UserPreferences(Path(directory))
+            gui.known_hosts = []
+            gui._saved_server_display_map = {}
+            gui.client_ip_entry = ValueWidget("192.168.4.25")
+            gui.client_port_entry = ValueWidget("28903")
+            gui.client_resolved_ip_label = ConfigWidget()
+            gui.client_connect_btn = Button()
+            gui.client_disconnect_btn = Button()
+            gui._set_status = lambda msg, color, **kwargs: statuses.append((msg, color))
+
+            source = SimpleNamespace(
+                control_network=SimpleNamespace(
+                    session_info={
+                        "server_ip": "192.168.4.25",
+                        "server_windows_name": "ParthPC",
+                        "server_mac_address": "B8:9A:2A:12:AD:9F",
+                        "server_machine_id": "windows:srv-1",
+                        "server_fingerprint": "bb" * 32,
+                    }
+                )
+            )
+            gui.client = source
+            gui._handle_connect_result(source, True, None, "192.168.4.25", 28903)
+
+            self.assertEqual(gui.client_ip_entry.get(), "ParthPC")
+            self.assertEqual(gui.client_ip_entry.values["values"], ["ParthPC"])
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "IP: 192.168.4.25")
+            self.assertIn("ParthPC (192.168.4.25:28903)", statuses[-1][0])
+
+            # Renaming the machine updates the front-facing name automatically.
+            source.control_network.session_info["server_windows_name"] = "ParthWorkstation"
+            source.control_network.session_info["server_ip"] = "192.168.4.88"
+            gui._handle_connect_result(source, True, None, "192.168.4.88", 28903)
+
+            self.assertEqual(gui.client_ip_entry.get(), "ParthWorkstation")
+            self.assertEqual(gui.client_ip_entry.values["values"], ["ParthWorkstation"])
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "IP: 192.168.4.88")
 
 
 if __name__ == "__main__":

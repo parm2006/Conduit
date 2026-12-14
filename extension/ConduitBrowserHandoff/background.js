@@ -228,6 +228,8 @@ export function installWorker(chrome, {
     ensureConnected();
     coalescer.request();
   });
+  chrome.runtime.onStartup?.addListener?.(() => ensureConnected());
+  chrome.runtime.onInstalled?.addListener?.(() => ensureConnected());
 
   const coordinator = new RequestCoordinator({
     open: (request) => openDestinationWindow(chrome, request, { browser }),

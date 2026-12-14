@@ -52,11 +52,13 @@ def _message_rect(values):
 
 
 from app.browser_handoff.bounds import browser_bounds_to_physical as _browser_bounds_to_physical
+from app.browser_handoff.launcher import BrowserWakeController
 
 class ConduitClient:
     def __init__(
         self, password, on_transfer_status=None, fingerprint_approval=None,
         trust_store=None, lane_timeout=10.0, on_app_shutdown=None,
+        expected_mac=None,
     ):
         self.password = password
         self.trust_store = trust_store or PeerTrustStore()
@@ -65,11 +67,13 @@ class ConduitClient:
         self.on_app_shutdown = on_app_shutdown
         self.windows_name = socket.gethostname()
         self.machine_id = windows_machine_id()
+        self.browser_wake_controller = BrowserWakeController()
         self.browser_handoff_desktop = BrowserHandoffDesktop(start_bridge=False)
         self.browser_handoff_endpoint = BrowserHandoffEndpoint(
             machine_id=self.machine_id,
             desktop=self.browser_handoff_desktop,
             send_control=lambda message: self.control_network.send_message(message),
+            wake_browser=lambda: self.browser_wake_controller.wake(activate=True),
         )
         self.browser_move_observer = WinEventMoveObserver()
         self.browser_handoff_coordinator = BrowserHandoffCoordinator(
@@ -93,6 +97,7 @@ class ConduitClient:
         self.control_network = NetworkClient(
             password, role='control', trust_store=self.trust_store,
             fingerprint_approval=fingerprint_approval,
+            expected_mac=expected_mac,
         )
         self.data_network = None
         self.file_network = FileLaneClient()
@@ -173,6 +178,9 @@ class ConduitClient:
         )
         self.control_network.register_callback(
             'browser_handoff_result', self.browser_handoff_endpoint.on_control_message,
+        )
+        self.control_network.register_callback(
+            'browser_handoff_wake', self.browser_handoff_endpoint.on_control_message,
         )
         
         # Setup data network callbacks
@@ -1016,6 +1024,9 @@ class ConduitClient:
                 or (desktop is not None and hasattr(desktop, "has_connections") and not desktop.has_connections)
                 or not coordinator.move_tracker.has_active_move()):
             return False
+        has_unclaimed = getattr(coordinator.move_tracker, 'has_unclaimed_active_move', None)
+        if callable(has_unclaimed) and not has_unclaimed(browser_only=True):
+            return True
         from app.browser_handoff.edge_band import configured_edge_region
         topology = getattr(self, 'active_topology_config', None) or {}
         version = topology.get('version', topology.get('topology_version'))
@@ -1028,8 +1039,7 @@ class ConduitClient:
             self.control_network.send_message(dict(type='browser_handoff_edge',
                 source_display_id=region.source_display_id, source_side=direction, ratio=ratio,
                 topology_version=version, gesture_id=gesture))
-            return True
-        return False
+        return True
 
     def on_client_edge_hit(self, direction, ratio, region=None):
         with self._get_paste_route_lock():

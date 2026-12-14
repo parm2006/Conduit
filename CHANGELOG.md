@@ -1,5 +1,27 @@
 # Changelog
 
+## [7.3.3] - 2026-12-13
+
+### Added
+
+- Native C++17 `ConduitBrowserHost.exe` Win32 stdio-to-named-pipe relay (~143 KB with Control Flow Guard), replacing the second PyInstaller native-host binary.
+- Pinned Chromium extension key and deterministic ID (`gbfkiojnaidaamihoaikgddkcmfeafma`) so `Setup.exe` bundles the unpacked extension and host manifest and automatically registers Chrome and Edge native messaging under `HKLM` (cleanly removed on uninstall or upgrade).
+- **Open extension folder** and **Copy folder path** controls in **⚙ Settings → Browser handoff**, plus an updated [docs/chrome-handoff.md](docs/chrome-handoff.md) guide.
+- Live **Remote Mode** toggling while the Server is running so you can switch Remote Mode on or off without restarting the Server or disconnecting Clients.
+- MAC-address-based saved machines & **⚙ Settings → Machine info**: first connection by IP saves each peer's Windows name, current IPv4 address, and MAC address; saved Servers appear by name (while showing the resolved IP underneath), automatically update if renamed, resolve DHCP IP changes via ARP and privacy-preserving LAN discovery, and keep TLS certificate trust pinned across IP changes. Both **IP** and **MAC** are shown in **Settings → Machine info**.
+
+### Changed
+
+- Streamlined GitHub release uploads to `Conduit-v7.3.3-Setup.exe` and `SHA256SUMS.txt` (with `LICENSE` and `THIRD_PARTY_NOTICES.txt` installed inside `C:\Program Files\Conduit\`).
+- Reduced antivirus false-positive risk in the unsigned installer: `ConduitBrowserHost.exe` is now a pure stdio-to-pipe relay with no process enumeration (Conduit derives the browser identity from the pipe client itself), and Setup no longer calls Wi-Fi APIs directly — **+ Current Wi-Fi** in Setup saves the connected network when installation finishes.
+
+### Fixed
+
+- Fixed intermittent `Ctrl` + drag KVM fallthrough/snap-back by continuing to suppress normal screen switching after a Chrome drag claims the edge band, and cleared `MoveTracker` sessions promptly when `Ctrl + W` closes a source window or a drag is superseded.
+- Automatically wake Chrome unelevated (via Windows Explorer shell automation) and reuse its lone blank window when a browser handoff targets a PC where Chrome has no open windows, while revoking stale browser capabilities cleanly on Chrome/client disconnect and keeping Server capture-overlay focus during incoming handoffs.
+- Reduced false Client disconnects over Wi-Fi by increasing the heartbeat watchdog timeout (`6s` -> `15s`) and edge handoff timeout (`0.75s` -> `2.5s`), and recovering cleanly back to the Server on a single transient handoff timeout without dropping the Client connection.
+- Eliminated file-transfer throughput bottlenecks: enabled `TCP_NODELAY` and 1 MiB socket buffers on the Client/Server file lane, increased the sender sliding window (`1 MiB` -> `4 MiB`) with multi-file pipelining and per-chunk incompressible bailout, kept a persistent read handle + 1-record decrypt cache (and removed unnecessary ephemeral `fsync`) in `StagedFile`, switched `VirtualPastePublisher`'s COM STA loop to event-driven `MsgWaitForMultipleObjects` with throttled Explorer popup observation, and switched transfer toast speeds to a rolling 2-second window.
+
 ## [7.3.2] - 2026-12-13
 
 ### Added

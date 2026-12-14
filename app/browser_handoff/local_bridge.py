@@ -5,7 +5,7 @@ kernel-reported client PID, current logon-session ACL, and an injected browser
 parent verifier agree.  This is intentionally not a localhost protocol.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 import queue
@@ -33,28 +33,34 @@ class BridgeHello:
 
 
 def validate_bridge_hello(message, *, client_pid):
-    fields = {
-        "type", "browser_instance_id", "host_pid", "browser_process_id",
-        "browser_process_created",
-    }
-    if type(message) is not dict or set(message) != fields:
+    """Validate a native host hello.
+
+    The native C++ relay sends only ``host_pid``; the desktop derives the
+    browser parent identity itself (``browser_process_id`` 0 means
+    "derive").  The legacy Python host still reports the identity, which is
+    then independently re-verified.
+    """
+    relay_fields = {"type", "browser_instance_id", "host_pid"}
+    fields = relay_fields | {"browser_process_id", "browser_process_created"}
+    if type(message) is not dict or set(message) not in (fields, relay_fields):
         raise BridgeProtocolError("invalid_hello_fields")
     if message.get("type") != "bridge_hello":
         raise BridgeProtocolError("invalid_hello_type")
     instance = message["browser_instance_id"]
     if type(instance) is not str or not instance or len(instance) > 256:
         raise BridgeProtocolError("invalid_browser_instance")
-    if any(type(message[name]) is not int or message[name] < 1 for name in (
+    identity_names = tuple(name for name in (
         "host_pid", "browser_process_id", "browser_process_created",
-    )):
+    ) if name in message)
+    if any(type(message[name]) is not int or message[name] < 1 for name in identity_names):
         raise BridgeProtocolError("invalid_process_identity")
     if message["host_pid"] != client_pid:
         raise BridgeProtocolError("invalid_host_identity")
     return BridgeHello(
         instance,
         message["host_pid"],
-        message["browser_process_id"],
-        message["browser_process_created"],
+        message.get("browser_process_id", 0),
+        message.get("browser_process_created", 0),
     )
 
 
@@ -273,6 +279,7 @@ class DesktopBridge:
         pipe_name=None,
         on_message,
         identity_verifier,
+        identity_resolver=None,
         on_connected=None,
         on_disconnected=None,
         on_ready=None,
@@ -284,6 +291,7 @@ class DesktopBridge:
         self.pipe_name = pipe_name or default_pipe_name()
         self.on_message = on_message
         self.identity_verifier = identity_verifier
+        self.identity_resolver = identity_resolver
         self.on_connected = on_connected or (lambda connection: None)
         self.on_disconnected = on_disconnected or (lambda connection: None)
         self.on_ready = on_ready or (lambda: None)
@@ -374,6 +382,20 @@ class DesktopBridge:
         try:
             client_pid = self._client_pid(handle)
             hello = validate_bridge_hello(read_pipe_message(handle), client_pid=client_pid)
+            if hello.browser_process_id == 0:
+                if self.identity_resolver is None:
+                    return
+                browser_pid, browser_created = self.identity_resolver(client_pid)
+                if (
+                    type(browser_pid) is not int or browser_pid < 1
+                    or type(browser_created) is not int or browser_created < 1
+                ):
+                    return
+                hello = replace(
+                    hello,
+                    browser_process_id=browser_pid,
+                    browser_process_created=browser_created,
+                )
             if not bool(self.identity_verifier(client_pid, hello)):
                 return
             connection = BridgeConnection(

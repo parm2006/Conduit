@@ -422,5 +422,41 @@ class TransferSenderTests(unittest.TestCase):
         self.assertEqual(controller.status(manifest.job_id).phase, TransferPhase.PASTING)
         self.assertEqual(controller.status(manifest.job_id).bytes_done, 40)
 
+    def test_hybrid_file_disables_compression_after_incompressible_chunk_streak(self):
+        import os
+        from app.file_transfer.compression import MAX_CHUNK_SIZE
+        from app.file_transfer.sender import MAX_IN_FLIGHT_FILE_BYTES
+
+        self.assertEqual(MAX_IN_FLIGHT_FILE_BYTES, 4 << 20)
+        chunks_data = [b"\x00" * MAX_CHUNK_SIZE] + [os.urandom(MAX_CHUNK_SIZE) for _ in range(5)]
+        payload = b"".join(chunks_data)
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as rx_dir:
+            path = Path(src_dir) / "hybrid.bin"
+            path.write_bytes(payload)
+            source = SourceFile.snapshot(path, chunk_size=MAX_CHUNK_SIZE)
+            manifest = Manifest.create([
+                FileItem("hybrid.bin", ItemType.FILE, source.size, source.modified_ns, source.digest)
+            ])
+            receiver = TransferReceiver(Path(rx_dir))
+            lane = LoopbackLane(receiver)
+            sent_flags = []
+            orig_send = lane.send
+
+            def recording_send(metadata, chunk_payload=b""):
+                if metadata.get("type") == "chunk":
+                    sent_flags.append(metadata["compressed"])
+                return orig_send(metadata, chunk_payload)
+
+            lane.send = recording_send
+            sender = TransferSender(lane)
+            sender.send_job(manifest, {"hybrid.bin": source})
+
+            # Chunk 0 (zeros) compressed; incompressible random chunks sent raw
+            self.assertEqual(sent_flags, [True, False, False, False, False, False])
+            self.assertEqual(
+                receiver.read_range(manifest.job_id, "hybrid.bin", 0, source.size),
+                payload,
+            )
+
 if __name__ == "__main__":
     unittest.main()

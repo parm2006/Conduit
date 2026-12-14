@@ -1280,10 +1280,12 @@ class ServerInputRouterIntegrationTests(unittest.TestCase):
 
         self.assertIsInstance(server.input_router.state, LocalServer)
 
-    def test_handoff_failure_suspends_then_closes_only_failed_session(self):
+    def test_handoff_failure_tolerates_single_timeout_then_suspends_and_closes_failed_session(self):
         events = []
         disconnected = threading.Event()
         server = ConduitServer.__new__(ConduitServer)
+        server._handoff_timeouts = {}
+        server._handoff_timeout_lock = threading.Lock()
         server.suspend_input_routing = lambda reason: events.append(
             ("suspend", reason)
         )
@@ -1295,12 +1297,28 @@ class ServerInputRouterIntegrationTests(unittest.TestCase):
             )[-1]
         )
 
+        # First single timeout recovers cleanly without dropping the Client.
+        server._on_handoff_failed("session-1", "handoff timeout")
+        self.assertEqual(events, [])
+        self.assertEqual(server._handoff_timeouts.get("session-1"), 1)
+
+        # Second consecutive timeout suspends and disconnects only that session.
         server._on_handoff_failed("session-1", "handoff timeout")
 
         self.assertTrue(disconnected.wait(0.2))
         self.assertEqual(events, [
             ("suspend", "cursor handoff failed"),
             ("disconnect", "session-1"),
+        ])
+
+        # Non-timeout send failures still suspend and close immediately.
+        events.clear()
+        disconnected.clear()
+        server._on_handoff_failed("session-2", "switch send failed")
+        self.assertTrue(disconnected.wait(0.2))
+        self.assertEqual(events, [
+            ("suspend", "cursor handoff failed"),
+            ("disconnect", "session-2"),
         ])
 
     def test_active_destination_loss_returns_center_with_empty_held_state(self):

@@ -58,6 +58,10 @@ class StagedFile:
         self.partial_path = partial_dir / f"{secrets.token_hex(16)}.partial"
         self.storage_path = self.partial_path
         self._file = self.partial_path.open("xb")
+        self._read_file = None
+        self._dirty_write = False
+        self._cached_record_index = None
+        self._cached_plaintext = b""
         self._offset = 0
         self._hash = new_hasher(hash_algorithm)
         self._cipher = AESGCM(
@@ -98,11 +102,20 @@ class StagedFile:
             self._record_ends.append(offset + len(data))
             self._hash.update(data)
             self._offset += len(data)
+            self._dirty_write = True
 
     @property
     def received_size(self):
         with self._lock:
             return self._offset
+
+    def _close_read_handle_locked(self):
+        if self._read_file is not None:
+            try:
+                self._read_file.close()
+            except OSError:
+                pass
+            self._read_file = None
 
     def read_available(self, offset, count):
         if offset < 0 or count < 0:
@@ -113,21 +126,28 @@ class StagedFile:
             available_end = min(self._offset, offset + count)
             if offset >= available_end:
                 return b""
-            if not self._file.closed:
+            if self._dirty_write and not self._file.closed:
                 self._file.flush()
+                self._dirty_write = False
             first_record = bisect.bisect_right(self._record_ends, offset)
             result = bytearray()
-            with self.storage_path.open("rb") as source:
-                for index in range(first_record, len(self._records)):
-                    (
-                        record_index, start, plain_size, cipher_offset,
-                        cipher_size, nonce,
-                    ) = self._records[index]
-                    end = start + plain_size
-                    if end <= offset:
-                        continue
-                    if start >= available_end:
-                        break
+            source = self._read_file
+            for index in range(first_record, len(self._records)):
+                (
+                    record_index, start, plain_size, cipher_offset,
+                    cipher_size, nonce,
+                ) = self._records[index]
+                end = start + plain_size
+                if end <= offset:
+                    continue
+                if start >= available_end:
+                    break
+                if self._cached_record_index == record_index:
+                    plaintext = self._cached_plaintext
+                else:
+                    if source is None or source.closed:
+                        source = self.storage_path.open("rb")
+                        self._read_file = source
                     source.seek(cipher_offset)
                     ciphertext = source.read(cipher_size)
                     if len(ciphertext) != cipher_size:
@@ -139,9 +159,13 @@ class StagedFile:
                         )
                     except InvalidTag as error:
                         raise IntegrityError("encrypted staging authentication failed") from error
-                    left = max(offset, start) - start
-                    right = min(available_end, end) - start
-                    result.extend(plaintext[left:right])
+                    self._cached_record_index = record_index
+                    self._cached_plaintext = plaintext
+                left = max(offset, start) - start
+                right = min(available_end, end) - start
+                result.extend(plaintext[left:right])
+            if self._finalized and available_end >= self.expected_size:
+                self._close_read_handle_locked()
             return bytes(result)
 
     def finalize(self):
@@ -153,8 +177,9 @@ class StagedFile:
                 self.abort()
                 raise IntegrityError("received digest does not match the manifest")
             self._file.flush()
-            os.fsync(self._file.fileno())
+            self._dirty_write = False
             self._file.close()
+            self._close_read_handle_locked()
             destination = (
                 self.root / "completed" / self.job_id
                 / f"{secrets.token_hex(16)}.cache"
@@ -166,8 +191,23 @@ class StagedFile:
             self._finalized = True
             return self
 
+    def __del__(self):
+        try:
+            self._close_read_handle_locked()
+        except Exception:
+            pass
+        handle = getattr(self, "_file", None)
+        if handle is not None and not handle.closed:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
     def abort(self):
         with self._lock:
+            self._close_read_handle_locked()
+            self._cached_record_index = None
+            self._cached_plaintext = b""
             if not self._file.closed:
                 self._file.close()
             self.storage_path.unlink(missing_ok=True)

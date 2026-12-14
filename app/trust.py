@@ -9,6 +9,7 @@ import re
 import uuid
 
 from app.dpapi import WindowsDataProtector
+from app.machine_network import normalize_mac
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,12 @@ class PeerTrustStore:
         if not 1 <= port <= 65535:
             raise ValueError("peer port is invalid")
         return PeerId(normalized, port)
+
+    def mac_peer_id(self, mac, port):
+        normalized = normalize_mac(mac)
+        if normalized is None:
+            raise ValueError("peer MAC address is invalid")
+        return self.peer_id(f"mac:{normalized}", port)
 
     def _path(self, peer):
         if not isinstance(peer, PeerId):
@@ -122,16 +129,27 @@ class PeerTrustStore:
 class PendingPeerTrust:
     """Keep candidate trust in memory until the complete session is usable."""
 
-    def __init__(self, store, peer, fingerprint):
+    def __init__(self, store, peer, fingerprint, *, extra_peers=()):
         PeerTrustStore._validate_fingerprint(fingerprint)
         self.store = store
         self.peer = peer
         self.fingerprint = fingerprint.lower()
+        self.extra_peers = [p for p in extra_peers if p is not None and p != peer]
         self._approved = False
         self._authenticated = False
         self._lanes_bound = False
         self._declined = False
         self._committed = False
+
+    def add_extra_peer(self, extra_peer):
+        if (
+            extra_peer is not None
+            and not self._committed
+            and not self._declined
+            and extra_peer != self.peer
+            and extra_peer not in self.extra_peers
+        ):
+            self.extra_peers.append(extra_peer)
 
     def approve(self):
         if not self._declined:
@@ -153,5 +171,7 @@ class PendingPeerTrust:
         if not (self._approved and self._authenticated and self._lanes_bound):
             return False
         self.store.commit(self.peer, self.fingerprint)
+        for extra in self.extra_peers:
+            self.store.commit(extra, self.fingerprint)
         self._committed = True
         return True

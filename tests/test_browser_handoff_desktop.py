@@ -181,3 +181,33 @@ class BrowserHandoffDesktopTests(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].process_id, 123)
         self.assertEqual(candidates[0].process_created, 456)
+
+    def test_on_disconnect_and_remaining_capability_track_live_bridges(self):
+        disconnected = []
+        done = threading.Event()
+        desktop = BrowserHandoffDesktop(
+            start_bridge=False,
+            on_disconnect=lambda instance, epoch: (disconnected.append((instance, epoch)), done.set()),
+        )
+        first = self._connection("instance-a", "bridge-1")
+        second = self._connection("instance-b", "bridge-2")
+        desktop.on_connected(first)
+        desktop.on_connected(second)
+        desktop.on_message(first, {
+            "type": "browser_handoff_capabilities",
+            "browser_instance_id": "instance-a",
+            "receiver_epoch": "bridge-1",
+        })
+        desktop.on_message(second, {
+            "type": "browser_handoff_capabilities",
+            "browser_instance_id": "instance-b",
+            "receiver_epoch": "bridge-2",
+        })
+        desktop.on_disconnected(first)
+        self.assertTrue(done.wait(0.2))
+        self.assertEqual(disconnected, [("instance-a", "bridge-1")])
+        self.assertEqual(desktop.remaining_capability(), ("instance-b", "bridge-2"))
+        done.clear()
+        desktop.on_disconnected(second)
+        self.assertTrue(done.wait(0.2))
+        self.assertIsNone(desktop.remaining_capability())

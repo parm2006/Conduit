@@ -26,17 +26,44 @@ from .protocol import (
 
 
 _HEADER = struct.Struct(">II")
+_SOCKET_BUFFER_BYTES = 1 << 20  # 1 MiB send/recv buffers (Windows default is 64 KiB)
 logger = logging.getLogger(__name__)
 
 
+def _configure_file_socket(sock):
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, _SOCKET_BUFFER_BYTES)
+        except OSError:
+            pass
+
+
 def _receive_exact(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
+    if size == 0:
+        return b""
+    buf = bytearray(size)
+    view = memoryview(buf)
+    received = 0
+    recv_into = getattr(sock, "recv_into", None)
+    if recv_into is not None:
+        while received < size:
+            n = recv_into(view[received:])
+            if not n:
+                raise FrameError("connection closed during a frame")
+            received += n
+        return bytes(buf)
+    chunks = []
+    while received < size:
+        chunk = sock.recv(size - received)
         if not chunk:
             raise FrameError("connection closed during a frame")
-        data.extend(chunk)
-    return bytes(data)
+        chunks.append(chunk)
+        received += len(chunk)
+    return b"".join(chunks)
 
 
 def read_frame(sock):
@@ -44,8 +71,12 @@ def read_frame(sock):
     metadata_size, payload_size = _HEADER.unpack(header)
     if metadata_size > MAX_METADATA_SIZE or payload_size > MAX_PAYLOAD_SIZE:
         raise FrameError("frame declares an oversized section")
-    body = _receive_exact(sock, metadata_size + payload_size)
-    return decode_frame(header + body)
+    metadata_bytes = _receive_exact(sock, metadata_size)
+    payload = _receive_exact(sock, payload_size)
+    if payload_size == 0:
+        return decode_frame(header + metadata_bytes)
+    metadata, _ = decode_frame(_HEADER.pack(metadata_size, 0) + metadata_bytes)
+    return metadata, payload
 
 
 def send_frame(sock, metadata, payload=b""):
@@ -219,6 +250,7 @@ class FileLaneClient(_FileLane):
     def connect(self, host, port, expected_fingerprint, token, session_id=None, timeout=3):
         logger.info("[file-lane] Client connecting to %s:%d (session %s)...", host, port, session_id[:8] if session_id else None)
         raw_sock = socket.create_connection((host, port), timeout=timeout)
+        _configure_file_socket(raw_sock)
         secure_sock = None
         context = _tls_client_context()
         try:
@@ -423,7 +455,7 @@ class FileLaneServer:
                 continue
             except OSError:
                 break
-            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _configure_file_socket(raw_sock)
             if not self._candidate_slots.acquire(blocking=False):
                 self._close(raw_sock)
                 continue

@@ -62,10 +62,11 @@ class _MoveSession:
 class MoveTracker:
     """Thread-safe state machine that accepts only unambiguous window moves."""
 
-    def __init__(self, *, token_ttl_seconds=1.0):
+    def __init__(self, *, token_ttl_seconds=1.0, is_window_alive=None):
         if token_ttl_seconds <= 0:
             raise ValueError("token_ttl_seconds must be positive")
         self._token_ttl_seconds = token_ttl_seconds
+        self._is_window_alive = is_window_alive
         self._sessions = {}
         self._completed = deque()
         self._lock = threading.Lock()
@@ -80,6 +81,21 @@ class MoveTracker:
         self._tokens_consumed = 0
         self._tokens_expired = 0
         self._last_decision = "idle"
+
+    def _prune_stale_sessions_locked(self):
+        if self._is_window_alive is None or not self._sessions:
+            return
+        now = time.monotonic()
+        for hwnd, session in tuple(self._sessions.items()):
+            try:
+                alive = bool(self._is_window_alive(hwnd))
+            except Exception:
+                alive = True
+            if not alive:
+                self._sessions.pop(hwnd, None)
+                session.invalidated = True
+                session.invalidation_reason = "window_destroyed"
+                session.ended_at = now
 
     def observe(
         self,
@@ -101,6 +117,12 @@ class MoveTracker:
                 if previous is not None:
                     previous.invalidated = True
                     previous.invalidation_reason = "session_replaced"
+                for other_hwnd, other in tuple(self._sessions.items()):
+                    if other_hwnd != hwnd:
+                        self._sessions.pop(other_hwnd, None)
+                        other.invalidated = True
+                        other.invalidation_reason = "superseded_by_new_move"
+                        other.ended_at = timestamp
                 self._event_counts["move_start"] += 1
                 was_maximized = False
                 if os.name == "nt" and hwnd:
@@ -198,11 +220,38 @@ class MoveTracker:
                 self._tokens_created += 1
                 self._last_decision = "token_created"
 
+    def discard_session(self, hwnd, *, reason="window_closed"):
+        """Remove and invalidate a move session when its window closes mid-drag."""
+        with self._lock:
+            session = self._sessions.pop(hwnd, None)
+            if session is None:
+                return False
+            session.invalidated = True
+            session.invalidation_reason = reason
+            session.ended_at = time.monotonic()
+            self._last_decision = reason
+            return True
+
     def has_active_move(self):
         """Include claimed moves so Ctrl keeps suppressing KVM until drag end."""
         with self._lock:
+            self._prune_stale_sessions_locked()
             return any(session.browser_move and session.moved and session.left_button_observed and not session.invalidated
                        for session in self._sessions.values())
+
+    def has_unclaimed_active_move(self, *, browser_only=False):
+        """Return whether an active qualifying move still needs claiming."""
+        with self._lock:
+            self._prune_stale_sessions_locked()
+            return any(
+                session.moved
+                and session.left_button_observed
+                and not session.invalidated
+                and not session.resized
+                and not session.claimed
+                and (not browser_only or session.browser_move)
+                for session in self._sessions.values()
+            )
 
     def claim_active_move(self, *, now, browser_only=False):
         """Claim one qualifying in-progress move before injected button release.
@@ -212,6 +261,7 @@ class MoveTracker:
         token.
         """
         with self._lock:
+            self._prune_stale_sessions_locked()
             eligible = [
                 session for session in self._sessions.values()
                 if session.moved and session.left_button_observed and not session.invalidated and not session.resized and not session.claimed
@@ -265,6 +315,7 @@ class MoveTracker:
     def diagnostic_snapshot(self):
         """Return bounded URL-free evidence about move-token decisions."""
         with self._lock:
+            self._prune_stale_sessions_locked()
             return {
                 "events": dict(self._event_counts),
                 "events_without_session": self._events_without_session,
@@ -281,7 +332,9 @@ class WinEventMoveObserver:
     """Dedicated Windows message-loop observer for move/size WinEvents."""
 
     def __init__(self, tracker=None):
-        self.tracker = tracker or MoveTracker()
+        self.tracker = tracker or MoveTracker(
+            is_window_alive=_is_window_alive if os.name == "nt" else None
+        )
         self._thread = None
         self._thread_id = None
         self._ready = threading.Event()
@@ -425,6 +478,16 @@ class WinEventMoveObserver:
             for hook in self._hooks:
                 user32.UnhookWinEvent(hook)
             self._hooks.clear()
+
+
+def _is_window_alive(hwnd):
+    """Return False when a tracked native window handle is no longer valid."""
+    if os.name != "nt" or not hwnd:
+        return True
+    try:
+        return bool(ctypes.windll.user32.IsWindow(ctypes.c_void_p(hwnd)))
+    except Exception:
+        return True
 
 
 def _is_chrome_process(process_id):

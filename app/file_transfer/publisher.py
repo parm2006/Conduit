@@ -6,6 +6,10 @@ import time
 
 import pythoncom
 from pynput.keyboard import Controller as KeyboardController, Key
+try:
+    import win32event
+except ImportError:  # pragma: no cover - non-Windows test environments
+    win32event = None
 
 from app.windows_virtual_files import (
     VirtualFile,
@@ -19,6 +23,20 @@ from app.safe_errors import error_name
 
 
 logger = logging.getLogger(__name__)
+_TERMINAL_OBSERVE_INTERVAL_S = 0.05
+_TERMINAL_MSGWAIT_MAX_MS = 25
+
+
+def _wait_for_com_messages(timeout_ms):
+    if sys.platform == "win32" and win32event is not None:
+        try:
+            win32event.MsgWaitForMultipleObjects(
+                [], False, max(1, int(timeout_ms)), win32event.QS_ALLINPUT
+            )
+            return
+        except Exception:
+            pass
+    time.sleep(max(0.001, timeout_ms / 1000.0))
 
 
 def _current_foreground_window():
@@ -343,18 +361,29 @@ class VirtualPastePublisher:
     @classmethod
     def _wait_for_terminal(cls, job_id, receiver, session):
         waiting_notified = False
+        last_observed = None
         while not receiver.is_paste_terminal(job_id):
             pythoncom.PumpWaitingMessages()
-            if session.observe():
-                receiver.cancel_job(job_id, "ExplorerCancelled")
-            elif session.decision_pending and not waiting_notified:
-                notify = getattr(receiver, "notify_waiting_for_explorer", None)
-                if callable(notify):
-                    notify(job_id)
-                waiting_notified = True
-            elif not session.decision_pending:
-                waiting_notified = False
-            time.sleep(0.005)
+            now = time.perf_counter()
+            if (
+                last_observed is None
+                or (now - last_observed) >= _TERMINAL_OBSERVE_INTERVAL_S
+            ):
+                last_observed = now
+                if session.observe():
+                    receiver.cancel_job(job_id, "ExplorerCancelled")
+                elif session.decision_pending and not waiting_notified:
+                    notify = getattr(receiver, "notify_waiting_for_explorer", None)
+                    if callable(notify):
+                        notify(job_id)
+                    waiting_notified = True
+                elif not session.decision_pending:
+                    waiting_notified = False
+            if receiver.is_paste_terminal(job_id):
+                break
+            remaining = _TERMINAL_OBSERVE_INTERVAL_S - (time.perf_counter() - last_observed)
+            wait_ms = max(1, min(_TERMINAL_MSGWAIT_MAX_MS, int(remaining * 1000)))
+            _wait_for_com_messages(wait_ms)
         return cls._terminal_outcome(receiver, job_id)
 
     @staticmethod

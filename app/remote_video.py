@@ -317,6 +317,9 @@ class ServerVideoReceiver:
                     self._native_failed_selection = selection
                     self._native_active = False
 
+            paused_discovery = getattr(self.server, 'pause_lan_discovery', None)
+            if callable(paused_discovery):
+                paused_discovery()
             self._native_receiver = NativeStreamerReceiver(self.viewport_hwnd, on_event=on_native_event)
             started = self._native_receiver.start(self.stream_port, stream_key)
             if not started:
@@ -378,10 +381,21 @@ class ServerVideoReceiver:
             except Exception:
                 pass
             self._native_receiver = None
+        resume_discovery = getattr(self.server, 'resume_lan_discovery', None)
+        if callable(resume_discovery):
+            resume_discovery()
 
     def stop(self):
         self._stop.set()
         self._wake.set()
+        data_net = getattr(self.server, 'data_network', None)
+        unregister_data = getattr(data_net, 'unregister_callback', None)
+        if callable(unregister_data):
+            unregister_data('remote_video_frame', self.receive)
+        control_net = getattr(self.server, 'control_network', None)
+        unregister_control = getattr(control_net, 'unregister_callback', None)
+        if callable(unregister_control):
+            unregister_control('stream_started', self._on_stream_started)
         # Tk must keep pumping window messages while DXGI Present completes.
         # Only the video worker may resize, stop, or destroy the renderer.
         with self._lock:

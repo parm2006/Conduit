@@ -4,7 +4,7 @@ const result = document.querySelector("#result");
 
 function render(status) {
   connection.textContent = status.connected
-    ? "Connected to local Conduit." : "Not connected — start Conduit and register the development host.";
+    ? "Connected to local Conduit." : "Not connected — start Conduit on this PC.";
   connection.className = status.connected ? "good" : "warn";
   incognito.textContent = "Private/incognito windows are not supported.";
   if (status.last_result) {

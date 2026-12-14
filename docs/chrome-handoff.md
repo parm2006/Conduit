@@ -1,50 +1,49 @@
 # Set up Chrome window handoff on Windows
 
-Repeat these steps on **each PC** that sends or receives windows, using the Windows account and Chrome profile you use with Conduit. The [stable v7.3.1 release](https://github.com/parm2006/Conduit/releases/tag/v7.3.1) includes the Chrome preview extension. A fresh installation also needs a small local program that connects Chrome to Conduit. This preview requires building that helper from source.
+Repeat these steps on **each PC** that sends or receives windows, using the Windows account and Chrome (or Edge) profile you use with Conduit.
 
-## 1. Prepare the files
+Beginning in Conduit **7.3.3**, the Windows installer from [Releases](https://github.com/parm2006/Conduit/releases/latest) automatically bundles and registers the local native-messaging helper (`ConduitBrowserHost.exe`) and unpacked extension files inside `C:\Program Files\Conduit\BrowserHandoff\`. No separate ZIP download, Python install, or PowerShell registration script is required.
 
-Install Conduit on both PCs and confirm normal keyboard and mouse sharing works. Download the [v7.3.1 source](https://github.com/parm2006/Conduit/archive/refs/tags/v7.3.1.zip), extract it to a permanent folder, and open PowerShell in the folder containing `ConduitBrowserHost.spec`. With Python 3.11 for Windows installed, run these commands one at a time. Stop if any command fails.
+## 1. Install Conduit
 
-```powershell
-py -3.11 -m venv venv
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
-.\venv\Scripts\python.exe -m PyInstaller ConduitBrowserHost.spec
-```
+1. Download and run `Conduit-v*-Setup.exe` from the [latest Conduit release](https://github.com/parm2006/Conduit/releases/latest) on each PC.
+2. Confirm normal keyboard and mouse sharing works between the PCs.
 
-Check that `dist\ConduitBrowserHost.exe` exists. Keep it in place after setup.
+## 2. Load the extension (one-time per PC)
 
-## 2. Load the extension
+Because Chromium blocks installers from silently activating unpacked extensions, load the installed folder once in Chrome (or Edge):
 
-1. Download [ConduitBrowserHandoff-v7.3.1.zip](https://github.com/parm2006/Conduit/releases/download/v7.3.1/ConduitBrowserHandoff-v7.3.1.zip) and choose **Extract All**. Alternatively, run `.\scripts\build_browser_extension.ps1` from the source folder and use `build\browser-handoff-extension`.
-2. Open `chrome://extensions` in Chrome and turn on **Developer mode**.
-3. Click **Load unpacked** and select the folder containing `manifest.json`. Keep that folder in place.
-4. Find **ConduitBrowserHandoff** and copy its 32-letter **ID**. Use the ID displayed on this PC.
+1. Open Conduit, click the **⚙ Settings** button in the bottom-right corner, and open **Browser handoff**.
+2. Click **Open extension folder** (or navigate to `C:\Program Files\Conduit\BrowserHandoff\extension`).
+3. Open `chrome://extensions` in Chrome (or `edge://extensions` in Edge) and turn on **Developer mode**.
+4. Click **Load unpacked** and select that `extension` folder containing `manifest.json`. Keep the folder in place (the extension ID `gbfkiojnaidaamihoaikgddkcmfeafma` is pinned automatically).
 
-## 3. Register the local helper
+## 3. Verify both ends
 
-In the same PowerShell window, run the following and paste the ID when prompted.
+1. Start Conduit, connect the PCs, and apply the display layout.
+2. Open Chrome on each PC once and click the **ConduitBrowserHandoff** toolbar icon under **Extensions** to confirm it shows **Connected to local Conduit.** (After the extension is installed once, Conduit can also wake a closed Chrome window automatically on the receiving PC when you drag tabs across.)
+3. Open a regular Chrome window with a public HTTPS page, hold **Ctrl** (to copy) or **Ctrl + W** (to move and close the source window), and drag the window by its tab strip across the configured screen edge. Incognito windows are unsupported.
 
-```powershell
-$extensionId = Read-Host "Chrome extension ID"
-.\scripts\register_browser_handoff_dev.ps1 -Browser Chrome -ExtensionId $extensionId
-```
+If the popup says **Not connected**, confirm Conduit is running on that PC, reload the extension at `chrome://extensions`, and check whether a browser policy restricts unpacked extensions or `HKLM` native messaging hosts (`com.conduit.browser_handoff`).
 
-This registers the helper for your Windows account and allows the specified Chrome extension to use it. If you move the files or the ID changes, repeat registration with the current ID.
+## Upgrading from Conduit 7.3.2 or earlier
 
-## 4. Verify both ends
-
-Start Conduit, connect the PCs, and apply the display layout. On each PC, reload the extension at `chrome://extensions`, then click its toolbar icon under **Extensions**. Look for **Connected to local Conduit.** This confirms the local link only.
-
-Open a regular Chrome window with a single public HTTPS page. Hold **Ctrl** and drag the window by its tab strip to the configured edge. Check that the page opens on the other PC and the original stays open. Incognito windows are unsupported.
-
-If the popup says **Not connected**, check the helper path and the extension ID, repeat step 3, and reload the extension. If both popups show a connection, check the Conduit session and display layout. Managed browsers may restrict unpacked extensions or native messaging. Ask your administrator if either is blocked.
-
-## Remove the preview
-
-Under `chrome://extensions`, copy the ID before removing the extension. From the source folder run the following, then remove the extension in Chrome.
+If you previously registered a per-user development host under `7.3.2` or earlier (`HKCU`), unregister the old development entry from an earlier source checkout so Chrome uses the installed `HKLM` registration cleanly:
 
 ```powershell
-$extensionId = Read-Host "Chrome extension ID"
-.\scripts\register_browser_handoff_dev.ps1 -Browser Chrome -ExtensionId $extensionId -Mode Unregister
+.\scripts\register_browser_handoff_dev.ps1 -Browser Chrome -Mode Unregister
 ```
+
+Uninstalling Conduit automatically unregisters `com.conduit.browser_handoff` from Chrome and Edge and removes `C:\Program Files\Conduit\BrowserHandoff\`.
+
+## Running from a source checkout (developers)
+
+When running Conduit from source instead of the installer:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_browser_host.ps1
+.\scripts\build_browser_extension.ps1
+.\scripts\register_browser_handoff_dev.ps1 -Browser All
+```
+
+After updating native host code from source, rebuild and update your local dev registration with `.\scripts\update_browser_handoff_dev.ps1`. To remove the development registration later, run `.\scripts\register_browser_handoff_dev.ps1 -Browser All -Mode Unregister`.

@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "ConduitBrowserHandoff",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Copies a selected Chromium window through an authenticated Conduit handoff.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8AnlkBohbepyYn/Kl51iRvBLg6/FXK3AFumlxMHJS/vIeE/KsCnANdBwm8yvn7tae/QOyDKbnRKwvmGRnX/Z/4nRSHy73T5fKiuxkxTwTM5r1lz86EaurY/cldgPF7GW2ljCq5dv0hX1cnvp3+VHnRHTchViSnagWdBKyyzvJw3oMDot8lV9J2siWJSDGCLGPZX2VW73ZGan1J6lWl216qPVApDG+qr5cfJgGRZ4lJStVQ2xJ1HuflokI73TNpcGwWT0T6PZAuBTW6ysTsrgNceP1vySvyCkQX+qUptXsfKrq/G/qOn2GT+kkb+IqYcEA7GGVifWK8MF+9/xMKREfQIDAQAB",
   "permissions": ["tabs", "nativeMessaging"],
   "background": {
     "service_worker": "background.js",

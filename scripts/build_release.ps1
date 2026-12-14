@@ -69,12 +69,13 @@ try {
         throw "Could not read the canonical Conduit product version."
     }
     $ExpectedTag = "v$ProductVersion"
+    $BuildDirectory = Join-Path $RepoRoot "build"
     $DistDirectory = Join-Path $RepoRoot "dist"
     $ConduitExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion.exe"
+    $LauncherExecutable = Join-Path $DistDirectory "ConduitLauncher.exe"
+    $BrowserHostExecutable = Join-Path $DistDirectory "ConduitBrowserHost.exe"
     $InstallerExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion-Setup.exe"
-    $SourceArchive = Join-Path $DistDirectory "Conduit-v$ProductVersion-source.zip"
-    $ReleaseNotices = Join-Path $DistDirectory "THIRD_PARTY_NOTICES.txt"
-    $ReleaseManifest = Join-Path $DistDirectory "RELEASE_MANIFEST.txt"
+    $ReleaseManifest = Join-Path $BuildDirectory "RELEASE_MANIFEST.txt"
     $Checksums = Join-Path $DistDirectory "SHA256SUMS.txt"
 
     # git status --porcelain
@@ -112,6 +113,9 @@ try {
     if (-not (Test-Path -LiteralPath $NsisLicense -PathType Leaf)) {
         throw "The installed NSIS COPYING file was not found."
     }
+    if (-not (Test-Path -LiteralPath $BuildDirectory -PathType Container)) {
+        New-Item -ItemType Directory -Path $BuildDirectory | Out-Null
+    }
     if (-not (Test-Path -LiteralPath $DistDirectory -PathType Container)) {
         New-Item -ItemType Directory -Path $DistDirectory | Out-Null
     }
@@ -124,14 +128,20 @@ try {
         Remove-Item -LiteralPath $InstallerExecutable -Force
     }
     foreach ($Output in @(
-        $SourceArchive,
-        $ReleaseNotices,
+        $LauncherExecutable,
+        $BrowserHostExecutable,
         $ReleaseManifest,
-        $Checksums
+        $Checksums,
+        (Join-Path $DistDirectory "THIRD_PARTY_NOTICES.txt"),
+        (Join-Path $DistDirectory "RELEASE_MANIFEST.txt")
     )) {
         if (Test-Path -LiteralPath $Output) {
             Remove-Item -LiteralPath $Output -Force
         }
+    }
+    foreach ($Pattern in @("Conduit-v*-source.zip", "ConduitBrowserHandoff-v*.zip")) {
+        Get-ChildItem -LiteralPath $DistDirectory -Filter $Pattern -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force
     }
 
     # generate app icon
@@ -169,7 +179,6 @@ try {
     ) {
         throw "Third-party notices were not generated."
     }
-    Copy-Item -LiteralPath $notices -Destination $ReleaseNotices
 
     # PyInstaller
     Invoke-Checked -Description "Conduit executable build" -FilePath $PythonPath -ArgumentList @(
@@ -204,13 +213,54 @@ try {
         )
     }
 
+    # Build native browser handoff host
+    & (Join-Path $PSScriptRoot "build_browser_host.ps1") `
+        -OutputPath $BrowserHostExecutable `
+        -PythonPath $PythonPath `
+        -SkipDefenderScan
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $BrowserHostExecutable -PathType Leaf)) {
+        throw "ConduitBrowserHost.exe build failed."
+    }
+    $SmokePipe = "\\.\pipe\ConduitBrowserHandoffTest-smoke-" + [guid]::NewGuid().ToString("N")
+    Invoke-Checked -Description "Browser host smoke test" -FilePath $PythonPath -ArgumentList @(
+        "-c",
+        "import io, json, struct, subprocess, sys; " +
+        "from app.browser_handoff.native_host import read_message; " +
+        "p = json.dumps({'type':'browser_handoff_hello','browser_instance_id':'smoke'}, separators=(',',':')).encode('utf-8'); " +
+        "r = subprocess.run([sys.argv[1], '--conduit-pipe', sys.argv[2]], input=struct.pack('<I', len(p))+p, capture_output=True, timeout=5); " +
+        "assert r.returncode == 0, f'rc={r.returncode} err={r.stderr!r}'; " +
+        "msg = read_message(io.BytesIO(r.stdout)); " +
+        "assert msg == {'type':'browser_handoff_error','reason':'bridge_disconnected'}, msg",
+        $BrowserHostExecutable,
+        $SmokePipe
+    )
+    if ($SigningToolPath) {
+        Invoke-Checked -Description "Conduit browser host signing" -FilePath $SigningToolPath -ArgumentList (
+            @($SigningArguments) + @($BrowserHostExecutable)
+        )
+    }
+
+    # Stage browser handoff extension
+    & (Join-Path $PSScriptRoot "build_browser_extension.ps1") -SkipZip
+    if ($LASTEXITCODE -ne 0) {
+        throw "Browser handoff extension staging failed."
+    }
+    $StagedHostManifest = Join-Path $BuildDirectory "browser-handoff\com.conduit.browser_handoff.json"
+    $StagedExtManifest = Join-Path $BuildDirectory "browser-handoff-extension\manifest.json"
+    if (-not (Test-Path -LiteralPath $StagedHostManifest -PathType Leaf)) {
+        throw "Staged browser native host manifest was not created: $StagedHostManifest"
+    }
+    if (-not (Test-Path -LiteralPath $StagedExtManifest -PathType Leaf)) {
+        throw "Staged browser extension manifest was not created: $StagedExtManifest"
+    }
+
     # Build the searchable, non-elevated entry point before installer assembly.
     Invoke-Checked -Description "Conduit launcher build" -FilePath $ResolvedMakensis -ArgumentList @(
         "/V3", "installer\ConduitLauncher.nsi"
     )
     if ($SigningToolPath) {
         Invoke-Checked -Description "Conduit launcher signing" -FilePath $SigningToolPath -ArgumentList (
-            @($SigningArguments) + @(Join-Path $DistDirectory "ConduitLauncher.exe")
+            @($SigningArguments) + @($LauncherExecutable)
         )
     }
 
@@ -227,17 +277,6 @@ try {
             @($SigningArguments) + @($InstallerExecutable)
         )
     }
-
-    # git archive
-    Invoke-Checked -Description "Corresponding source archive" -FilePath "git" -ArgumentList @(
-        "-c",
-        "safe.directory=$GitSafeDirectory",
-        "archive",
-        "--format=zip",
-        "--prefix=Conduit-v$ProductVersion/",
-        "--output=$SourceArchive",
-        $CurrentCommit
-    )
 
     $pyInstallerVersion = & $PythonPath -m PyInstaller "--version"
     $nsisVersion = & $ResolvedMakensis "/VERSION"
@@ -263,11 +302,7 @@ try {
     ) | Set-Content -LiteralPath $ReleaseManifest -Encoding utf8
 
     $HashedArtifacts = @(
-        $ConduitExecutable,
-        $InstallerExecutable,
-        $SourceArchive,
-        $ReleaseNotices,
-        $ReleaseManifest
+        $InstallerExecutable
     )
     $HashLines = foreach ($Artifact in $HashedArtifacts) {
         $Hash = Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact
@@ -279,8 +314,8 @@ try {
     Write-Host "NSIS: $nsisVersion"
     Write-Host "Commit: $CurrentCommit"
     Write-Host "Executable: $ConduitExecutable"
+    Write-Host "BrowserHost: $BrowserHostExecutable"
     Write-Host "Installer: $InstallerExecutable"
-    Write-Host "Source: $SourceArchive"
     Write-Host "Manifest: $ReleaseManifest"
     Write-Host "Checksums: $Checksums"
 }

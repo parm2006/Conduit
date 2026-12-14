@@ -1,8 +1,10 @@
 """Settings page and a shared, keyboard-accessible status shortcut."""
 import math
+import os
 import tkinter
 import webbrowser
 
+from app.browser_handoff.packaging import extension_folder_path
 from app.ip_panel import IPPanel
 from app.video_panel import VideoPanel
 from app.startup_panel import StartupPanel
@@ -71,15 +73,27 @@ class UpdateNavigation(ctk.CTkFrame):
         )
         self.panel.pack(fill='x', pady=(0, 12))
         browser = ctk.CTkFrame(self.page, fg_color='transparent')
-        ctk.CTkLabel(browser, text='Browser handoff', font=('Segoe UI', 20, 'bold')).pack(pady=12)
-        ctk.CTkLabel(browser, wraplength=275, justify='left', text=(
-            'Chrome preview requires the extension and a registered local helper on each PC. '
-            'Use the guide to set up both ends and check the connection.'
-        )).pack(padx=12, pady=12)
-        ctk.CTkButton(browser, text='Open setup guide ↗', command=lambda: webbrowser.open(
-            'https://github.com/parm2006/Conduit/blob/e1b8fdd182ea7e6c7e57ec26a903e21a7b21dcc1/docs/chrome-handoff.md'
-        )).pack(pady=10)
-        self.sections = {'Startup': StartupPanel(self.page), 'IP addresses': IPPanel(self.page, parent),
+        ctk.CTkLabel(browser, text='Browser handoff', font=('Segoe UI', 20, 'bold')).pack(pady=(12, 8))
+        ctk.CTkLabel(browser, wraplength=280, justify='left', text=(
+            'Conduit Setup installs and registers the local Chrome/Edge helper automatically. '
+            'Once per PC, open chrome://extensions, turn on Developer mode, click Load unpacked, '
+            'and choose Conduit\'s extension folder.'
+        )).pack(padx=12, pady=(0, 12))
+        self.browser_open_folder_button = ctk.CTkButton(
+            browser, text='Open extension folder', command=self._open_extension_folder
+        )
+        self.browser_open_folder_button.pack(pady=5)
+        self.browser_copy_folder_button = ctk.CTkButton(
+            browser, text='Copy folder path', command=self._copy_extension_folder
+        )
+        self.browser_copy_folder_button.pack(pady=5)
+        self.browser_guide_button = ctk.CTkButton(browser, text='Open setup guide ↗', command=lambda: webbrowser.open(
+            'https://github.com/parm2006/Conduit/blob/main/docs/chrome-handoff.md'
+        ))
+        self.browser_guide_button.pack(pady=5)
+        self.browser_feedback = ctk.CTkLabel(browser, text='', wraplength=280, justify='left')
+        self.browser_feedback.pack(padx=12, pady=(8, 0))
+        self.sections = {'Startup': StartupPanel(self.page), 'Machine info': IPPanel(self.page, parent),
                          'Remote video': VideoPanel(self.page), 'Browser handoff': browser}
         self.categories = {}
         self.active = None
@@ -127,6 +141,23 @@ class UpdateNavigation(ctk.CTkFrame):
         else:
             color = UPDATE_CURRENT_COLOR if state == 'current' else UPDATE_UNKNOWN_COLOR
         self.notification.configure(fg_color=color)
+
+    def _open_extension_folder(self):
+        folder = extension_folder_path()
+        if not folder.is_dir():
+            self.browser_feedback.configure(text='Extension folder was not found.')
+            return
+        try:
+            os.startfile(str(folder))
+            self.browser_feedback.configure(text='Opened extension folder.')
+        except OSError:
+            self.browser_feedback.configure(text='Could not open extension folder.')
+
+    def _copy_extension_folder(self):
+        folder = extension_folder_path()
+        self.clipboard_clear()
+        self.clipboard_append(str(folder))
+        self.browser_feedback.configure(text='Copied extension folder path.')
 
     def show(self):
         self.roles.grid_remove()

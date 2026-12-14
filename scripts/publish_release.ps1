@@ -11,7 +11,6 @@ param(
     [string[]]$SigningArguments = @(),
     [switch]$Prerelease,
     [switch]$Draft,
-    [switch]$SkipBrowserExtension,
     [switch]$SkipBuild,
     [switch]$SkipPush,
     [switch]$DryRun,
@@ -135,15 +134,14 @@ try {
         }
     }
 
+    $BuildDir = Join-Path $RepoRoot "build"
     $DistDir = Join-Path $RepoRoot "dist"
     $Executable = Join-Path $DistDir "Conduit-v$ProductVersion.exe"
     $Launcher = Join-Path $DistDir "ConduitLauncher.exe"
+    $BrowserHost = Join-Path $DistDir "ConduitBrowserHost.exe"
     $Installer = Join-Path $DistDir "Conduit-v$ProductVersion-Setup.exe"
-    $SourceArchive = Join-Path $DistDir "Conduit-v$ProductVersion-source.zip"
-    $ExtensionArchive = Join-Path $DistDir "ConduitBrowserHandoff-v$ProductVersion.zip"
-    $ReleaseManifest = Join-Path $DistDir "RELEASE_MANIFEST.txt"
+    $ReleaseManifest = Join-Path $BuildDir "RELEASE_MANIFEST.txt"
     $ChecksumsFile = Join-Path $DistDir "SHA256SUMS.txt"
-    $NoticesFile = Join-Path $DistDir "THIRD_PARTY_NOTICES.txt"
     $StreamerDll = Join-Path $RepoRoot "app\bin\conduit_streamer.dll"
 
     # Build release binaries via build_release.ps1
@@ -163,23 +161,24 @@ try {
         & (Join-Path $RepoRoot "scripts\build_release.ps1") @BuildParams
     }
 
-    # Package browser extension ZIP via build_browser_extension.ps1
-    if (-not $SkipBrowserExtension) {
-        & (Join-Path $RepoRoot "scripts\build_browser_extension.ps1")
-        $DevExtZip = Join-Path $RepoRoot "build\ConduitBrowserHandoff-dev.zip"
-        if (-not (Test-Path -LiteralPath $DevExtZip -PathType Leaf)) {
-            throw "Packaged browser extension ZIP was not found: $DevExtZip"
-        }
-        if (-not (Test-Path -LiteralPath $DistDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $DistDir | Out-Null
-        }
-        Copy-Item -LiteralPath $DevExtZip -Destination $ExtensionArchive -Force
+    # Verify native browser host has Control Flow Guard (GuardCF = 0x4000)
+    if (-not (Test-Path -LiteralPath $BrowserHost -PathType Leaf)) {
+        throw "Required browser host binary is missing: $BrowserHost"
+    }
+    & $PythonPath -c (
+        "import sys, pefile; " +
+        "pe = pefile.PE(sys.argv[1]); " +
+        "sys.exit(0 if (pe.OPTIONAL_HEADER.DllCharacteristics & 0x4000) else 1)"
+    ) $BrowserHost
+    if ($LASTEXITCODE -ne 0) {
+        throw "ConduitBrowserHost.exe is missing Control Flow Guard (0x4000)."
     }
 
     # Run mandatory Windows Defender CLI scans on all binaries
     $BinariesToScan = @(
         $Executable,
         $Launcher,
+        $BrowserHost,
         $Installer,
         $StreamerDll
     )
@@ -238,28 +237,15 @@ try {
         }
         $VerifiedHashes[$FileName] = $ActualHash
     }
-    foreach ($MandatoryAssetName in @(
-        "Conduit-v$ProductVersion-Setup.exe",
-        "Conduit-v$ProductVersion.exe"
-    )) {
-        if (-not $VerifiedHashes.ContainsKey($MandatoryAssetName)) {
-            throw "SHA256SUMS.txt does not list mandatory asset: $MandatoryAssetName"
-        }
+    $MandatoryInstallerName = "Conduit-v$ProductVersion-Setup.exe"
+    if (-not $VerifiedHashes.ContainsKey($MandatoryInstallerName)) {
+        throw "SHA256SUMS.txt does not list mandatory asset: $MandatoryInstallerName"
     }
 
     # Assemble and verify release assets
     $Assets = @(
         $Installer,
-        $Executable,
-        $SourceArchive
-    )
-    if (-not $SkipBrowserExtension) {
-        $Assets += $ExtensionArchive
-    }
-    $Assets += @(
-        $ReleaseManifest,
-        $ChecksumsFile,
-        $NoticesFile
+        $ChecksumsFile
     )
     foreach ($Asset in $Assets) {
         if (-not (Test-Path -LiteralPath $Asset -PathType Leaf) -or (Get-Item -LiteralPath $Asset).Length -eq 0) {

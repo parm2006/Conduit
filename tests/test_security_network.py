@@ -573,6 +573,108 @@ class SecureControlConnectionTests(unittest.TestCase):
             control_client.disconnect()
             data_server.stop()
 
+    def test_mac_trust_survives_ip_change_without_re_pairing_and_rejects_impostor(self):
+        mac_addr = "B8:9A:2A:12:AD:9F"
+        self.server.windows_name = "ParthPC"
+        self.server.machine_id = "windows:parth-pc-1"
+
+        # Simulate connecting via MAC-pinned identity on a fresh IP address.
+        with patch("app.network.mac_for_ipv4", return_value=mac_addr):
+            first_client, first_result = self.connect()
+            self.assertEqual(first_result, (True, None))
+            self.assertTrue(first_client.commit_peer_trust())
+            self.assertEqual(
+                first_client.session_info.get("server_windows_name"), "ParthPC"
+            )
+            self.assertEqual(
+                first_client.session_info.get("server_mac_address"), mac_addr
+            )
+            real_fingerprint = first_client.peer_certificate_fingerprint()
+            first_client.disconnect()
+
+            # Wait until server drops old session slot cleanly.
+            deadline = time.monotonic() + 2
+            while self.server.connected and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            # Clear the raw IP trust to simulate connecting after a DHCP IP change.
+            ip_peer = self.trust.peer_id("127.0.0.1", self.server.port)
+            self.trust.clear(ip_peer)
+
+            def fail_if_prompted(_fingerprint, _peer):
+                raise AssertionError("Should not re-prompt for MAC-trusted server")
+
+            second_client = NetworkClient(
+                "secret",
+                trust_store=self.trust,
+                fingerprint_approval=fail_if_prompted,
+                expected_mac=mac_addr,
+                handshake_timeout=1.0,
+                auth_timeout=1.0,
+            )
+            second_event = threading.Event()
+            second_result = []
+            second_client.connect(
+                "127.0.0.1",
+                self.server.port,
+                lambda success, error: (second_result.append((success, error)), second_event.set()),
+            )
+            self.assertTrue(second_event.wait(3))
+            self.assertEqual(second_result, [(True, None)])
+            # Backfilled IP pin should also commit after lane binding.
+            self.assertTrue(second_client.commit_peer_trust())
+            self.assertEqual(
+                self.trust.load(ip_peer), second_client.peer_certificate_fingerprint()
+            )
+            second_client.disconnect()
+
+        # Impostor server presenting a different certificate for the same MAC fails closed.
+        impostor_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(impostor_dir.cleanup)
+        impostor_identity = IdentityStore(
+            impostor_dir.name,
+            legacy_root=False,
+            protector=FakeProtector(),
+        ).load_or_create()
+        impostor_server = NetworkServer(
+            "secret",
+            "127.0.0.1",
+            0,
+            role="control",
+            coordinator=SessionRegistry("secret"),
+            identity=impostor_identity,
+            handshake_timeout=0.3,
+            auth_timeout=0.5,
+        )
+        # Seed matching MAC trust under impostor's port pointing to the real server's fingerprint.
+        self.assertTrue(impostor_server.start())
+        try:
+            self.trust.commit(
+                self.trust.mac_peer_id(mac_addr, impostor_server.port),
+                real_fingerprint,
+            )
+            with patch("app.network.mac_for_ipv4", return_value=mac_addr):
+                impostor_client = NetworkClient(
+                    "secret",
+                    trust_store=self.trust,
+                    fingerprint_approval=lambda _f, _p: True,
+                    expected_mac=mac_addr,
+                    handshake_timeout=1.0,
+                    auth_timeout=1.0,
+                )
+                imp_event = threading.Event()
+                imp_result = []
+                impostor_client.connect(
+                    "127.0.0.1",
+                    impostor_server.port,
+                    lambda success, error: (imp_result.append((success, error)), imp_event.set()),
+                )
+                self.assertTrue(imp_event.wait(3))
+                self.assertFalse(imp_result[0][0])
+                self.assertIsInstance(impostor_client.last_error, PeerIdentityChanged)
+        finally:
+            impostor_server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

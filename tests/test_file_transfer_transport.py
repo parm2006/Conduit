@@ -312,6 +312,24 @@ class TransportTests(unittest.TestCase):
             second.close()
             server.stop()
 
+    def test_file_lane_client_enables_tcp_nodelay_on_connect(self):
+        server = FileLaneServer(identity=self.identity, host="127.0.0.1", port=0)
+        self.assertTrue(server.start())
+        with self.identity.cert_path.open(encoding="ascii") as certificate_file:
+            fingerprint = hashlib.sha256(
+                ssl.PEM_cert_to_DER_cert(certificate_file.read())
+            ).hexdigest()
+        client = FileLaneClient()
+        try:
+            client.connect("127.0.0.1", server.port, fingerprint, server.issue_session())
+            self.assertEqual(
+                client.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                1,
+            )
+        finally:
+            client.close()
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

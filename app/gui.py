@@ -40,6 +40,7 @@ from app.error_codes import (
     format_error_code,
 )
 from app.preferences import UserPreferences
+from app.machine_network import resolve_saved_machine_ip
 from app.ports import DEFAULT_BASE_PORT
 from app.version import PRODUCT_NAME, PRODUCT_VERSION
 from app.global_hotkey import GlobalHotkeyMonitor
@@ -88,6 +89,47 @@ def parse_port(value):
     except (TypeError, ValueError):
         return None
     return port if 1 <= port <= 65533 else None
+
+
+def _build_saved_server_display_map(saved_servers, legacy_hosts):
+    if saved_servers:
+        name_counts = {}
+        for entry in saved_servers:
+            key = (entry.get("name") or entry.get("ip") or "").strip().casefold()
+            if key:
+                name_counts[key] = name_counts.get(key, 0) + 1
+        labels = []
+        mapping = {}
+        for entry in saved_servers:
+            base_name = (entry.get("name") or entry.get("ip") or "").strip()
+            key = base_name.casefold()
+            label = base_name
+            if name_counts.get(key, 0) > 1:
+                suffix = entry["mac"][-5:] if entry.get("mac") else entry.get("ip")
+                if suffix:
+                    label = f"{base_name} ({suffix})"
+            if label in mapping:
+                label = f"{base_name} ({entry.get('ip', '')})"
+            labels.append(label)
+            mapping[label] = dict(entry)
+        return labels, mapping
+
+    labels = []
+    mapping = {}
+    for host in legacy_hosts or ():
+        ip = host.get("ip")
+        port = host.get("port")
+        if not ip:
+            continue
+        labels.append(ip)
+        mapping[ip] = {
+            "role": "server",
+            "mac": None,
+            "name": None,
+            "ip": ip,
+            "port": port,
+        }
+    return labels, mapping
 
 
 def save_role_safely(preferences, role):
@@ -424,6 +466,7 @@ class ConduitGUI(ctk.CTk):
         saved_role = self.preferences.load_role()
         self.legacy_layout_position = self.preferences.load_client_position()
         self.known_hosts = self.load_known_hosts()
+        self._saved_server_display_map = {}
         self.overlay_center_x = self.winfo_screenwidth() // 2
         self.overlay_center_y = self.winfo_screenheight() // 2
         self.overlay = None
@@ -559,29 +602,56 @@ class ConduitGUI(ctk.CTk):
         self.remote_mode_var = tkinter.BooleanVar(value=False)
         self.remote_mode_toggle = ctk.CTkSwitch(
             self.tab_server, text='Remote Mode', variable=self.remote_mode_var,
+            command=self._on_remote_mode_toggled,
         )
         self.remote_mode_toggle.pack(side='bottom', pady=12)
         
         # Client UI
-        self.client_ip_label = ctk.CTkLabel(self.tab_client, text="Server IP:")
+        self.client_ip_label = ctk.CTkLabel(self.tab_client, text="Server (name or IP):")
         self.client_ip_label.pack(pady=5)
-        
-        default_ip = self.known_hosts[0]['ip'] if self.known_hosts else "127.0.0.1"
-        ip_list = [h['ip'] for h in self.known_hosts] if self.known_hosts else ["127.0.0.1"]
-        
+
+        saved_servers = self.load_saved_servers()
+        server_labels, self._saved_server_display_map = _build_saved_server_display_map(
+            saved_servers,
+            self.known_hosts,
+        )
+        if server_labels:
+            default_ip = server_labels[0]
+            ip_list = server_labels
+            default_record = self._saved_server_display_map.get(default_ip)
+        else:
+            default_ip = "127.0.0.1"
+            ip_list = ["127.0.0.1"]
+            default_record = None
+
         self.client_ip_entry = ctk.CTkComboBox(self.tab_client, values=ip_list, command=self.on_ip_select)
         self.client_ip_entry.set(default_ip)
-        self.client_ip_entry.pack(pady=5)
+        self.client_ip_entry.pack(pady=(5, 2))
         enable_textbox_qol(self.client_ip_entry)
-        
+
+        initial_ip_hint = (
+            f"IP: {default_record['ip']}"
+            if default_record is not None and default_record.get("name")
+            else ""
+        )
+        self.client_resolved_ip_label = ctk.CTkLabel(
+            self.tab_client,
+            text=initial_ip_hint,
+            text_color="#a0a0a0",
+            font=("Segoe UI", 11),
+            height=16,
+        )
+        self.client_resolved_ip_label.pack(pady=(0, 3))
+
         self.client_port_label = ctk.CTkLabel(self.tab_client, text="Port:")
         self.client_port_label.pack(pady=5)
         self.client_port_entry = ctk.CTkEntry(self.tab_client)
-        default_port = (
-            str(self.known_hosts[0]['port'])
-            if self.known_hosts
-            else str(DEFAULT_BASE_PORT)
-        )
+        if default_record is not None and default_record.get("port") is not None:
+            default_port = str(default_record["port"])
+        elif self.known_hosts:
+            default_port = str(self.known_hosts[0]['port'])
+        else:
+            default_port = str(DEFAULT_BASE_PORT)
         self.client_port_entry.insert(0, default_port)
         self.client_port_entry.pack(pady=5)
         enable_textbox_qol(self.client_port_entry)
@@ -649,6 +719,51 @@ class ConduitGUI(ctk.CTk):
             logger.error("Failed to load known hosts (%s)", error_name(error))
         return []
 
+    def load_saved_servers(self):
+        try:
+            return self.preferences.load_saved_machines("server")
+        except Exception as error:
+            logger.error("Failed to load saved servers (%s)", error_name(error))
+        return []
+
+    def _set_client_resolved_ip_hint(self, text):
+        label = self.__dict__.get("client_resolved_ip_label")
+        if label is not None:
+            label.configure(text=text)
+
+    def _refresh_saved_server_dropdown(self, *, selected_mac=None, selected_ip=None):
+        saved_servers = self.load_saved_servers()
+        labels, display_map = _build_saved_server_display_map(
+            saved_servers,
+            self.__dict__.get("known_hosts", []),
+        )
+        self._saved_server_display_map = display_map
+        if not labels:
+            self._set_client_resolved_ip_hint("")
+            return None
+        chosen = labels[0]
+        for label in labels:
+            record = display_map[label]
+            if selected_mac is not None and record.get("mac") == selected_mac:
+                chosen = label
+                break
+            if selected_mac is None and selected_ip is not None and record.get("ip") == selected_ip:
+                chosen = label
+                break
+        chosen_record = display_map.get(chosen)
+        self.client_ip_entry.configure(values=labels)
+        self.client_ip_entry.set(chosen)
+        if chosen_record is not None and chosen_record.get("port") is not None:
+            self.client_port_entry.delete(0, 'end')
+            self.client_port_entry.insert(0, str(chosen_record["port"]))
+        hint = (
+            f"IP: {chosen_record['ip']}"
+            if chosen_record is not None and chosen_record.get("name")
+            else ""
+        )
+        self._set_client_resolved_ip_hint(hint)
+        return chosen
+
     def save_known_host(self, ip, port):
         try:
             self.preferences.save_successful_host(ip, port)
@@ -661,10 +776,20 @@ class ConduitGUI(ctk.CTk):
             logger.error("Failed to save known host (%s)", error_name(error))
 
     def on_ip_select(self, choice):
-        for host in self.known_hosts:
+        display_map = self.__dict__.get("_saved_server_display_map") or {}
+        record = display_map.get(choice)
+        if record is not None:
+            if record.get("port") is not None:
+                self.client_port_entry.delete(0, 'end')
+                self.client_port_entry.insert(0, str(record["port"]))
+            hint = f"IP: {record['ip']}" if record.get("name") else ""
+            self._set_client_resolved_ip_hint(hint)
+            return
+        for host in self.__dict__.get("known_hosts", ()):
             if host['ip'] == choice:
                 self.client_port_entry.delete(0, 'end')
                 self.client_port_entry.insert(0, str(host['port']))
+                self._set_client_resolved_ip_hint("")
                 break
 
     def _schedule_firewall_refresh(self):
@@ -957,15 +1082,12 @@ class ConduitGUI(ctk.CTk):
         remote_choice = self.__dict__.get('remote_mode_var')
         remote_enabled = remote_choice is not None and bool(remote_choice.get())
         if remote_enabled:
-            group = next(p.group for p in self.topology_editor.state.draft.machines
-                         if p.group.machine_id == self.topology_editor.state.draft.server_id)
-            primary = next(d.rect for d in group.displays if d.primary and d.enabled)
+            primary = self._server_primary_rect()
             self.server.remote_viewport = (primary.right - primary.left, primary.bottom - primary.top)
+        else:
+            self.server.remote_viewport = None
         
         if self.server.start():
-            toggle = self.__dict__.get('remote_mode_toggle')
-            if toggle is not None:
-                toggle.configure(state='disabled')
             activate_topology = getattr(
                 self.server,
                 'activate_client_topology',
@@ -1032,7 +1154,7 @@ class ConduitGUI(ctk.CTk):
             )
 
     def connect_client(self):
-        ip = self.client_ip_entry.get()
+        target_text = self.client_ip_entry.get().strip()
         port = parse_port(self.client_port_entry.get())
         if port is None:
             self._set_status(
@@ -1050,7 +1172,23 @@ class ConduitGUI(ctk.CTk):
                 error_code=CLIENT_PASSWORD_REQUIRED,
             )
             return
-        
+
+        display_map = self.__dict__.get("_saved_server_display_map") or {}
+        saved_record = None
+        if target_text in display_map and display_map[target_text].get("name"):
+            saved_record = dict(display_map[target_text])
+        else:
+            prefs = self.__dict__.get("preferences")
+            if target_text and prefs is not None and hasattr(prefs, "find_saved_machine"):
+                saved_record = prefs.find_saved_machine("server", name=target_text)
+        expected_mac = saved_record.get("mac") if saved_record else None
+        if expected_mac is None and target_text:
+            prefs = self.__dict__.get("preferences")
+            if prefs is not None and hasattr(prefs, "find_saved_machine"):
+                by_ip = prefs.find_saved_machine("server", ip=target_text)
+                if by_ip is not None:
+                    expected_mac = by_ip.get("mac")
+
         if self.client:
             self.client.disconnect()
             
@@ -1059,6 +1197,7 @@ class ConduitGUI(ctk.CTk):
             on_transfer_status=self._on_transfer_status,
             fingerprint_approval=self._approve_fingerprint,
             on_app_shutdown=self._on_emergency_exit_global,
+            expected_mac=expected_mac,
         )
         self.client = client
         client.on_reload_callback = lambda: self.after(0, self.reconnect_client)
@@ -1096,24 +1235,75 @@ class ConduitGUI(ctk.CTk):
         screen_width = self.winfo_screenwidth()
         screen_height = self.winfo_screenheight()
         client.set_screen_size(screen_width, screen_height)
-        
+        self.client_connect_btn.configure(state="disabled")
+
+        def start_connect(target_ip):
+            def _on_connect_result(success, error_msg):
+                # This is called from a background thread, use after() to update GUI safely
+                self.after(
+                    0,
+                    lambda: self._handle_connect_result(
+                        client, success, error_msg, target_ip, port
+                    ),
+                )
+            client.connect(target_ip, port, _on_connect_result)
+
+        if saved_record is not None and (saved_record.get("mac") or saved_record.get("machine_id")):
+            record_for_resolve = dict(saved_record)
+            record_for_resolve["port"] = port
+            label_name = record_for_resolve.get("name") or target_text
+            self._set_status(
+                f"Status: Locating {label_name}...",
+                "orange",
+                error_code=OK,
+            )
+
+            def resolve_and_connect():
+                resolved_ip, _method = resolve_saved_machine_ip(record_for_resolve)
+
+                def on_resolved():
+                    if self.client is not client:
+                        return
+                    if resolved_ip is None:
+                        try:
+                            client.disconnect()
+                        except Exception:
+                            pass
+                        self._handle_connect_result(
+                            client,
+                            False,
+                            (
+                                f"Could not find {label_name} on the local network. "
+                                "Enter its current IP address to reconnect."
+                            ),
+                            target_text,
+                            port,
+                        )
+                        return
+                    self._set_client_resolved_ip_hint(f"IP: {resolved_ip}")
+                    self._set_status(
+                        f"Status: Connecting to {label_name} ({resolved_ip}:{port})...",
+                        "orange",
+                        error_code=OK,
+                    )
+                    start_connect(resolved_ip)
+
+                self.after(0, on_resolved)
+
+            threading.Thread(
+                target=resolve_and_connect,
+                name="conduit-resolve-server",
+                daemon=True,
+            ).start()
+            return
+
+        self._set_client_resolved_ip_hint("")
         self._set_status(
-            f"Status: Connecting to {ip}:{port}...",
+            f"Status: Connecting to {target_text}:{port}...",
             "orange",
             error_code=OK,
         )
-        self.client_connect_btn.configure(state="disabled")
-        
-        def _on_connect_result(success, error_msg):
-            # This is called from a background thread, use after() to update GUI safely
-            self.after(
-                0,
-                lambda: self._handle_connect_result(
-                    client, success, error_msg, ip, port
-                ),
-            )
-            
-        client.connect(ip, port, _on_connect_result)
+        start_connect(target_text)
 
     def _handle_connect_result(self, source, success, error_msg, ip, port):
         if self.client is not source:
@@ -1122,12 +1312,46 @@ class ConduitGUI(ctk.CTk):
         self._is_reloading = False
         if success:
             save_role_safely(self.preferences, "client")
-            self._set_status(
-                f"Status: Connected to {ip}:{port}",
-                "green",
-                error_code=OK,
-            )
-            self.save_known_host(ip, port)
+            control = getattr(source, "control_network", None)
+            info = (getattr(control, "session_info", None) or {}) if control is not None else {}
+            connected_ip = info.get("server_ip") or ip
+            server_name = info.get("server_windows_name")
+            server_mac = info.get("server_mac_address")
+            server_machine_id = info.get("server_machine_id")
+            server_fp = info.get("server_fingerprint")
+
+            self.save_known_host(connected_ip, port)
+            if server_name or server_mac:
+                saved = None
+                try:
+                    saved = self.preferences.save_machine(
+                        "server",
+                        mac=server_mac,
+                        name=server_name or connected_ip,
+                        ip=connected_ip,
+                        port=port,
+                        machine_id=server_machine_id,
+                        fingerprint=server_fp,
+                    )
+                except Exception as error:
+                    logger.error("Failed to save server machine (%s)", error_name(error))
+                self._refresh_saved_server_dropdown(
+                    selected_mac=(saved or {}).get("mac") or server_mac,
+                    selected_ip=connected_ip,
+                )
+                shown_name = (saved or {}).get("name") or server_name or connected_ip
+                self._set_client_resolved_ip_hint(f"IP: {connected_ip}")
+                self._set_status(
+                    f"Status: Connected to {shown_name} ({connected_ip}:{port})",
+                    "green",
+                    error_code=OK,
+                )
+            else:
+                self._set_status(
+                    f"Status: Connected to {connected_ip}:{port}",
+                    "green",
+                    error_code=OK,
+                )
             self.client_connect_btn.pack_forget()
             self.client_disconnect_btn.pack(pady=10)
         else:
@@ -1319,13 +1543,40 @@ class ConduitGUI(ctk.CTk):
                 pass
         self.after(500, self.connect_client)
 
+    def _save_connected_client_machine(self, session, *, windows_name=None):
+        if session is None:
+            return
+        peer_ip = getattr(session, "peer_address", None)
+        if not peer_ip:
+            return
+        prefs = self.__dict__.get("preferences")
+        if prefs is None or not hasattr(prefs, "save_machine"):
+            return
+        try:
+            prefs.save_machine(
+                "client",
+                mac=getattr(session, "peer_mac", None),
+                name=windows_name or getattr(session, "windows_name", None) or peer_ip,
+                ip=peer_ip,
+                machine_id=getattr(session, "peer_identity", None),
+            )
+        except Exception as error:
+            logger.debug("Could not save connected client machine (%s)", error_name(error))
+
     def _on_server_client_connected(self, data):
-        self.after(
-            0,
-            lambda: self._set_status(
+        session_id = (data or {}).get("session_id")
+        server = self.server
+
+        def on_gui():
+            self._set_status(
                 "Status: Client Connected!", "green", error_code=OK
-            ),
-        )
+            )
+            if self.server is server and server is not None and session_id is not None:
+                registry = getattr(server, "session_registry", None)
+                session = registry.get(session_id) if registry is not None else None
+                self._save_connected_client_machine(session)
+
+        self.after(0, on_gui)
         self.ensure_visible()
 
     def _on_server_display_inventory(self, source, data):
@@ -1352,6 +1603,8 @@ class ConduitGUI(ctk.CTk):
         def add_to_draft():
             if self.server is not source:
                 return
+            if session is not None:
+                self._save_connected_client_machine(session, windows_name=group.windows_name)
             if self._record_topology_rescan_inventory(
                 source,
                 session_id,
@@ -2229,13 +2482,42 @@ class ConduitGUI(ctk.CTk):
 
     def clear_client_trust(self):
         try:
-            host = self.client_ip_entry.get()
+            host = self.client_ip_entry.get().strip()
             port = int(self.client_port_entry.get())
+            display_map = self.__dict__.get("_saved_server_display_map") or {}
+            record = display_map.get(host)
+            if record is None and host:
+                prefs = self.__dict__.get("preferences")
+                if prefs is not None and hasattr(prefs, "find_saved_machine"):
+                    record = (
+                        prefs.find_saved_machine("server", name=host)
+                        or prefs.find_saved_machine("server", ip=host)
+                    )
             store = self.client.trust_store if self.client else None
             if store is None:
                 from app.trust import PeerTrustStore
                 store = PeerTrustStore()
-            cleared = store.clear(store.peer_id(host, port))
+            cleared = False
+            if record is not None:
+                if record.get("mac"):
+                    try:
+                        cleared = store.clear(store.mac_peer_id(record["mac"], port)) or cleared
+                    except ValueError:
+                        pass
+                if record.get("ip"):
+                    try:
+                        cleared = store.clear(store.peer_id(record["ip"], port)) or cleared
+                    except ValueError:
+                        pass
+            if host and not (record is not None and host == record.get("name")):
+                try:
+                    cleared = store.clear(store.peer_id(host, port)) or cleared
+                except ValueError:
+                    pass
+                from app.machine_network import mac_for_ipv4
+                observed_mac = mac_for_ipv4(host)
+                if observed_mac is not None:
+                    cleared = store.clear(store.mac_peer_id(observed_mac, port)) or cleared
             message = "Saved identity cleared. Connect again to re-pair." if cleared else "No saved identity existed for this server."
             self._set_status(message, "orange", error_code=OK)
         except Exception as error:
@@ -2372,15 +2654,96 @@ class ConduitGUI(ctk.CTk):
         self.last_y = self.overlay_center_y
         self.warp_count = 0
 
-    def _close_remote_view(self):
+    def _close_remote_view(self, *, recreate_overlay=False):
         view = self.__dict__.get('remote_view')
         if view is not None:
             self.remote_view = None
             view.close()
-            self.hide_overlay()
-            # Recreate the ordinary capture overlay with its original geometry.
-            self.overlay.destroy()
-            self.overlay = None
+            self._remote_overlay_handoff = None
+            self._remote_overlay_ready = False
+            self.overlay_active = False
+            overlay = self.__dict__.get('overlay')
+            if overlay is not None:
+                try:
+                    overlay.grab_release()
+                except Exception:
+                    pass
+                try:
+                    overlay.withdraw()
+                except Exception:
+                    pass
+                try:
+                    overlay.destroy()
+                except Exception:
+                    pass
+                self.overlay = None
+            if recreate_overlay:
+                self._init_overlay()
+
+    def _is_server_running(self):
+        server = self.__dict__.get('server')
+        if server is None:
+            return False
+        if hasattr(server, '_running'):
+            return bool(server._running)
+        control = getattr(server, 'control_network', None)
+        return bool(getattr(control, 'running', False))
+
+    def _server_primary_rect(self):
+        server = self.__dict__.get('server')
+        topology = getattr(server, 'active_topology', None) if server is not None else None
+        if topology is None:
+            topology = self.topology_editor.state.draft
+        group = next(
+            p.group for p in topology.machines
+            if p.group.machine_id == topology.server_id
+        )
+        return next(d.rect for d in group.displays if d.primary and d.enabled)
+
+    def _on_remote_mode_toggled(self):
+        if not self._is_server_running():
+            return
+        remote_choice = self.__dict__.get('remote_mode_var')
+        remote_enabled = remote_choice is not None and bool(remote_choice.get())
+        if remote_enabled:
+            if self.__dict__.get('remote_view') is not None:
+                return
+            overlay = self.__dict__.get('overlay')
+            if overlay is None or (hasattr(overlay, 'winfo_exists') and not overlay.winfo_exists()):
+                self._init_overlay()
+            try:
+                primary = self._server_primary_rect()
+                from app.remote_view import RemoteView
+                view = RemoteView(self, self.server, primary)
+                self.remote_view = view
+                self.server.set_remote_viewport(view.viewport)
+            except Exception as error:
+                logger.error('Could not start remote viewer (%s)', error_name(error))
+                if remote_choice is not None:
+                    remote_choice.set(False)
+                if self.__dict__.get('remote_view') is not None:
+                    self._close_remote_view(recreate_overlay=True)
+                else:
+                    overlay = self.__dict__.get('overlay')
+                    if overlay is not None:
+                        self._remote_overlay_handoff = None
+                        self._remote_overlay_ready = False
+                        self.overlay_active = False
+                        try:
+                            overlay.destroy()
+                        except Exception:
+                            pass
+                        self.overlay = None
+                        self._init_overlay()
+                self.server.set_remote_viewport(None)
+                self._set_status(
+                    'Status: Remote viewer could not start. Staying in standard mode.',
+                    'orange',
+                    error_code=REMOTE_VIEW_START_FAILED,
+                )
+        else:
+            self.server.set_remote_viewport(None)
+            self._close_remote_view(recreate_overlay=True)
 
     def _sync_remote_primary(self, topology):
         view = self.__dict__.get('remote_view')
@@ -2707,6 +3070,16 @@ class ConduitGUI(ctk.CTk):
         if self.overlay_active and self.server and self.server.control_connected:
             if self.__dict__.get('remote_view') is not None:
                 # Keyboard remains captured and forwarded while the GUI is hidden.
+                return
+            is_opening = getattr(self.server, 'is_local_browser_handoff_opening', None)
+            if callable(is_opening) and is_opening():
+                logger.info("Overlay lost focus during incoming local browser handoff; reclaiming capture focus.")
+                try:
+                    self.overlay.lift()
+                    self.overlay.focus_force()
+                    self.overlay.grab_set()
+                except Exception:
+                    pass
                 return
             logger.info("Overlay lost focus (e.g. Snipping Tool). Switching back to Server.")
             # This is a local recovery, not an authenticated topology edge
