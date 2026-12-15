@@ -1,11 +1,22 @@
 import hashlib
 import io
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
+from urllib.error import URLError
 from unittest.mock import patch
 
-from app.updater import Download, select_update, download_update, verified_installer, stage_installer, launch_installer
+from app.updater import (
+    API_URL,
+    Download,
+    download_update,
+    fetch_url,
+    launch_installer,
+    select_update,
+    stage_installer,
+    verified_installer,
+)
 
 
 def release(version, *, preview=False, data=b'installer'):
@@ -110,6 +121,52 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError): download_update(update, Path(directory), fetch=fetch)
             self.assertEqual(list(Path(directory).rglob('*.exe')), [])
+
+    def test_fetch_url_falls_back_to_winhttp_on_windows_ssl_error(self):
+        class FakeResponse(io.BytesIO):
+            def __init__(self, payload, final_url):
+                super().__init__(payload)
+                self._final_url = final_url
+                self.was_closed = False
+
+            def geturl(self):
+                return self._final_url
+
+            def close(self):
+                self.was_closed = True
+                super().close()
+
+        ssl_error = URLError(ssl.SSLCertVerificationError(1, 'unable to get issuer certificate'))
+        good = FakeResponse(b'[]', API_URL)
+        with (
+            patch('app.updater.os.name', 'nt'),
+            patch('app.updater.urlopen', side_effect=ssl_error),
+            patch('app.updater._winhttp_fetch', return_value=good) as winhttp_fetch,
+        ):
+            response = fetch_url(API_URL)
+            self.assertIs(response, good)
+            self.assertEqual(response.read(), b'[]')
+            winhttp_fetch.assert_called_once()
+
+        bad = FakeResponse(b'evil', 'https://evil.example/Conduit-v7.3.3-Setup.exe')
+        with (
+            patch('app.updater.os.name', 'nt'),
+            patch('app.updater.urlopen', side_effect=ssl_error),
+            patch('app.updater._winhttp_fetch', return_value=bad),
+        ):
+            with self.assertRaises(ValueError):
+                fetch_url(API_URL)
+            self.assertTrue(bad.was_closed)
+
+        dns_error = URLError(OSError('temporary failure in name resolution'))
+        with (
+            patch('app.updater.os.name', 'nt'),
+            patch('app.updater.urlopen', side_effect=dns_error),
+            patch('app.updater._winhttp_fetch') as winhttp_fetch,
+        ):
+            with self.assertRaises(URLError):
+                fetch_url(API_URL)
+            winhttp_fetch.assert_not_called()
 
 
 if __name__ == '__main__':

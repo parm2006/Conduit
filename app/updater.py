@@ -1,4 +1,5 @@
 """GitHub release discovery and verified NSIS installer downloads."""
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -7,10 +8,12 @@ import logging
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
 import uuid
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -18,6 +21,12 @@ from app.version import PRODUCT_VERSION
 
 REPOSITORY = 'https://github.com/parm2006/Conduit'
 API_URL = 'https://api.github.com/repos/parm2006/Conduit/releases?per_page=100'
+_ALLOWED_HOSTS = (
+    'api.github.com',
+    'github.com',
+    'release-assets.githubusercontent.com',
+    'objects.githubusercontent.com',
+)
 MAX_INSTALLER_SIZE = 300 * 1024 * 1024
 VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?')
 logger = logging.getLogger(__name__)
@@ -81,19 +90,193 @@ def select_update(releases, current=PRODUCT_VERSION, *, allow_same_version=False
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
+def _validate_final_url(url):
+    final = urlsplit(url)
+    if final.scheme != 'https' or final.hostname not in _ALLOWED_HOSTS:
+        raise ValueError('Unexpected update download destination')
+
+
+class _WinHttpResponse:
+    """Streaming HTTPS response backed by Windows WinHTTP (SChannel + AuthRoot CTL)."""
+
+    _ACCESS_TYPE_AUTOMATIC_PROXY = 4
+    _FLAG_SECURE = 0x00800000
+    _QUERY_STATUS_CODE = 19
+    _QUERY_FLAG_NUMBER = 0x20000000
+    _OPTION_URL = 34
+    _TIMEOUT_MS = 30000
+
+    def __init__(self, url, *, headers):
+        from ctypes import wintypes
+
+        self._closed = False
+        self._handles = []
+        winhttp = ctypes.WinDLL('winhttp', use_last_error=True)
+        HINTERNET = wintypes.HANDLE
+        winhttp.WinHttpOpen.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        winhttp.WinHttpOpen.restype = HINTERNET
+        winhttp.WinHttpSetTimeouts.argtypes = [HINTERNET, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        winhttp.WinHttpSetTimeouts.restype = wintypes.BOOL
+        winhttp.WinHttpConnect.argtypes = [HINTERNET, wintypes.LPCWSTR, wintypes.WORD, wintypes.DWORD]
+        winhttp.WinHttpConnect.restype = HINTERNET
+        winhttp.WinHttpOpenRequest.argtypes = [
+            HINTERNET, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+            wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPCWSTR), wintypes.DWORD,
+        ]
+        winhttp.WinHttpOpenRequest.restype = HINTERNET
+        winhttp.WinHttpSendRequest.argtypes = [
+            HINTERNET, wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t,
+        ]
+        winhttp.WinHttpSendRequest.restype = wintypes.BOOL
+        winhttp.WinHttpReceiveResponse.argtypes = [HINTERNET, wintypes.LPVOID]
+        winhttp.WinHttpReceiveResponse.restype = wintypes.BOOL
+        winhttp.WinHttpQueryHeaders.argtypes = [
+            HINTERNET, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPVOID,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ]
+        winhttp.WinHttpQueryHeaders.restype = wintypes.BOOL
+        winhttp.WinHttpQueryOption.argtypes = [
+            HINTERNET, wintypes.DWORD, wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD),
+        ]
+        winhttp.WinHttpQueryOption.restype = wintypes.BOOL
+        winhttp.WinHttpReadData.argtypes = [
+            HINTERNET, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        winhttp.WinHttpReadData.restype = wintypes.BOOL
+        winhttp.WinHttpCloseHandle.argtypes = [HINTERNET]
+        winhttp.WinHttpCloseHandle.restype = wintypes.BOOL
+        self._winhttp = winhttp
+
+        parts = urlsplit(url)
+        if not parts.hostname:
+            raise ValueError('Invalid update URL')
+        target = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
+        user_agent = headers.get('User-Agent', f'Conduit/{PRODUCT_VERSION}')
+        extra_headers = ''.join(
+            f'{key}: {value}\r\n'
+            for key, value in headers.items()
+            if key.lower() != 'user-agent'
+        )
+        try:
+            h_sess = winhttp.WinHttpOpen(user_agent, self._ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0)
+            if not h_sess:
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpOpen failed'))
+            self._handles.append(h_sess)
+            winhttp.WinHttpSetTimeouts(h_sess, self._TIMEOUT_MS, self._TIMEOUT_MS, self._TIMEOUT_MS, self._TIMEOUT_MS)
+            h_conn = winhttp.WinHttpConnect(h_sess, parts.hostname, parts.port or 443, 0)
+            if not h_conn:
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpConnect failed'))
+            self._handles.append(h_conn)
+            h_req = winhttp.WinHttpOpenRequest(h_conn, 'GET', target, None, None, None, self._FLAG_SECURE)
+            if not h_req:
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpOpenRequest failed'))
+            self._handles.append(h_req)
+            self._h_req = h_req
+            ok = winhttp.WinHttpSendRequest(
+                h_req,
+                extra_headers or None,
+                len(extra_headers),
+                None,
+                0,
+                0,
+                0,
+            )
+            if not ok:
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpSendRequest failed'))
+            if not winhttp.WinHttpReceiveResponse(h_req, None):
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpReceiveResponse failed'))
+            status = wintypes.DWORD(0)
+            status_size = wintypes.DWORD(ctypes.sizeof(status))
+            if not winhttp.WinHttpQueryHeaders(
+                h_req,
+                self._QUERY_STATUS_CODE | self._QUERY_FLAG_NUMBER,
+                None,
+                ctypes.byref(status),
+                ctypes.byref(status_size),
+                None,
+            ):
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpQueryHeaders failed'))
+            if not (200 <= status.value < 300):
+                raise URLError(f'HTTP {status.value}')
+            url_size = wintypes.DWORD(0)
+            winhttp.WinHttpQueryOption(h_req, self._OPTION_URL, None, ctypes.byref(url_size))
+            if url_size.value == 0:
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpQueryOption(URL) failed'))
+            url_buf = ctypes.create_unicode_buffer(max(1, (url_size.value // 2) + 1))
+            if not winhttp.WinHttpQueryOption(h_req, self._OPTION_URL, url_buf, ctypes.byref(url_size)):
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpQueryOption(URL) failed'))
+            self._final_url = url_buf.value
+        except Exception:
+            self.close()
+            raise
+
+    def geturl(self):
+        return self._final_url
+
+    def read(self, size=-1):
+        from ctypes import wintypes
+
+        if self._closed:
+            return b''
+        read_all = size is None or size < 0
+        if not read_all and size == 0:
+            return b''
+        out = bytearray()
+        nread = wintypes.DWORD(0)
+        while read_all or len(out) < size:
+            chunk_size = 128 * 1024 if read_all else min(128 * 1024, size - len(out))
+            buf = ctypes.create_string_buffer(chunk_size)
+            if not self._winhttp.WinHttpReadData(self._h_req, buf, chunk_size, ctypes.byref(nread)):
+                raise URLError(OSError(ctypes.get_last_error(), 'WinHttpReadData failed'))
+            if nread.value == 0:
+                break
+            out.extend(buf.raw[:nread.value])
+        return bytes(out)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        while self._handles:
+            handle = self._handles.pop()
+            try:
+                self._winhttp.WinHttpCloseHandle(handle)
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _winhttp_fetch(url, *, headers):
+    return _WinHttpResponse(url, headers=headers)
+
+
 def fetch_url(url):
     if urlsplit(url).scheme != 'https':
         raise ValueError('Updates require HTTPS')
-    response = urlopen(Request(url, headers={
+    headers = {
         'User-Agent': f'Conduit/{PRODUCT_VERSION}',
         'Accept': 'application/vnd.github+json' if url == API_URL else 'application/octet-stream',
-    }), timeout=30)
-    final = urlsplit(response.geturl())
-    if final.scheme != 'https' or final.hostname not in (
-            'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
-            'objects.githubusercontent.com'):
+    }
+    try:
+        response = urlopen(Request(url, headers=headers), timeout=30)
+    except URLError as error:
+        if os.name == 'nt' and isinstance(error.reason, ssl.SSLCertVerificationError):
+            logger.info('Retrying update request via Windows WinHTTP after SSL verification error')
+            response = _winhttp_fetch(url, headers=headers)
+        else:
+            raise
+    try:
+        _validate_final_url(response.geturl())
+    except Exception:
         response.close()
-        raise ValueError('Unexpected update download destination')
+        raise
     return response
 
 
