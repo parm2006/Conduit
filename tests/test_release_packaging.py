@@ -1064,5 +1064,95 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 self.assertIn(marker, readme)
 
 
+class WebInstallerTests(unittest.TestCase):
+    """The stable ConduitSetup.exe web installer is pinned across releases."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1]
+        cls.root = root
+        cls.binary = root / "installer" / "web" / "ConduitSetup.exe"
+        cls.pin = root / "installer" / "web" / "ConduitSetup.exe.sha256"
+        cls.source = (root / "native" / "conduit_web_installer" / "main.cpp").read_text(
+            encoding="utf-8"
+        )
+        cls.build_script = (root / "scripts" / "build_web_installer.ps1").read_text(
+            encoding="utf-8"
+        )
+        cls.release_script = (root / "scripts" / "build_release.ps1").read_text(
+            encoding="utf-8"
+        )
+        cls.publish_script = (root / "scripts" / "publish_release.ps1").read_text(
+            encoding="utf-8"
+        )
+
+    def test_committed_binary_matches_pin(self):
+        pinned = self.pin.read_text(encoding="ascii").split()[0].lower()
+        self.assertRegex(pinned, r"^[0-9a-f]{64}$")
+        self.assertEqual(hashlib.sha256(self.binary.read_bytes()).hexdigest(), pinned)
+
+    def test_binary_is_hardened_and_runs_as_invoker(self):
+        try:
+            import pefile
+        except ImportError:
+            self.skipTest("pefile is not installed")
+        pe = pefile.PE(str(self.binary))
+        try:
+            self.assertTrue(pe.OPTIONAL_HEADER.DllCharacteristics & 0x4000, "GuardCF")
+            self.assertTrue(pe.OPTIONAL_HEADER.DllCharacteristics & 0x0100, "NX")
+            self.assertTrue(pe.OPTIONAL_HEADER.DllCharacteristics & 0x0040, "ASLR")
+            imports = {entry.dll.decode().lower() for entry in pe.DIRECTORY_ENTRY_IMPORT}
+            image = pe.get_memory_mapped_image()
+        finally:
+            pe.close()
+        self.assertEqual(
+            imports,
+            {"kernel32.dll", "user32.dll", "shell32.dll", "ole32.dll", "comctl32.dll",
+             "winhttp.dll", "bcrypt.dll"},
+        )
+        self.assertIn(b'requestedExecutionLevel level="asInvoker"', image)
+
+    def test_source_mirrors_updater_download_rules(self):
+        from app import updater
+
+        for host in updater._ALLOWED_HOSTS:
+            if host != "api.github.com":
+                self.assertIn(f'L"{host}"', self.source)
+        self.assertNotIn('L"api.github.com"', self.source)
+        self.assertEqual(updater.MAX_INSTALLER_SIZE, 300 * 1024 * 1024)
+        self.assertIn("kMaxInstallerBytes = 300ull * 1024 * 1024", self.source)
+        self.assertIn(f'L"{updater.REPOSITORY}/releases/latest"', self.source)
+        self.assertIn(f'L"{updater.REPOSITORY}/releases/download/v"', self.source)
+        self.assertIn('L"SHA256SUMS.txt"', self.source)
+        self.assertIn('L"Conduit-v" + version + L"-Setup.exe"', self.source)
+        self.assertIn("FILE_SHARE_READ", self.source)
+        self.assertIn("WINHTTP_FLAG_SECURE", self.source)
+
+    def test_build_is_reproducible_msvc_guardcf(self):
+        for flag in ("/guard:cf", "/GUARD:CF", "/Brepro", "/sdl", "/WX",
+                     "level='asInvoker'", "/MANIFEST:EMBED"):
+            self.assertIn(flag, self.build_script)
+
+    def test_release_build_copies_pinned_binary_without_signing(self):
+        script = self.release_script
+        self.assertIn('installer\\web\\ConduitSetup.exe.sha256', script)
+        self.assertIn("Copy-Item -LiteralPath $WebInstallerSource", script)
+        hashed = script[script.index("$HashedArtifacts = @("):]
+        hashed = hashed[:hashed.index(")")]
+        self.assertIn("$WebInstallerExecutable", hashed)
+        self.assertNotIn("build_web_installer.ps1", script)
+        self.assertNotIn("@($WebInstaller", script)
+
+    def test_publish_uploads_pinned_web_installer(self):
+        script = self.publish_script
+        self.assertIn('$VerifiedHashes["ConduitSetup.exe"] -ne $PinnedWebInstallerHash', script)
+        assets = script[script.index("$Assets = @("):]
+        assets = assets[:assets.index(")")]
+        self.assertIn("$WebInstaller", assets)
+        scans = script[script.index("$BinariesToScan = @("):]
+        scans = scans[:scans.index(")")]
+        self.assertIn("$WebInstaller", scans)
+
+
 if __name__ == "__main__":
     unittest.main()

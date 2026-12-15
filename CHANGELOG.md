@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Stable `ConduitSetup.exe` web installer (MSVC C++17, Control Flow Guard, about 280 KB). It finds the latest stable release on GitHub, downloads `Conduit-v<version>-Setup.exe`, checks the file's size and SHA-256 against `SHA256SUMS.txt` (holding the file locked from the check until launch), and runs it. The same pinned binary (`installer\web\ConduitSetup.exe`) ships with every release, so Windows SmartScreen reputation builds once instead of resetting with each new installer.
+
 ## [7.3.3] - 2026-12-13
 
 ### Added

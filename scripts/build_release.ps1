@@ -77,6 +77,10 @@ try {
     $InstallerExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion-Setup.exe"
     $ReleaseManifest = Join-Path $BuildDirectory "RELEASE_MANIFEST.txt"
     $Checksums = Join-Path $DistDirectory "SHA256SUMS.txt"
+    # The web installer is built once and pinned so its SmartScreen reputation carries across releases.
+    $WebInstallerSource = Join-Path $RepoRoot "installer\web\ConduitSetup.exe"
+    $WebInstallerPin = Join-Path $RepoRoot "installer\web\ConduitSetup.exe.sha256"
+    $WebInstallerExecutable = Join-Path $DistDirectory "ConduitSetup.exe"
 
     # git status --porcelain
     $GitStatus = & git -c "safe.directory=$GitSafeDirectory" `
@@ -130,6 +134,7 @@ try {
     foreach ($Output in @(
         $LauncherExecutable,
         $BrowserHostExecutable,
+        $WebInstallerExecutable,
         $ReleaseManifest,
         $Checksums,
         (Join-Path $DistDirectory "THIRD_PARTY_NOTICES.txt"),
@@ -278,6 +283,14 @@ try {
         )
     }
 
+    # Copy the pinned web installer. It is never rebuilt or signed here.
+    $PinnedWebInstallerHash = ((Get-Content -LiteralPath $WebInstallerPin -TotalCount 1) -split '\s+')[0].ToLowerInvariant()
+    $ActualWebInstallerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $WebInstallerSource).Hash.ToLowerInvariant()
+    if ($PinnedWebInstallerHash -notmatch '^[0-9a-f]{64}$' -or $ActualWebInstallerHash -ne $PinnedWebInstallerHash) {
+        throw "installer\web\ConduitSetup.exe does not match its pinned SHA-256."
+    }
+    Copy-Item -LiteralPath $WebInstallerSource -Destination $WebInstallerExecutable -Force
+
     $pyInstallerVersion = & $PythonPath -m PyInstaller "--version"
     $nsisVersion = & $ResolvedMakensis "/VERSION"
     $pythonVersion = & $PythonPath --version
@@ -302,7 +315,8 @@ try {
     ) | Set-Content -LiteralPath $ReleaseManifest -Encoding utf8
 
     $HashedArtifacts = @(
-        $InstallerExecutable
+        $InstallerExecutable,
+        $WebInstallerExecutable
     )
     $HashLines = foreach ($Artifact in $HashedArtifacts) {
         $Hash = Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact
@@ -316,6 +330,7 @@ try {
     Write-Host "Executable: $ConduitExecutable"
     Write-Host "BrowserHost: $BrowserHostExecutable"
     Write-Host "Installer: $InstallerExecutable"
+    Write-Host "Web installer: $WebInstallerExecutable"
     Write-Host "Manifest: $ReleaseManifest"
     Write-Host "Checksums: $Checksums"
 }

@@ -140,6 +140,8 @@ try {
     $Launcher = Join-Path $DistDir "ConduitLauncher.exe"
     $BrowserHost = Join-Path $DistDir "ConduitBrowserHost.exe"
     $Installer = Join-Path $DistDir "Conduit-v$ProductVersion-Setup.exe"
+    $WebInstaller = Join-Path $DistDir "ConduitSetup.exe"
+    $WebInstallerPin = Join-Path $RepoRoot "installer\web\ConduitSetup.exe.sha256"
     $ReleaseManifest = Join-Path $BuildDir "RELEASE_MANIFEST.txt"
     $ChecksumsFile = Join-Path $DistDir "SHA256SUMS.txt"
     $StreamerDll = Join-Path $RepoRoot "app\bin\conduit_streamer.dll"
@@ -180,6 +182,7 @@ try {
         $Launcher,
         $BrowserHost,
         $Installer,
+        $WebInstaller,
         $StreamerDll
     )
     foreach ($BinaryPath in $BinariesToScan) {
@@ -242,8 +245,15 @@ try {
         throw "SHA256SUMS.txt does not list mandatory asset: $MandatoryInstallerName"
     }
 
+    # Every release ships the same pinned web installer (stable SmartScreen reputation)
+    $PinnedWebInstallerHash = ((Get-Content -LiteralPath $WebInstallerPin -TotalCount 1) -split '\s+')[0].ToLowerInvariant()
+    if ($VerifiedHashes["ConduitSetup.exe"] -ne $PinnedWebInstallerHash) {
+        throw "dist\ConduitSetup.exe is missing from SHA256SUMS.txt or does not match installer\web\ConduitSetup.exe.sha256."
+    }
+
     # Assemble and verify release assets
     $Assets = @(
+        $WebInstaller,
         $Installer,
         $ChecksumsFile
     )

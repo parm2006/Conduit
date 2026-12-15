@@ -27,7 +27,7 @@ Connection reload waits three seconds for Clients, restores accepted positions b
 
 ## 🚀 Quick Start (Recommended)
 
-1. **Install**: Run the installer on each Windows 10/11 PC from [Releases](https://github.com/parm2006/Conduit/releases/latest).
+1. **Install**: Run [`ConduitSetup.exe`](https://github.com/parm2006/Conduit/releases/latest/download/ConduitSetup.exe) on each Windows 10/11 PC. This small web installer downloads the latest `Conduit-v<version>-Setup.exe` from [Releases](https://github.com/parm2006/Conduit/releases/latest), checks it against the release's SHA-256 checksum, and runs it. The full installer is also attached to every release.
 2. **Start Server**: On your host PC, select **Server (Host)**, enter a shared password, and click **Start Server**.
 3. **Connect Clients**: On client PCs, enter the Server IP on first connect (along with port and password), then click **Connect**. Conduit saves each peer's machine name, current IP, and MAC address so subsequent connections display the server's name, resolve its current IP across DHCP changes via ARP and LAN discovery, and update the display name automatically if the PC is renamed (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
 4. **Pair & Arrange**: Approve the pairing code on first connect, arrange the screens so edges touch, and select **Apply**.
@@ -131,7 +131,7 @@ Install `requirements-release.txt` and NSIS 3.12, then run:
 powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 ```
 
-The build script removes old release outputs before compilation and produces `Conduit.exe`, `ConduitBrowserHost.exe`, the installer (`Conduit-v<version>-Setup.exe`), and `SHA256SUMS.txt`. Pass `-DevelopmentBuild` for an unsigned development build before tagging.
+The build script removes old release outputs before compilation and produces `Conduit.exe`, `ConduitBrowserHost.exe`, the installer (`Conduit-v<version>-Setup.exe`), and `SHA256SUMS.txt`. It also copies the pinned web installer `installer\web\ConduitSetup.exe` into `dist\` after checking it against `installer\web\ConduitSetup.exe.sha256`, and the publisher uploads that same file with every release. Rebuild it with `scripts\build_web_installer.ps1` only when `native\conduit_web_installer` changes. A rebuilt binary has a new hash, so update the pin and submit the new file to Microsoft as a software developer. Pass `-DevelopmentBuild` for an unsigned development build before tagging.
 
 To validate, build, scan with Windows Defender CLI (`MpCmdRun.exe`), push, and publish a tagged release end-to-end from a Markdown notes file:
 ```powershell
