@@ -1,15 +1,10 @@
 # Changelog
 
-## [Unreleased]
-
-### Added
-
-- Stable `ConduitSetup.exe` web installer (MSVC C++17, Control Flow Guard, about 280 KB). It finds the latest stable release on GitHub, downloads `Conduit-v<version>-Setup.exe`, checks the file's size and SHA-256 against `SHA256SUMS.txt` (holding the file locked from the check until launch), and runs it. The same pinned binary (`installer\web\ConduitSetup.exe`) ships with every release, so Windows SmartScreen reputation builds once instead of resetting with each new installer.
-
 ## [7.3.3] - 2026-12-13
 
 ### Added
 
+- Stable `ConduitSetup.exe` web installer (MSVC C++17, Control Flow Guard, about 280 KB). It finds the latest stable release on GitHub, downloads `Conduit-v<version>-Setup.exe`, checks the file's size and SHA-256 against `SHA256SUMS.txt` (holding the file locked from the check until launch), and runs it. The same pinned binary (`installer\web\ConduitSetup.exe`) ships with every release, so Windows SmartScreen reputation builds once instead of resetting with each new installer.
 - Native C++17 `ConduitBrowserHost.exe` Win32 stdio-to-named-pipe relay (~143 KB with Control Flow Guard), replacing the second PyInstaller native-host binary.
 - Pinned Chromium extension key and deterministic ID (`gbfkiojnaidaamihoaikgddkcmfeafma`) so `Setup.exe` bundles the unpacked extension and host manifest and automatically registers Chrome and Edge native messaging under `HKLM` (cleanly removed on uninstall or upgrade).
 - **Open extension folder** and **Copy folder path** controls in **⚙ Settings → Browser handoff**, plus an updated [docs/chrome-handoff.md](docs/chrome-handoff.md) guide.
