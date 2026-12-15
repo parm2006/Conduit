@@ -1392,6 +1392,10 @@ class ConduitClient:
                     logger.info("Native streamer sender stopped: %s", msg)
 
             sender = NativeStreamerSender(on_event=on_native_sender_event)
+            client_cursor = data.get('client_cursor') is True
+            if client_cursor and not sender.enable_client_cursor():
+                sender.destroy()
+                raise RuntimeError("Client cursor requires the updated streamer")
             started = sender.start(
                 display_index=display_index,
                 target_ip=server_ip,
@@ -1410,6 +1414,7 @@ class ConduitClient:
                 'session_id': session_id,
                 'stream_id': stream_id,
                 'success': True,
+                'client_cursor': client_cursor,
             })
             logger.info("Native streaming sender started on display %d -> %s:%d",
                         display_index, server_ip, udp_port)

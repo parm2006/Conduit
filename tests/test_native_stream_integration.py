@@ -45,6 +45,7 @@ class NativeStreamIntegrationTests(unittest.TestCase):
                 pass
 
     def setUp(self):
+        self.enterContext(patch('app.preferences.UserPreferences.video_compatibility', return_value=False))
         self.server_control_callbacks = {}
         self.client_control_callbacks = {}
         self.server_sent_messages = []
@@ -107,6 +108,11 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             for cb in self.server_control_callbacks.get("stream_started", []):
                 cb({"stream_id": stream_id, "success": True})
 
+            # Acknowledgment wakes a separate worker. Wait for it to commit
+            # the active state before simulating a stall or stopping it.
+            deadline = time.monotonic() + 1
+            while not receiver.is_native_active() and time.monotonic() < deadline:
+                time.sleep(.005)
             self.assertTrue(receiver.is_native_active())
 
             # Stop receiver
@@ -171,6 +177,17 @@ class NativeStreamIntegrationTests(unittest.TestCase):
         self.assertFalse(args["success"])
         self.assertIn("32 bytes", args["error"])
 
+    def test_compatibility_mode_never_starts_udp(self):
+        with patch('app.preferences.UserPreferences.video_compatibility', return_value=True):
+            receiver = ServerVideoReceiver(self.mock_server, (640, 480), viewport_hwnd=1)
+            try:
+                deadline = time.monotonic() + 1
+                while not self.server_sent_messages and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(self.server_sent_messages[0]['type'], 'remote_video_request')
+            finally:
+                receiver.stop()
+
     def test_native_init_failure_triggers_automatic_gdi_fallback(self):
         """8: If native receiver fails to start, falls back to GDI/JPEG cleanly."""
         # viewport_hwnd=None forces native failure
@@ -187,6 +204,30 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(len(gdi_requests), 1)
         finally:
             receiver.stop()
+
+    def test_one_frame_then_stall_requests_recovery_before_fallback(self):
+        with patch('app.native_streamer.is_native_streaming_supported', return_value=True), patch(
+                'app.native_streamer.NativeStreamerReceiver') as native:
+            native.return_value.get_frame_count.return_value = 1
+            receiver = ServerVideoReceiver(self.mock_server, (1920, 1080), viewport_hwnd=1)
+            try:
+                deadline = time.monotonic() + 2
+                while not receiver.native_picture_ready(self.selection) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(receiver.native_picture_ready(self.selection))
+                while time.monotonic() < deadline:
+                    self.assertFalse(receiver.stalled())
+                    types = [message['type'] for message in self.server_sent_messages]
+                    if 'remote_video_request' in types:
+                        break
+                    time.sleep(.01)
+                self.assertLess(types.index('stream_keyframe_request'), types.index('stream_stop'))
+                self.assertLess(types.index('stream_stop'), types.index('remote_video_request'))
+                self.assertFalse(receiver.native_picture_ready(self.selection))
+                self.assertEqual(self.server_sent_messages[-1]['max_width'], 800)
+            finally:
+                receiver.stop()
+                receiver._thread.join(1)
 
     def test_native_runtime_stall_triggers_fallback_without_crash(self):
         """9 & 10: If native stream stops delivering frames, falls back to GDI/JPEG."""
@@ -209,10 +250,16 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             for cb in self.server_control_callbacks.get("stream_started", []):
                 cb({"stream_id": stream_id, "success": True})
 
+            # Acknowledgment wakes a separate worker. Wait for it to commit
+            # the active state before simulating a stall or stopping it.
+            deadline = time.monotonic() + 1
+            while not receiver.is_native_active() and time.monotonic() < deadline:
+                time.sleep(.005)
             self.assertTrue(receiver.is_native_active())
 
-            # Simulate silence / stall (last frame was 1.5 seconds ago)
-            receiver.last_frame_at = time.monotonic() - 1.5
+            # Native recovery starts before the GUI watchdog returns control.
+            receiver.last_frame_at = time.monotonic() - .85
+            self.assertFalse(receiver.stalled())
 
             # Wait for receiver loop to detect stall and fall back
             deadline = time.monotonic() + 1.0
@@ -224,7 +271,8 @@ class NativeStreamIntegrationTests(unittest.TestCase):
                 time.sleep(0.02)
 
             self.assertFalse(receiver.is_native_active())
-            self.assertEqual(receiver._native_failed_selection, self.selection)
+            self.assertGreater(receiver._fallback_sessions[self.selection.session_id], time.monotonic())
+            self.assertEqual(len([m for m in self.server_sent_messages if m.get("type") == "stream_start"]), 1)
             self.assertGreaterEqual(len(gdi_requests), 1)
         finally:
             receiver.stop()
@@ -324,6 +372,11 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             for cb in self.server_control_callbacks.get("stream_started", []):
                 cb({"stream_id": stream_id, "success": True})
 
+            # Acknowledgment wakes a separate worker. Wait for it to commit
+            # the active state before simulating a stall or stopping it.
+            deadline = time.monotonic() + 1
+            while not receiver.is_native_active() and time.monotonic() < deadline:
+                time.sleep(.005)
             self.assertTrue(receiver.is_native_active())
 
             # Cursor returns to server

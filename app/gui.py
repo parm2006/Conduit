@@ -1,6 +1,8 @@
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 import logging
 import socket
+import sys
 import threading
 from pathlib import Path
 from tkinter import messagebox
@@ -63,7 +65,10 @@ from app.session import CandidateDecision, PENDING_CLIENT_COLOR
 logger = logging.getLogger(__name__)
 
 def configure_main_window(window):
-    window.title(f"{PRODUCT_NAME} {PRODUCT_VERSION}")
+    if getattr(sys, "frozen", False) and Path(sys.executable).stem.casefold() == "conduit-keyboard-video":
+        window.title(f"{PRODUCT_NAME} · Keyboard + Video Test")
+    else:
+        window.title(f"{PRODUCT_NAME} {PRODUCT_VERSION}")
     window.geometry("400x650")
     window.resizable(False, False)
 
@@ -174,6 +179,7 @@ def ask_firewall_start_choice(
 ):
     """Show the explicit three-way Server start decision."""
     dialog = ctk.CTkToplevel(parent)
+    install_keyboard_navigation(dialog)
     dialog.title("Conduit Firewall")
     tall_dialog = spec.development_scope or repair_required
     dialog.geometry("480x390" if tall_dialog else "430x270")
@@ -399,6 +405,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
         configure_main_window(self)
+        install_keyboard_navigation(self)
         
         self.server = None
         self.client = None
@@ -607,9 +614,9 @@ class ConduitGUI(ctk.CTk):
         self.after(0, self._refresh_firewall_status)
         from app.update_navigation import UpdateNavigation
         self.update_navigation = UpdateNavigation(
-            self, self.tabview, on_close=self.on_close,
+            self, self.tabview, on_close=self.on_close, status=self.status_text,
             on_available=lambda version: self._set_status(
-                f"Conduit {version} is available. Open Settings → Updates to download it.", "cyan", error_code=OK,
+                f"Conduit {version} is available. Open Settings to download it.", "cyan", error_code=OK,
             ),
         )
         self.update_panel = self.update_navigation.panel
@@ -1455,6 +1462,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
         dialog = ctk.CTkToplevel(self)
+        install_keyboard_navigation(dialog)
         self._replacement_dialog = dialog
         dialog.title("Two-Client Limit")
         dialog.geometry("360x260")

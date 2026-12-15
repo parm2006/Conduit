@@ -86,7 +86,7 @@ class PreferencesTests(unittest.TestCase):
             ),
         )
 
-    def test_successful_hosts_round_trip_newest_first_and_preserve_settings(self):
+    def test_only_latest_server_round_trips_and_preserves_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = UserPreferences(root)
@@ -100,7 +100,6 @@ class PreferencesTests(unittest.TestCase):
                 reloaded.load_successful_hosts(),
                 [
                     {"ip": "192.168.86.87", "port": 28903},
-                    {"ip": "192.168.86.208", "port": 28903},
                 ],
             )
             self.assertEqual(reloaded.load_role(), "server")
@@ -115,9 +114,9 @@ class PreferencesTests(unittest.TestCase):
                 )
 
             hosts = store.load_successful_hosts()
-            self.assertEqual(len(hosts), 10)
+            self.assertEqual(len(hosts), 1)
             self.assertEqual(hosts[0]["ip"], "192.168.86.12")
-            self.assertEqual(hosts[-1]["ip"], "192.168.86.3")
+            self.assertEqual(store._load_values()["successful_hosts"], hosts)
 
             with self.assertRaises(ValueError):
                 store.save_successful_host("not-an-ip", 28903)
@@ -143,7 +142,7 @@ class PreferencesTests(unittest.TestCase):
                 '{"ip":"192.168.86.87","port":28903},'
                 '{"ip":"invalid","port":28903},'
                 '{"ip":"192.168.86.208","port":65534},'
-                '"wrong-shape"]}',
+                '{"ip":"192.168.86.209","port":28903},"wrong-shape"]}',
                 encoding="utf-8",
             )
 
@@ -920,6 +919,14 @@ class FixedWindowConfigurationTests(unittest.TestCase):
         self.assertEqual(window.title_value, "Conduit 7.3.2-beta.1")
         self.assertEqual(window.geometry_value, "400x650")
         self.assertEqual(window.resizable_value, (False, False))
+
+    def test_portable_video_test_has_a_distinct_title(self):
+        from unittest.mock import Mock
+        window = Mock()
+        with patch('app.gui.sys.frozen', True, create=True), patch(
+                'app.gui.sys.executable', 'Conduit-Keyboard-Video.exe'):
+            configure_main_window(window)
+        window.title.assert_called_once_with("Conduit · Keyboard + Video Test")
 
     def test_saved_role_selects_the_matching_tab_and_invalid_values_do_nothing(self):
         class Tabs:

@@ -64,15 +64,35 @@ def run_startup_helper(arguments, *, networks=None):
     if os.name != 'nt' or not getattr(sys, 'frozen', False):
         return 2
     import ctypes
+    executable = Path(sys.executable).resolve()
+    if executable != _installed_path().resolve() or not ctypes.windll.shell32.IsUserAnAdmin():
+        return 2
+    return _manage_tasks(arguments, str(executable), networks)
+
+
+def _installed_path():
+    from win32com.shell import shell, shellcon
+    return Path(shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAM_FILES, 0, 0)) / 'Conduit' / 'Conduit.exe'
+
+
+def installed_startup(mode, networks=None):
+    """Settings may edit an existing installation, never register a preview as a launcher."""
+    if os.name != 'nt' or mode not in ('read', 'manual', 'enable', 'wifi'):
+        return 2
+    import ctypes
+    executable = _installed_path()
+    if not executable.is_file() or executable.resolve() != executable:
+        return 2
+    if mode != 'read' and not ctypes.windll.shell32.IsUserAnAdmin():
+        return 5
+    return _manage_tasks([mode], str(executable), networks, require_existing=True)
+
+
+def _manage_tasks(arguments, executable, networks, *, require_existing=False):
     import win32api
     import win32com.client
     import win32security
-    from win32com.shell import shell, shellcon
 
-    executable = str(Path(sys.executable).resolve())
-    expected = Path(shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAM_FILES, 0, 0)) / 'Conduit' / 'Conduit.exe'
-    if Path(executable) != expected.resolve() or not ctypes.windll.shell32.IsUserAnAdmin():
-        return 2
     try:
         token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
         try:
@@ -97,6 +117,8 @@ def run_startup_helper(arguments, *, networks=None):
             return 0
         from app.wifi_startup import configure_wifi_task, connected_ssids, matches, read_names
         existing = _find(folder, name, executable)
+        if require_existing and existing is None:
+            return 2
         wifi_name = WIFI_PREFIX + sid
         wifi = _find(folder, wifi_name, executable, '--conduit-check-wifi')
         if arguments == ['read']:

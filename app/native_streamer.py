@@ -55,6 +55,10 @@ def get_streamer_dll():
             ctypes.POINTER(ctypes.c_int),
         ]
 
+        if hasattr(dll, 'streamer_sender_set_cursor'):
+            dll.streamer_sender_set_cursor.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            dll.streamer_sender_set_cursor.restype = ctypes.c_int
+
         # Sender API
         dll.streamer_sender_create.restype = ctypes.c_void_p
         dll.streamer_sender_create.argtypes = [STREAMER_EVENT_CALLBACK, ctypes.c_void_p]
@@ -174,6 +178,10 @@ class NativeStreamerSender:
             int(fps),
         )
         return rc == 0
+
+    def enable_client_cursor(self):
+        return (hasattr(self._dll, 'streamer_sender_set_cursor')
+                and self._dll.streamer_sender_set_cursor(self._handle, 1) == 0)
 
     def request_keyframe(self):
         return self._dll.streamer_sender_request_keyframe(self._handle) == 0

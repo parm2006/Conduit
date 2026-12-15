@@ -1,8 +1,10 @@
 """Shared startup editor for setup and the installed application."""
-import customtkinter as ctk
+from pathlib import Path
 
-from app.startup import run_startup_helper
-from app.updater import can_install
+import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
+
+from app.startup import installed_startup
 from app.wifi_startup import connected_ssids, validate_names
 
 
@@ -11,20 +13,15 @@ class StartupPanel(ctk.CTkFrame):
         super().__init__(parent, fg_color='transparent')
         self.finish = finish
         ctk.CTkLabel(self, text='Startup', font=('Segoe UI', 20, 'bold')).pack(anchor='w', padx=16, pady=10)
-        if not finish and not can_install():
-            ctk.CTkLabel(self, text='Install Conduit with Windows Setup to change startup settings.',
-                         wraplength=275).pack(padx=12, pady=15)
-            return
-        saved = ('manual', []) if finish else run_startup_helper(['read'])
-        mode, self.names = saved if isinstance(saved, tuple) else ('manual', [])
+        self.names = []
         row = ctk.CTkFrame(self, fg_color='transparent')
         row.pack(fill='x', padx=10)
-        self.enabled = ctk.BooleanVar(value=mode != 'manual')
+        self.enabled = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(row, text='Open on startup', variable=self.enabled, command=self.refresh,
                         width=120).pack(side='left')
         self.choice = ctk.CTkOptionMenu(row, values=['Always', 'Specific networks only'],
                                         width=170, dynamic_resizing=False, command=self.refresh)
-        self.choice.set('Specific networks only' if mode == 'wifi' else 'Always')
+        self.choice.set('Always')
         self.choice.pack(side='right')
         self.note = ctk.CTkLabel(self, text='', wraplength=282, justify='left')
         self.note.pack(padx=10, pady=6)
@@ -44,13 +41,29 @@ class StartupPanel(ctk.CTkFrame):
         self.rows = ctk.CTkScrollableFrame(self.details, height=135)
         self.rows.pack(fill='both', expand=True)
         self.refresh()
+
+    def destroy(self):
+        # CTk's native menu leaves its scaling callback registered after teardown.
+        menu = self.choice._dropdown_menu
+        ctk.ScalingTracker.remove_widget(menu._set_scaling, menu)
+        super().destroy()
+
+    def reload(self):
+        saved = installed_startup('read')
+        mode, self.names = saved if isinstance(saved, tuple) else ('manual', [])
+        self.entry.delete(0, 'end')
+        self.enabled.set(mode != 'manual')
+        self.choice.set('Specific networks only' if mode == 'wifi' else 'Always')
+        self.save.configure(state='normal')
+        self.refresh()
         if not isinstance(saved, tuple):
-            self.status.configure(text='Could not read startup settings. Save to retry.')
+            self.save.configure(state='disabled')
+            self.status.configure(text='Windows startup task unavailable.')
 
     def refresh(self, *_):
         enabled = self.enabled.get()
         self.choice.configure(state='normal' if enabled else 'disabled')
-        self.status.configure(text='')
+        self.status.configure(text='Windows startup task unavailable.' if self.save.cget('state') == 'disabled' else '')
         if enabled and self.choice.get() != 'Always':
             self.note.configure(text=f'Open at sign-in or when joining a listed Wi-Fi network. {len(self.names)}/10 saved.')
             self.details.pack(fill='both', expand=True, padx=12)
@@ -98,14 +111,23 @@ class StartupPanel(ctk.CTkFrame):
             return
         if self.finish:
             self.finish(mode, self.names)
-        elif run_startup_helper([mode], networks=self.names) == 0:
+            return
+        result = installed_startup(mode, networks=self.names)
+        if result == 5:
+            self.status.configure(text='Open Conduit as administrator to save startup changes.')
+        elif result == 0:
             self.status.configure(text='Saved')
         else:
             self.status.configure(text='Could not save. Check Windows Task Scheduler and try again.')
 
 
 def setup_dialog():
+    ctk.set_appearance_mode('dark')
     root = ctk.CTk()
+    install_keyboard_navigation(root)
+    icon = Path(__file__).parent / 'assets' / 'app_icon.ico'
+    if icon.is_file():
+        root.after(250, lambda: root.iconbitmap(str(icon)))
     root.title('Conduit Setup · Startup')
     root.geometry('460x520')
     result = ('manual', [])

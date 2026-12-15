@@ -21,7 +21,6 @@ from app.display_topology import (
 logger = logging.getLogger(__name__)
 VALID_ROLES = frozenset(("server", "client"))
 VALID_CLIENT_POSITIONS = frozenset(("top", "left", "right", "bottom"))
-MAX_SUCCESSFUL_HOSTS = 10
 TOPOLOGY_SCHEMA_VERSION = 1
 
 
@@ -41,6 +40,23 @@ class UserPreferences:
         base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Conduit"
         self.root = Path(root or base).resolve()
         self.path = self.root / "preferences.json"
+
+    def video_options(self):
+        values = self._load_values().get('video', {})
+        if not isinstance(values, dict):
+            values = {}
+        rate = values.get('bitrate_kbps')
+        return values.get('client_cursor') is True, rate if rate in (8000, 14000, 22000) else 14000
+
+    def video_compatibility(self):
+        values = self._load_values().get('video', {})
+        return isinstance(values, dict) and values.get('compatibility') is True
+
+    def save_video_options(self, client_cursor, bitrate, compatibility=False):
+        if type(client_cursor) is not bool or bitrate not in (8000, 14000, 22000):
+            raise ValueError('Invalid video options')
+        self._save_value('video', {'client_cursor': client_cursor, 'bitrate_kbps': bitrate,
+                                   'compatibility': compatibility is True})
 
     def load_role(self):
         role = self._load_values().get("last_successful_role")
@@ -195,8 +211,6 @@ class UserPreferences:
         stored = self._load_values().get("successful_hosts", [])
         if not isinstance(stored, list):
             return []
-        hosts = []
-        seen = set()
         for value in stored:
             if not isinstance(value, dict):
                 continue
@@ -207,25 +221,11 @@ class UserPreferences:
                 )
             except ValueError:
                 continue
-            key = host["ip"]
-            if key in seen:
-                continue
-            seen.add(key)
-            hosts.append(host)
-            if len(hosts) == MAX_SUCCESSFUL_HOSTS:
-                break
-        return hosts
+            return [host]
+        return []
 
     def save_successful_host(self, ip, port):
-        host = _validated_successful_host(ip, port)
-        hosts = self.load_successful_hosts()
-        hosts = [
-            saved
-            for saved in hosts
-            if saved["ip"] != host["ip"]
-        ]
-        hosts.insert(0, host)
-        self._save_value("successful_hosts", hosts[:MAX_SUCCESSFUL_HOSTS])
+        self._save_value("successful_hosts", [_validated_successful_host(ip, port)])
 
     def _load_values(self):
         if not self.path.exists():

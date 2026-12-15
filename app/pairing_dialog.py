@@ -6,6 +6,7 @@ import threading
 import tkinter as tk
 
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 
 from app.crypto import pairing_code_from_fingerprint
 from app.network import PairingTimeout
@@ -95,6 +96,7 @@ class PairingDialog:
         self.prompt = prompt
         self.decision = decision
         self.window = ctk.CTkToplevel(root)
+        install_keyboard_navigation(self.window)
         self.window.title("Conduit security check")
         self.window.geometry("520x360")
         self.window.minsize(360, 320)

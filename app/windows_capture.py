@@ -2,7 +2,7 @@
 from PIL import Image
 
 
-def capture_monitor(rect):
+def capture_monitor(rect, *, draw_cursor=True):
     import win32con
     import win32gui
     import win32ui
@@ -19,13 +19,14 @@ def capture_monitor(rect):
         try:
             memory.BitBlt((0, 0), (width, height), screen, (rect.left, rect.top),
                          win32con.SRCCOPY | 0x40000000)  # CAPTUREBLT
-        except Exception:
-            pass
+        except win32ui.error:
+            # Some display drivers reject CAPTUREBLT. Never send an untouched bitmap.
+            memory.BitBlt((0, 0), (width, height), screen, (rect.left, rect.top), win32con.SRCCOPY)
         try:
             flags, cursor_handle, position = win32gui.GetCursorInfo()
         except Exception:
             flags, cursor_handle, position = 0, None, (rect.left, rect.top)
-        if flags & win32con.CURSOR_SHOWING:
+        if draw_cursor and flags & win32con.CURSOR_SHOWING:
             icon = win32gui.GetIconInfo(cursor_handle)
             try:
                 win32gui.DrawIconEx(memory.GetSafeHdc(),

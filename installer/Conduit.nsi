@@ -23,7 +23,16 @@ SetCompressor /SOLID lzma
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "..\dist\Conduit-v${PRODUCT_VERSION}-Setup.exe"
 InstallDir "$PROGRAMFILES64\Conduit"
-Icon "..\app\assets\app_icon.ico"
+!define MUI_ICON "..\app\assets\app_icon.ico"
+!define MUI_UNICON "..\app\assets\app_icon.ico"
+!define MUI_BGCOLOR "242424"
+!define MUI_TEXTCOLOR "F2F2F2"
+!define MUI_INSTFILESPAGE_COLORS "E8E8E8 303030"
+!define MUI_LICENSEPAGE_BGCOLOR "303030"
+!define MUI_CUSTOMFUNCTION_GUIINIT ThemeWindow
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.ThemeWindow
+BrandingText " "
+SetFont "Segoe UI" 9
 VIProductVersion "${FILE_VERSION}"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
@@ -40,16 +49,28 @@ Var ExistingInstallState
 Var StartupTaskName
 Var StartupTaskAttempted
 
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW Welcome
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ThemeLicense
+!define MUI_PAGE_HEADER_TEXT "License agreement"
+!define MUI_PAGE_HEADER_SUBTEXT "Review the GNU General Public License before continuing."
+!define MUI_LICENSEPAGE_TEXT_TOP "Conduit is open source software licensed under GPL v3."
+!define MUI_LICENSEPAGE_TEXT_BOTTOM "Select I Agree to accept the license and continue."
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 Page custom FirewallConsentPage FirewallConsentLeave
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ThemeProgress
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW Finish
 !insertmacro MUI_PAGE_FINISH
 
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ThemeConfirm
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ThemeProgress
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+!include "WizardTheme.nsh"
 
 Function .onInit
   StrCpy $INSTDIR "$PROGRAMFILES64\Conduit"
@@ -217,23 +238,28 @@ Function PrepareExistingInstall
 FunctionEnd
 
 Function FirewallConsentPage
+  !insertmacro MUI_HEADER_TEXT "Private network access" "Allow nearby computers to connect to Conduit Server."
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
 
-  ${NSD_CreateLabel} 0 0 100% 70u \
-    "Allow Conduit Server on private local networks (TCP ports 28903-28905, UDP port 28906).$\r$\n$\r$\nOnly this Conduit executable may receive connections from the local subnet. If Windows has a matching block, setup may disable only that exact executable rule. Public networks remain blocked."
-  Pop $0
+  !insertmacro Surface $0
+  !insertmacro CleanFooter
+  !insertmacro CaptionLine 0 0 100% 30u "Allow connections from the local subnet on Private networks only. Public networks remain blocked." $BodyFont "F2F2F2"
+  !insertmacro CaptionLine 0 32u 100% 16u "TCP 28903-28905     /     UDP 28906" $SmallFont "78BBF2"
+  !insertmacro CaptionLine 0 52u 100% 31u "If Windows has a matching block, setup may disable only that exact executable rule for Conduit." $SmallFont "C4C4C4"
 
   ${NSD_CreateButton} 8% 85u 84% 22u "Yes - Continue"
   Pop $FirewallConsentYesButton
+  !insertmacro ThemeButton $FirewallConsentYesButton
   ${NSD_OnClick} $FirewallConsentYesButton FirewallConsentYes
 
   ${NSD_CreateButton} 8% 114u 84% 22u \
     "No - Cancel installation"
   Pop $FirewallConsentNoButton
+  !insertmacro ThemeButton $FirewallConsentNoButton
   ${NSD_OnClick} $FirewallConsentNoButton FirewallConsentNo
 
   GetDlgItem $0 $HWNDPARENT 1

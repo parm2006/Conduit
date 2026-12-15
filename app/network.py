@@ -18,6 +18,7 @@ from app.safe_errors import error_name, public_error_message
 from app.machine_identity import windows_machine_id
 from app.session import (
     AdmissionOutcome,
+    CLIENT_SLOT_COLORS,
     SessionAuthenticationError,
     SessionRegistry,
 )
@@ -671,6 +672,8 @@ class NetworkServer:
                         "data_token": offer.data_token,
                         "file_token": offer.file_token,
                     }
+                    if getattr(offer, "slot", None) is not None:
+                        response["slot"] = offer.slot
                     if getattr(offer, "color", None) is not None:
                         response["color"] = offer.color
                     if getattr(offer, "label", None) is not None:
@@ -921,6 +924,12 @@ class NetworkClient(NetworkNode):
                     if not all(isinstance(response.get(key), str) for key in required):
                         raise NetworkProtocolError("control session offer is incomplete")
                     self.session_info = {key: response[key] for key in required}
+                    slot = response.get("slot")
+                    if type(slot) is int and 1 <= slot <= len(CLIENT_SLOT_COLORS):
+                        self.session_info["slot"] = slot
+                    elif response.get("color") in CLIENT_SLOT_COLORS:
+                        # Older servers send only the assigned slot color.
+                        self.session_info["slot"] = CLIENT_SLOT_COLORS.index(response["color"]) + 1
                     if self._pending_trust is not None:
                         self._pending_trust.authenticated()
                     self._set_phase(ConnectionPhase.BINDING_LANES)

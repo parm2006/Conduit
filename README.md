@@ -122,9 +122,13 @@ python -m venv venv
 .\venv\Scripts\python.exe run.py
 ```
 
+### IP addresses
+
+Open **⚙ Settings → IP addresses** to see this PC’s IPv4 address when idle, the current server and numbered clients when hosting, or the server and your own client number and address when connected. This view updates automatically. The Client connection form remembers only the most recent successful server and port.
+
 ### Updates
 
-Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show update status under **⚙ Settings → Updates**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
+Starting with **7.3.2-beta.1**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes. Install the prerelease manually once on each computer to enable this updater.
 
 Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
 

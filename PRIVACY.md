@@ -29,7 +29,7 @@ Conduit communicates directly between participating machines over the local netw
 
 ## Local storage and retention
 
-Conduit stores application state under `%LOCALAPPDATA%\Conduit`, including preferences, identity and trust data, and transfer-related state. Preferences can include recent server addresses, ports, machine layout, and display information. Private identity keys are protected with Windows Data Protection API (DPAPI) for the current Windows user.
+Conduit stores application state under `%LOCALAPPDATA%\Conduit`, including preferences, identity and trust data, and transfer-related state. Preferences can include the most recent server address and port, machine layout, and display information. Private identity keys are protected with Windows Data Protection API (DPAPI) for the current Windows user.
 
 Conduit keeps local state until it is replaced or deleted. Uninstalling the application may leave this per-user data in place. After closing Conduit, you may delete `%LOCALAPPDATA%\Conduit` to remove it, but doing so also removes saved preferences, trust relationships, identity material, and any remaining transfer state.
 
