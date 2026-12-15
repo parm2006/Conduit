@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import logging
 
 import customtkinter as ctk
+from app.keyboard_navigation import install_keyboard_navigation
 
 from app.input_geometry import place_windows_window_in_work_area
 from app.safe_errors import error_name
@@ -44,6 +45,12 @@ def toast_view(status):
     elif status.phase is TransferPhase.FAILED:
         if status.error_code == "ExplorerStartTimeout":
             message = "Windows Explorer did not accept the paste."
+        elif status.error_code == 'ManifestPreparationTimeout':
+            message = 'File preparation timed out after 5 seconds'
+        elif status.error_code == 'UnsupportedHashAlgorithm':
+            message = 'The other computer uses an unsupported file hash.'
+        elif status.error_code == 'TransferStalledTimeout':
+            message = 'No file data arrived for 15 seconds.'
         else:
             message = "Conduit could not finish the network transfer."
         details = f"{_safe_file_label(status.label)} · {message}"
@@ -62,6 +69,7 @@ class TransferToast:
         self._dismissed_job_id = None
         self._hide_after = None
         self.window = ctk.CTkToplevel(root)
+        install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
@@ -150,9 +158,12 @@ def _progress_details(status):
 def _size(value):
     value = float(value)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
+        if unit == "B":
+            if value < 1000:
+                return f"{value:.0f} {unit}"
+        elif value < 999.95 or unit == "TB":
+            return f"{value:.1f} {unit}"
+        value /= 1000
 
 
 def _safe_file_label(value):

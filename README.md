@@ -1,4 +1,4 @@
-# Conduit 7.3.1
+# Conduit 7.3.3
 
 A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard item, on-paste file relay, low-latency native hardware video streaming, and cross-machine browser window handoff across one Server and up to two Clients on the same local network.
 
@@ -17,7 +17,7 @@ A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard i
 - **Shared Clipboard & Files**: Syncs the global newest clipboard item (text, images, HTML/RTF) and provides an on-paste file relay for files and folders.
 - **Visual Display Arrangement**: Displays each Windows machine name in the layout; drag and snap screen edges, then click **Apply**.
 - **Secure by Default**: Authenticated pairing, TLS identity, AES-GCM authenticated media encryption, and private network firewall rules.
-- **Remote Mode**: Before starting the Server, enable the bottom Remote Mode switch. Only the Client monitor you control is shown fullscreen on the Server primary display, with its cursor and aspect ratio preserved. The switch stays locked until the Server stops and defaults off on a fresh launch.
+- **Remote Mode**: Toggle the bottom Remote Mode switch before starting the Server or live while the Server is running. Only the Client monitor you control is shown fullscreen on the Server primary display, with its aspect ratio preserved. Choose the pointer and quality under **Settings → Remote video**. It defaults off on a fresh launch.
 
 The live monitor map stays at the Server primary screen's upper-left corner, including while the GUI is hidden. It is 70% opaque, click-through, unlabeled, and grouped by computer color. Its active squircle tile grows 15% with a white outline. Moving the cursor into the surrounding hide region temporarily hides the map. Server monitors are never streamed.
 
@@ -29,10 +29,12 @@ Connection reload waits three seconds for Clients, restores accepted positions b
 
 1. **Install**: Run the installer on each Windows 10/11 PC from [Releases](https://github.com/parm2006/Conduit/releases/latest).
 2. **Start Server**: On your host PC, select **Server (Host)**, enter a shared password, and click **Start Server**.
-3. **Connect Clients**: On client PCs, enter the Server IP, port, and password, then click **Connect** (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
+3. **Connect Clients**: On client PCs, enter the Server IP on first connect (along with port and password), then click **Connect**. Conduit saves each peer's machine name, current IP, and MAC address so subsequent connections display the server's name, resolve its current IP across DHCP changes via ARP and LAN discovery, and update the display name automatically if the PC is renamed (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
 4. **Pair & Arrange**: Approve the pairing code on first connect, arrange the screens so edges touch, and select **Apply**.
 
-Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Setup also offers **Start Conduit when I sign in**, independently on each computer (off by default). Quitting Conduit keeps it closed until you launch it again or the next enabled sign-in; there is no restart watchdog. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
+Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Choose **Open on startup** in Setup or under **⚙ Settings → Startup** on each PC. It starts unchecked. **Always** opens Conduit at Windows sign-in, even offline. **Specific networks only** checks connected Wi-Fi at sign-in and after a successful Wi-Fi connection. Add up to 10 names with **+** or **Add current Wi-Fi**, then save (in Setup, **+ Current Wi-Fi** saves whichever network you are connected to when installation finishes; with no Wi-Fi connected, startup falls back to manual). Names are case-sensitive and encrypted for the current Windows user. If Windows blocks Wi-Fi access, automatic matching is skipped.
+
+Manual launch works everywhere. Quitting keeps Conduit closed until the next matching connection or enabled sign-in. Switching networks does not close it. A matching name can open the app on public Wi-Fi and grants no extra firewall or pairing permissions. Uninstall removes the scheduled tasks. Install using your own Windows administrator account; these shortcuts are configured for that account.
 
 Conduit runs elevated so remote mouse and keyboard input can reach elevated apps such as Windhawk. Opening the executable directly, including a portable copy, still requests administrator approval. When running from source with `run.bat`, use an administrator terminal for the same input access.
 
@@ -52,28 +54,7 @@ Conduit supports bidirectional transfer of active Google Chrome tabs and windows
 
 ### 🔌 Chrome Extension Setup (Step-by-Step)
 
-Chrome requires loading the extension as an **unpacked folder** (not uploading the `.zip` file directly):
-
-#### Option A: From Release Download
-1. Download **`ConduitBrowserHandoff-v7.3.0.zip`** from the [Releases page](https://github.com/parm2006/Conduit/releases/latest).
-2. Right-click the `.zip` file and select **Extract All...** to extract it into a folder (e.g., `Downloads\ConduitBrowserHandoff-v7.3.0`).
-3. In Google Chrome, go to:
-   ```text
-   chrome://extensions
-   ```
-4. Turn **ON** the **Developer mode** toggle in the top-right corner.
-5. Click the **Load unpacked** button in the top-left toolbar.
-6. In the folder picker dialog, select the extracted folder (the directory containing `manifest.json`) and click **Select Folder**.
-
-#### Option B: From Git Repository / Source
-1. In `chrome://extensions` with **Developer mode ON**, click **Load unpacked**.
-2. Select the repository folder path:
-   ```text
-   build\browser-handoff-extension
-   ```
-   *(This folder is built automatically by `scripts\build_browser_extension.ps1` or `run.bat`).*
-
-Once loaded, the extension connects automatically to Conduit's local native messaging host (`com.conduit.browser_handoff`). When Conduit starts, the extension icon indicates a connected state.
+The Windows installer automatically installs and registers the local Chrome/Edge helper (`ConduitBrowserHost.exe`) for Conduit's pinned extension ID. On each PC, enable Developer mode once in `chrome://extensions` (or `edge://extensions`), click **Load unpacked**, and select the `BrowserHandoff\extension` folder (or click **Open extension folder** under **⚙ Settings → Browser handoff**). See the **[Chrome handoff setup guide](docs/chrome-handoff.md)** for full details. Ordinary mouse and keyboard sharing works without the extension.
 
 ---
 
@@ -118,13 +99,45 @@ python -m venv venv
 .\venv\Scripts\python.exe run.py
 ```
 
+### Keyboard navigation
+
+Use **Tab** or **Shift+Tab** to move through visible controls. **Enter** or **Space** activates a focused button, tab or switch. In text fields, Space types a space. Use **Down** or **F4** to open the server address list. In the display grid, **Enter** or **Space** cycles through clients and the arrow keys move the selected client. Tab to the checkmark to apply.
+
+### Remote video testing
+
+Run the same test build on both PCs. Toggle **Remote Mode** before starting the Server or live while the Server is running. In **Settings → Remote video** on the Server, choose **Server cursor** for immediate local feedback or **Client cursor** to see the pointer captured with the remote image. Save, return to the Server display and cross back to apply changes. A capture driver that already embeds the pointer in the desktop image can still show it in Server cursor mode.
+
+Start with **Balanced** (14 Mbps), then compare **Detail** (22 Mbps) while scrolling text or dragging a window. Try **Low bandwidth** (8 Mbps) if motion stalls. These are native H.264 bitrate targets. If the first H.264 frame never arrives or video stalls, Conduit switches to JPEG over the paired connection for that client session. Enable **Compatibility mode** to skip UDP from the start. JPEG video fits within 1280 × 800, drops to 800 × 500 on a slow connection, and periodically refreshes unchanged images. For a source checkout, rebuild the DLL with `scripts/build_streamer.ps1` before testing.
+
+### Machine info
+
+Open **⚙ Settings → Machine info** to see each machine's name, live IPv4 address, and MAC address — for this PC when idle, the Server and numbered Clients when hosting, or both the Server and this Client when connected (with **Copy IP** and **Copy MAC** buttons). The Client connection form saves peers by MAC address and machine identity so saved connections display the machine's name, follow IP changes, and automatically refresh if renamed.
+
+### Updates
+
+The Settings gear stays neutral. Its dot is green when current, yellow for a pending update, red for a release whose title starts with `[Critical]`, and gray when the status is unknown.
+
+Starting with **7.3.2**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes.
+
+Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
+
+Downloads come from this repository's GitHub releases and must match the published SHA-256 checksum and asset size. This verifies download integrity, not an independent publisher signature. Each update release must include its matching `Conduit-v<version>-Setup.exe` and `SHA256SUMS.txt`. Preferences and trusted peers stay in their existing locations. Velopack migration is tracked in [issue #27](https://github.com/parm2006/Conduit/issues/27).
+
+Before installation, the elevated app copies and verifies the installer in an administrator-owned staging directory in Program Files, then starts setup from a protected working directory. Protected staging is scheduled for removal on the next Windows reboot.
+
 ### Build a Release
 Install `requirements-release.txt` and NSIS 3.12, then run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 ```
 
-The build script removes old release outputs before compilation and produces `Conduit.exe`, the installer, and release assets. Pass `-DevelopmentBuild` for an unsigned development build before tagging.
+The build script removes old release outputs before compilation and produces `Conduit.exe`, `ConduitBrowserHost.exe`, the installer (`Conduit-v<version>-Setup.exe`), and `SHA256SUMS.txt`. Pass `-DevelopmentBuild` for an unsigned development build before tagging.
+
+To validate, build, scan with Windows Defender CLI (`MpCmdRun.exe`), push, and publish a tagged release end-to-end from a Markdown notes file:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\publish_release.ps1 -NotesFile path\to\notes.md
+```
+Pass `-Prerelease` for prerelease versions (for example `7.3.3-beta.1`) or `-DryRun` to run all local builds and security checks without pushing or creating a GitHub release.
 
 ### Test the source branch
 

@@ -16,8 +16,12 @@ SAFE_DESTINATION_ERROR_CODES = frozenset((
     "ClipboardPublishFailed",
     "PasteInjectionFailed",
     "ExplorerStartTimeout",
+    "TransferStalledTimeout",
 ))
-MAX_IN_FLIGHT_FILE_BYTES = 1 << 20
+MAX_IN_FLIGHT_FILE_BYTES = 4 << 20
+_MAX_IN_FLIGHT_CHUNKS = 64
+_MIN_CHUNK_COMPRESSION_RATIO = 0.95
+_MAX_INCOMPRESSIBLE_CHUNK_STREAK = 3
 
 
 def _safe_destination_error_code(value):
@@ -73,26 +77,43 @@ class TransferSender:
                     continue
                 failure_label = item.relative_path.rsplit("/", 1)[-1]
                 source = sources[item.relative_path]
-                if source.size != item.size or source.sha256 != item.sha256:
+                if (source.size != item.size or source.digest != item.digest
+                        or source.hash_algorithm != manifest.hash_algorithm):
                     raise ValueError("source snapshot does not match the manifest")
                 chunks = iter(source.iter_chunks())
                 first = next(chunks, None)
                 compress = bool(first) and should_compress(item.relative_path, item.size, first)
+                incompressible_streak = 0
                 offset = 0
                 for chunk in (() if first is None else (first,)):
                     self._check_cancelled(manifest.job_id)
-                    offset = self._send_chunk(manifest.job_id, item.relative_path, offset, chunk, compress)
+                    offset, used_compression = self._send_chunk(
+                        manifest.job_id, item.relative_path, offset, chunk, compress,
+                        return_compression=True,
+                    )
                     bytes_done += len(chunk)
+                    if compress:
+                        incompressible_streak = 0 if used_compression else incompressible_streak + 1
                 for chunk in chunks:
                     self._check_cancelled(manifest.job_id)
-                    offset = self._send_chunk(manifest.job_id, item.relative_path, offset, chunk, compress)
+                    offset, used_compression = self._send_chunk(
+                        manifest.job_id, item.relative_path, offset, chunk, compress,
+                        return_compression=True,
+                    )
                     bytes_done += len(chunk)
-                self._wait_for_chunk_acks(manifest.job_id, item.relative_path)
+                    if compress:
+                        if used_compression:
+                            incompressible_streak = 0
+                        else:
+                            incompressible_streak += 1
+                            if incompressible_streak >= _MAX_INCOMPRESSIBLE_CHUNK_STREAK:
+                                compress = False
                 self.lane.send({
                     "type": "file_complete",
                     "job_id": manifest.job_id,
                     "relative_path": item.relative_path,
                 })
+            self._wait_for_chunk_acks(manifest.job_id)
             failure_label = label
             verified = threading.Event()
             self._verified[manifest.job_id] = verified
@@ -209,8 +230,12 @@ class TransferSender:
                 label, 0, 0, 0.0,
             )
 
-    def _send_chunk(self, job_id, relative_path, offset, chunk, compress):
+    def _send_chunk(
+        self, job_id, relative_path, offset, chunk, compress, *, return_compression=False
+    ):
         encoded = encode_chunk(chunk, compress)
+        if encoded.compressed and len(encoded.data) >= len(chunk) * _MIN_CHUNK_COMPRESSION_RATIO:
+            encoded = encode_chunk(chunk, False)
         metadata = {
             "type": "chunk",
             "job_id": job_id,
@@ -221,7 +246,8 @@ class TransferSender:
         }
         if not getattr(self.lane, "supports_chunk_ack", False):
             self.lane.send(metadata, encoded.data)
-            return offset + len(chunk)
+            next_offset = offset + len(chunk)
+            return (next_offset, encoded.compressed) if return_compression else next_offset
 
         ack_key = (job_id, relative_path, offset)
         self._reserve_chunk_window(ack_key, len(chunk))
@@ -230,14 +256,18 @@ class TransferSender:
         except Exception:
             self._release_chunk_ack(ack_key)
             raise
-        return offset + len(chunk)
+        next_offset = offset + len(chunk)
+        return (next_offset, encoded.compressed) if return_compression else next_offset
 
     def _reserve_chunk_window(self, ack_key, size):
         if size > self.max_in_flight_bytes:
             raise ValueError("file chunk exceeds the transfer window")
         deadline = self.clock() + 30
         with self._chunk_ack_condition:
-            while self._in_flight_bytes + size > self.max_in_flight_bytes:
+            while (
+                self._in_flight_bytes + size > self.max_in_flight_bytes
+                or len(self._chunk_acks) >= _MAX_IN_FLIGHT_CHUNKS
+            ):
                 self._check_cancelled(ack_key[0])
                 if self.clock() >= deadline:
                     raise TimeoutError("destination did not acknowledge file data")
@@ -245,13 +275,13 @@ class TransferSender:
             self._chunk_acks[ack_key] = size
             self._in_flight_bytes += size
 
-    def _wait_for_chunk_acks(self, job_id, relative_path):
+    def _wait_for_chunk_acks(self, job_id, relative_path=None):
         if not getattr(self.lane, "supports_chunk_ack", False):
             return
         deadline = self.clock() + 30
         with self._chunk_ack_condition:
             while any(
-                key[0] == job_id and key[1] == relative_path
+                key[0] == job_id and (relative_path is None or key[1] == relative_path)
                 for key in self._chunk_acks
             ):
                 self._check_cancelled(job_id)
@@ -293,6 +323,11 @@ class TransferSender:
     def _check_cancelled(self, job_id):
         if self.controller:
             self.controller.check_cancelled(job_id)
+            status = self.controller.status(job_id)
+            if status is not None and status.phase is TransferPhase.CANCELLED:
+                raise TransferCancelled(job_id)
+            if status is not None and status.phase is TransferPhase.FAILED:
+                raise DestinationPasteError(_safe_destination_error_code(status.error_code))
 
 def _manifest_label(manifest):
     files = [item for item in manifest.items if item.item_type is ItemType.FILE]

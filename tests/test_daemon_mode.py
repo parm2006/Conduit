@@ -192,6 +192,31 @@ class DaemonModeTests(unittest.TestCase):
 
         self.assertEqual(self.gui._window_state, "normal")
 
+    def test_new_client_connection_restores_hidden_server_gui(self):
+        self.gui._window_state = "withdrawn"
+
+        self.gui._on_server_client_connected({})
+
+        self.assertEqual(self.gui._window_state, "normal")
+        self.assertEqual(self.gui.deiconify_calls, 1)
+
+    def test_client_connection_during_reload_keeps_server_gui_hidden(self):
+        self.gui._window_state = "withdrawn"
+        self.gui._is_reloading = True
+
+        self.gui._on_server_client_connected({})
+
+        self.assertEqual(self.gui._window_state, "withdrawn")
+        self.assertEqual(self.gui.deiconify_calls, 0)
+
+    def test_ensure_visible_restores_minimized_iconic_window(self):
+        self.gui._window_state = "iconic"
+
+        self.gui.ensure_visible()
+
+        self.assertEqual(self.gui._window_state, "normal")
+        self.assertEqual(self.gui.deiconify_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

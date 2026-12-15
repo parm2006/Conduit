@@ -2,10 +2,34 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.trust import PeerTrustStore
+from app.trust import PeerTrustStore, PendingPeerTrust
 
 
 class PeerTrustStoreTests(unittest.TestCase):
+    def test_mac_peer_id_normalizes_and_rejects_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = PeerTrustStore(directory)
+            peer = store.mac_peer_id("b8-9a-2a-12-ad-9f", 28903)
+            self.assertEqual(peer.canonical, "mac:b8:9a:2a:12:ad:9f:28903")
+            store.commit(peer, "cc" * 32)
+            self.assertEqual(store.load(peer), "cc" * 32)
+            for bad in ("", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "invalid"):
+                with self.assertRaises(ValueError):
+                    store.mac_peer_id(bad, 28903)
+
+    def test_pending_peer_trust_commits_extra_peers_together(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = PeerTrustStore(directory)
+            ip_peer = store.peer_id("192.168.4.25", 28903)
+            mac_peer = store.mac_peer_id("B8:9A:2A:12:AD:9F", 28903)
+            pending = PendingPeerTrust(store, ip_peer, "dd" * 32, extra_peers=(mac_peer,))
+            pending.approve()
+            pending.authenticated()
+            pending.lanes_bound()
+            self.assertTrue(pending.commit_if_ready())
+            self.assertEqual(store.load(ip_peer), "dd" * 32)
+            self.assertEqual(store.load(mac_peer), "dd" * 32)
+
     def test_commits_loads_and_clears_a_canonical_peer_pin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

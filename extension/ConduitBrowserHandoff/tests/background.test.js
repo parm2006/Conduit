@@ -376,4 +376,33 @@ test("window bounds and tab events reconnect the native port if disconnected", a
   assert.equal((await h.status()).connected, true);
 });
 
+test("runtime startup and install listeners reconnect the native port when disconnected", () => {
+  const startupListeners = [];
+  const installedListeners = [];
+  const ports = [];
+  const event = () => ({ addListener() {} });
+  const chrome = {
+    runtime: {
+      onStartup: { addListener(listener) { startupListeners.push(listener); } },
+      onInstalled: { addListener(listener) { installedListeners.push(listener); } },
+      connectNative() {
+        const port = { onMessage: event(), onDisconnect: { addListener(listener) { this.listener = listener; } }, postMessage() {} };
+        ports.push(port);
+        return port;
+      },
+    },
+    windows: { onCreated: event(), onRemoved: event(), onFocusChanged: event(), onBoundsChanged: event() },
+    tabs: { onCreated: event(), onRemoved: event(), onMoved: event(), onAttached: event(), onDetached: event(), onReplaced: event(), onUpdated: event() },
+  };
+
+  installWorker(chrome, { epoch: "epoch-1", maxReconnects: 0 });
+  assert.equal(ports.length, 1);
+  ports[0].onDisconnect.listener();
+  startupListeners[0]();
+  assert.equal(ports.length, 2);
+  ports[1].onDisconnect.listener();
+  installedListeners[0]();
+  assert.equal(ports.length, 3);
+});
+
 

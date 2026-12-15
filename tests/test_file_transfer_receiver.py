@@ -751,6 +751,59 @@ class TransferReceiverTests(unittest.TestCase):
                 [content, content],
             )
 
+    def test_notify_waiting_for_explorer_updates_active_job_and_ignores_terminal(self):
+        content = b"waiting notice"
+        item = FileItem("wait.txt", ItemType.FILE, len(content), 1, hashlib.sha256(content).hexdigest())
+        manifest = Manifest.create([item])
+        with tempfile.TemporaryDirectory() as directory:
+            controller = TransferController()
+            receiver = TransferReceiver(Path(directory), controller=controller)
+            receiver.accept_manifest(manifest.to_wire())
+            controller.update(
+                manifest.job_id,
+                TransferPhase.PASTING,
+                "wait.txt",
+                4,
+                len(content),
+            )
+
+            self.assertTrue(receiver.notify_waiting_for_explorer(manifest.job_id))
+            self.assertEqual(
+                controller.status(manifest.job_id).phase,
+                TransferPhase.WAITING_FOR_EXPLORER,
+            )
+
+            receiver.cancel_job(manifest.job_id)
+            self.assertFalse(receiver.notify_waiting_for_explorer(manifest.job_id))
+            self.assertFalse(receiver.notify_waiting_for_explorer("0" * 32))
+
+    def test_rolling_speed_recovers_after_initial_stall(self):
+        size = 30 * 1024 * 1024
+        item = FileItem("big.bin", ItemType.FILE, size, 1, "0" * 64)
+        manifest = Manifest.create([item])
+        now = [0.0]
+        with tempfile.TemporaryDirectory() as directory:
+            controller = TransferController()
+            receiver = TransferReceiver(
+                Path(directory), controller=controller, clock=lambda: now[0]
+            )
+            receiver.accept_manifest(manifest.to_wire())
+            # Initial small read followed by a 20s pause
+            now[0] = 0.0
+            receiver.record_stream_read(manifest.job_id, "big.bin", 0, 262_144)
+            now[0] = 20.0
+            receiver.record_stream_read(manifest.job_id, "big.bin", 262_144, 262_144)
+            # Then 10 MiB arrives in 1.0s (10 MiB/s real speed vs ~0.5 MiB/s cumulative)
+            now[0] = 21.0
+            receiver.record_stream_read(manifest.job_id, "big.bin", 524_288, 10 * 1024 * 1024)
+            now[0] = 22.0
+            receiver.record_stream_read(
+                manifest.job_id, "big.bin", 524_288 + 10 * 1024 * 1024, 10 * 1024 * 1024
+            )
+            status = controller.status(manifest.job_id)
+            self.assertGreater(status.bytes_per_second, 9 * 1024 * 1024)
+            receiver.cancel_job(manifest.job_id)
+
 
 if __name__ == "__main__":
     unittest.main()

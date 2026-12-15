@@ -1,8 +1,87 @@
 # Changelog
 
+## [7.3.3] - 2026-12-13
+
+### Added
+
+- Native C++17 `ConduitBrowserHost.exe` Win32 stdio-to-named-pipe relay (~143 KB with Control Flow Guard), replacing the second PyInstaller native-host binary.
+- Pinned Chromium extension key and deterministic ID (`gbfkiojnaidaamihoaikgddkcmfeafma`) so `Setup.exe` bundles the unpacked extension and host manifest and automatically registers Chrome and Edge native messaging under `HKLM` (cleanly removed on uninstall or upgrade).
+- **Open extension folder** and **Copy folder path** controls in **⚙ Settings → Browser handoff**, plus an updated [docs/chrome-handoff.md](docs/chrome-handoff.md) guide.
+- Live **Remote Mode** toggling while the Server is running so you can switch Remote Mode on or off without restarting the Server or disconnecting Clients.
+- MAC-address-based saved machines & **⚙ Settings → Machine info**: first connection by IP saves each peer's Windows name, current IPv4 address, and MAC address; saved Servers appear by name (while showing the resolved IP underneath), automatically update if renamed, resolve DHCP IP changes via ARP and privacy-preserving LAN discovery, and keep TLS certificate trust pinned across IP changes. Both **IP** and **MAC** are shown in **Settings → Machine info**.
+- **Force update** button in **⚙ Settings → Updates** to re-download, SHA-256 verify, and reinstall the latest published release for the current channel even when the version number matches (e.g. a refreshed `7.3.3` build).
+
+### Changed
+
+- Streamlined GitHub release uploads to `Conduit-v7.3.3-Setup.exe` and `SHA256SUMS.txt` (with `LICENSE` and `THIRD_PARTY_NOTICES.txt` installed inside `C:\Program Files\Conduit\`).
+- Reduced antivirus false-positive risk in the unsigned installer: `ConduitBrowserHost.exe` is now a pure stdio-to-pipe relay with no process enumeration (Conduit derives the browser identity from the pipe client itself), and Setup no longer calls Wi-Fi APIs directly — **+ Current Wi-Fi** in Setup saves the connected network when installation finishes.
+
+### Fixed
+
+- Fixed intermittent `Ctrl` + drag KVM fallthrough/snap-back by continuing to suppress normal screen switching after a Chrome drag claims the edge band, and cleared `MoveTracker` sessions promptly when `Ctrl + W` closes a source window or a drag is superseded.
+- Automatically wake Chrome unelevated (via Windows Explorer shell automation) and reuse its lone blank window when a browser handoff targets a PC where Chrome has no open windows, while revoking stale browser capabilities cleanly on Chrome/client disconnect and keeping Server capture-overlay focus during incoming handoffs.
+- Reduced false Client disconnects over Wi-Fi by increasing the heartbeat watchdog timeout (`6s` -> `15s`) and edge handoff timeout (`0.75s` -> `2.5s`), and recovering cleanly back to the Server on a single transient handoff timeout without dropping the Client connection.
+- Eliminated file-transfer throughput bottlenecks: enabled `TCP_NODELAY` and 1 MiB socket buffers on the Client/Server file lane, increased the sender sliding window (`1 MiB` -> `4 MiB`) with multi-file pipelining and per-chunk incompressible bailout, kept a persistent read handle + 1-record decrypt cache (and removed unnecessary ephemeral `fsync`) in `StagedFile`, switched `VirtualPastePublisher`'s COM STA loop to event-driven `MsgWaitForMultipleObjects` with throttled Explorer popup observation, and switched transfer toast speeds to a rolling 2-second window.
+- Fixed keyboard `Tab` / `Shift+Tab` traversal and `Enter`/`Space` button activation across every page: fixed Windows **NumLock** (`0x08`) blocking traversal/activation, fixed `TopologyEditor.keyboard_clients()` crashing on the **Server (Host)** tab (`PlacedMachine.group.machine_id`), fixed same-row left-to-right Tab ordering (e.g. **Settings → Startup**), and excluded read-only status/detail textboxes from focus.
+- Fixed GitHub update checks and downloads failing with `SSLCertVerificationError` on Windows machines missing newly rotated root CAs (e.g. Sectigo `E46`) in the static OpenSSL store by falling back to Windows native WinHTTP (SChannel + AuthRoot CTL) with identical HTTPS and GitHub host validation.
+
+## [7.3.2] - 2026-12-13
+
+### Added
+
+- Built-in update discovery in **⚙ Settings** with background startup checks, size/SHA-256 verification, and elevated Program Files installer staging.
+- BLAKE3 hashing for local digests and negotiated file-content verification (`blake3` preferred with `sha256` fallback for older peers), using memory-mapped source hashing with a Windows deny-write/delete handle.
+- Chrome handoff setup guide ([docs/chrome-handoff.md](docs/chrome-handoff.md)).
+
+### Fixed
+
+- Wake the Server window out of background/minimized mode when a new Client connects or awaits replacement approval (while staying hidden during connection reload).
+- Guard `--conduit-check-wifi` with a session-scoped named mutex (`Local\ConduitAppRunning`) so Wi-Fi reconnect events never spawn an extra instance while Conduit is already open.
+- Detect Windows 11 Explorer `OperationStatusWindow` copy/conflict prompts during virtual file pastes, accurately report `"Waiting for Windows Explorer"`, and bring the dialog in front of non-Explorer windows.
+- Hardened error/traceback redaction in production logs, constant-time digest comparisons (`hmac.compare_digest`), and strict `stream_start` IPv4/port/rate bounds validation.
+- Nonblocking 5-second background file manifest preparation, decimal (`KB`/`MB`/`GB`/`TB`) file sizes, first-paste offer-race locking, stale queued paste cancellation (`StaleQueuedPaste`), edge-crossing unlock while Explorer copies, and 15-second receiver stall timeout (`TransferStalledTimeout`).
+- Native H.264 IDR UDP burst pacing (`PaceBurst`), out-of-order IDR preservation, Annex-B IDR fallback, encoder output recovery, cursor-in-frame policy metadata, and 150% DPI / safe entry-warp geometry.
+
+## [7.3.2-beta.3] - 2026-12-13
+
+### Fixed
+
+- Display file-transfer sizes in base-1000 decimal units (`KB`/`MB`/`GB`/`TB`) with clean rounding rollover at `999.95`.
+- Allow cursor screen-edge crossing while Windows Explorer is actively copying or displaying a file prompt, while still latching during paste injection and cancelled-directory cleanup.
+- Re-emit `"Waiting for Windows Explorer"` when a queued paste starts and when an Explorer file-collision prompt opens mid-copy.
+- Cancel stale queued file pastes (`StaleQueuedPaste`) after 2 seconds when the foreground window has changed so unrelated windows no longer receive late `Ctrl+V` injections.
+
+## [7.3.2-beta.2] - 2026-12-13
+
+### Added
+
+- BLAKE3 hashing for local digests and negotiated file-content verification (`blake3` preferred with `sha256` fallback for older peers), using memory-mapped source hashing with a Windows deny-write/delete handle.
+- Chrome handoff setup guide ([docs/chrome-handoff.md](docs/chrome-handoff.md)).
+
+### Fixed
+
+- Nonblocking 5-second background file manifest preparation, first-paste offer-race locking, disconnect cleanup, 15-second receiver read-stall timeout (`TransferStalledTimeout`), and nonblocking Tk transfer-status draining.
+- Native H.264 IDR UDP burst pacing (`PaceBurst`), out-of-order IDR preservation, Annex-B IDR fallback, encoder output recovery, cursor-in-frame policy metadata, and 150% DPI / safe entry-warp geometry.
+
+## [7.3.2-beta.1] - 2026-11-22
+
+### Added
+
+- Updates tab with background checks on installed launches, verified installer downloads, and explicit installation. Preview builds receive newer preview and stable releases; stable builds receive stable releases only.
+
+### Fixed
+
+- Remote-control capture windows use Conduit's infinity icon, and source launches have their own Windows taskbar identity.
+- Session teardown releases the registry lock before disconnect callbacks, preventing callbacks waiting for the GUI from deadlocking session reads.
+- Native video loopback tests select an available UDP port instead of a fixed port that Windows may reserve.
+
+This is a prerelease for further multi-computer testing. Future Velopack migration is tracked in #27.
+
 ## [7.3.1] - 2026-11-07
 
 ### Fixed
+
+- Made installed Conduit shortcuts searchable in Windows with a dedicated launcher, whether automatic sign-in startup is enabled or disabled.
 
 - Fixed first-time installation failing to create the approved launch task.
 - Kept native video resize and cleanup off the GUI thread to prevent a renderer deadlock from blocking background-mode recovery and exit.

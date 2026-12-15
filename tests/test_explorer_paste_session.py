@@ -4,6 +4,7 @@ from pathlib import Path
 
 from app.file_transfer.explorer_session import (
     DestinationContext,
+    EXPLORER_OPERATION_DIALOG_CLASS,
     ExplorerPasteSession,
     WindowSnapshot,
     WindowsExplorerAdapter,
@@ -20,10 +21,12 @@ class FakeClock:
 
 
 class FakeExplorerAdapter:
-    def __init__(self, destination, windows):
+    def __init__(self, destination, windows, *, foreground=None):
         self.destination = destination
         self.windows = {window.hwnd: window for window in windows}
         self.closed = []
+        self.raised = []
+        self.foreground = foreground
 
     def capture_destination(self):
         return self.destination
@@ -33,6 +36,15 @@ class FakeExplorerAdapter:
 
     def window_snapshot(self, hwnd):
         return self.windows.get(hwnd)
+
+    def foreground_window(self):
+        return self.foreground
+
+    def bring_to_front(self, hwnd):
+        if hwnd not in self.windows:
+            return False
+        self.raised.append(hwnd)
+        return True
 
     def close_window(self, hwnd):
         if hwnd not in self.windows:
@@ -72,13 +84,24 @@ class ExplorerPasteSessionTests(unittest.TestCase):
             visible=True,
         )
 
-    def popup(self, hwnd=20, *, pid=None, owner=destination_hwnd, visible=True):
+    def popup(
+        self,
+        hwnd=20,
+        *,
+        pid=None,
+        owner=destination_hwnd,
+        visible=True,
+        class_name="",
+        title="",
+    ):
         return WindowSnapshot(
             hwnd,
             self.destination_pid if pid is None else pid,
             owner_hwnd=owner,
             root_owner_hwnd=owner,
             visible=visible,
+            class_name=class_name,
+            title=title,
         )
 
     def make_session(self, adapter, clock=None, grace=0.25):
@@ -280,6 +303,67 @@ class ExplorerPasteSessionTests(unittest.TestCase):
             WindowsExplorerAdapter._local_path("file://server/share/folder")
         )
         self.assertIsNone(WindowsExplorerAdapter._local_path("shell:Downloads"))
+
+    def test_unowned_operation_status_window_is_correlated_and_brought_to_front_over_other_app(self):
+        destination = DestinationContext(
+            self.destination_hwnd, self.destination_pid, None
+        )
+        adapter = FakeExplorerAdapter(
+            destination, [self.destination_window()], foreground=999
+        )
+        session = self.make_session(adapter)
+        adapter.windows[20] = self.popup(
+            owner=None,
+            class_name=EXPLORER_OPERATION_DIALOG_CLASS,
+            title="Replace or Skip Files",
+        )
+
+        self.assertFalse(session.observe())
+        self.assertEqual(session.popup_hwnd, 20)
+        self.assertTrue(session.decision_pending)
+        self.assertEqual(adapter.raised, [20])
+
+    def test_operation_status_progress_to_conflict_prompt_triggers_decision_pending_and_raise_once(self):
+        destination = DestinationContext(
+            self.destination_hwnd, self.destination_pid, None
+        )
+        adapter = FakeExplorerAdapter(
+            destination, [self.destination_window()], foreground=999
+        )
+        session = self.make_session(adapter)
+        adapter.windows[20] = self.popup(
+            owner=None,
+            class_name=EXPLORER_OPERATION_DIALOG_CLASS,
+            title="12% complete",
+        )
+
+        self.assertFalse(session.observe())
+        self.assertEqual(session.popup_hwnd, 20)
+        self.assertFalse(session.decision_pending)
+        self.assertEqual(adapter.raised, [20])
+
+        adapter.windows[20] = self.popup(
+            owner=None,
+            class_name=EXPLORER_OPERATION_DIALOG_CLASS,
+            title="35% complete",
+        )
+        self.assertFalse(session.observe())
+        self.assertFalse(session.decision_pending)
+        self.assertEqual(adapter.raised, [20])
+
+        adapter.windows[20] = self.popup(
+            owner=None,
+            class_name=EXPLORER_OPERATION_DIALOG_CLASS,
+            title="Replace or Skip Files",
+        )
+        self.assertFalse(session.observe())
+        self.assertTrue(session.decision_pending)
+        self.assertEqual(adapter.raised, [20, 20])
+
+        # Repeating the same prompt title does not raise repeatedly.
+        self.assertFalse(session.observe())
+        self.assertTrue(session.decision_pending)
+        self.assertEqual(adapter.raised, [20, 20])
 
 
 if __name__ == "__main__":

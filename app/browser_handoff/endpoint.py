@@ -29,19 +29,30 @@ def report_source_result(message):
 class BrowserHandoffEndpoint:
     """Expose no browser authority to the network beyond an opaque capability."""
 
-    def __init__(self, *, machine_id, desktop, send_control):
+    def __init__(self, *, machine_id, desktop, send_control, wake_browser=None):
         if not isinstance(machine_id, str) or not machine_id:
             raise ValueError("machine_id is invalid")
         self.machine_id = machine_id
         self.desktop = desktop
         self.send_control = send_control
+        self.wake_browser = wake_browser
         self._capabilities = {}
         desktop.on_capability = self._announce_capability
         desktop.on_result = self._forward_result
+        desktop.on_disconnect = self._on_desktop_disconnected
 
     def on_control_message(self, message):
         if type(message) is dict and message.get("type") == "browser_handoff_result":
             return report_source_result(message)
+        if type(message) is dict and message.get("type") == "browser_handoff_wake":
+            if getattr(self.desktop, "has_connections", False) or self._capabilities:
+                self.announce_all()
+                return True
+            if self.wake_browser is None:
+                return False
+            launched = bool(self.wake_browser())
+            logger.info("browser_handoff stage=wake_browser launched=%s", launched)
+            return launched
         if type(message) is not dict or message.get("type") != "browser_handoff_request":
             return False
         instance = message.get("browser_instance_id")
@@ -86,6 +97,20 @@ class BrowserHandoffEndpoint:
         sent = self._send(dict(message))
         logger.info("browser_handoff stage=receiver_result_sent request=%s sent=%s",
                     _request_id(message), sent)
+        return sent
+
+    def _on_desktop_disconnected(self, browser_instance_id, receiver_epoch):
+        if self._capabilities.get(browser_instance_id) != receiver_epoch:
+            return False
+        self._capabilities.pop(browser_instance_id, None)
+        if self._capabilities:
+            return self.announce_all()
+        sent = self._send({
+            "type": "browser_handoff_capabilities_revoked",
+            "browser_instance_id": browser_instance_id,
+            "receiver_epoch": receiver_epoch,
+        })
+        logger.info("browser_handoff stage=capability_revoked_sent sent=%s", sent)
         return sent
 
     def _send(self, message):

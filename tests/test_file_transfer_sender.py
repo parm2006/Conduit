@@ -83,7 +83,7 @@ class TransferSenderTests(unittest.TestCase):
             manifest = Manifest.create([
                 FileItem(
                     "paced.bin", ItemType.FILE, source.size,
-                    source.modified_ns, source.sha256,
+                    source.modified_ns, source.digest,
                 )
             ])
             lane = AcknowledgingLane()
@@ -145,14 +145,14 @@ class TransferSenderTests(unittest.TestCase):
                     ItemType.FILE,
                     first_source.size,
                     first_source.modified_ns,
-                    first_source.sha256,
+                    first_source.digest,
                 ),
                 FileItem(
                     "private/folder/failed.bin",
                     ItemType.FILE,
                     failed_source.size + 1,
                     failed_source.modified_ns,
-                    failed_source.sha256,
+                    failed_source.digest,
                 ),
             ])
             controller = TransferController()
@@ -209,7 +209,7 @@ class TransferSenderTests(unittest.TestCase):
             path.write_bytes(b"")
             source = SourceFile.snapshot(path)
             manifest = Manifest.create([
-                FileItem("empty.txt", ItemType.FILE, 0, source.modified_ns, source.sha256)
+                FileItem("empty.txt", ItemType.FILE, 0, source.modified_ns, source.digest)
             ])
             lane = Lane()
             controller = TransferController()
@@ -252,7 +252,7 @@ class TransferSenderTests(unittest.TestCase):
             source = SourceFile.snapshot(source_path)
             item = FileItem(
                 "empty.bin", ItemType.FILE, source.size,
-                source.modified_ns, source.sha256,
+                source.modified_ns, source.digest,
             )
             manifest = Manifest.create([item])
             lane = WaitingLane()
@@ -286,7 +286,7 @@ class TransferSenderTests(unittest.TestCase):
             source_path = Path(source_directory) / "report.txt"
             source_path.write_bytes(b"Conduit" * 200_000)
             source = SourceFile.snapshot(source_path)
-            item = FileItem("report.txt", ItemType.FILE, source.size, source.modified_ns, source.sha256)
+            item = FileItem("report.txt", ItemType.FILE, source.size, source.modified_ns, source.digest)
             manifest = Manifest.create([item])
             receiver = TransferReceiver(Path(receive_directory))
 
@@ -306,7 +306,7 @@ class TransferSenderTests(unittest.TestCase):
             source_path.write_bytes(b"progress bytes")
             source = SourceFile.snapshot(source_path)
             manifest = Manifest.create([
-                FileItem("report.txt", ItemType.FILE, source.size, source.modified_ns, source.sha256)
+                FileItem("report.txt", ItemType.FILE, source.size, source.modified_ns, source.digest)
             ])
             controller = TransferController()
             observed = []
@@ -421,6 +421,42 @@ class TransferSenderTests(unittest.TestCase):
 
         self.assertEqual(controller.status(manifest.job_id).phase, TransferPhase.PASTING)
         self.assertEqual(controller.status(manifest.job_id).bytes_done, 40)
+
+    def test_hybrid_file_disables_compression_after_incompressible_chunk_streak(self):
+        import os
+        from app.file_transfer.compression import MAX_CHUNK_SIZE
+        from app.file_transfer.sender import MAX_IN_FLIGHT_FILE_BYTES
+
+        self.assertEqual(MAX_IN_FLIGHT_FILE_BYTES, 4 << 20)
+        chunks_data = [b"\x00" * MAX_CHUNK_SIZE] + [os.urandom(MAX_CHUNK_SIZE) for _ in range(5)]
+        payload = b"".join(chunks_data)
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as rx_dir:
+            path = Path(src_dir) / "hybrid.bin"
+            path.write_bytes(payload)
+            source = SourceFile.snapshot(path, chunk_size=MAX_CHUNK_SIZE)
+            manifest = Manifest.create([
+                FileItem("hybrid.bin", ItemType.FILE, source.size, source.modified_ns, source.digest)
+            ])
+            receiver = TransferReceiver(Path(rx_dir))
+            lane = LoopbackLane(receiver)
+            sent_flags = []
+            orig_send = lane.send
+
+            def recording_send(metadata, chunk_payload=b""):
+                if metadata.get("type") == "chunk":
+                    sent_flags.append(metadata["compressed"])
+                return orig_send(metadata, chunk_payload)
+
+            lane.send = recording_send
+            sender = TransferSender(lane)
+            sender.send_job(manifest, {"hybrid.bin": source})
+
+            # Chunk 0 (zeros) compressed; incompressible random chunks sent raw
+            self.assertEqual(sent_flags, [True, False, False, False, False, False])
+            self.assertEqual(
+                receiver.read_range(manifest.job_id, "hybrid.bin", 0, source.size),
+                payload,
+            )
 
 if __name__ == "__main__":
     unittest.main()

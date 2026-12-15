@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 import logging
 import threading
 import os
@@ -51,11 +52,13 @@ def _message_rect(values):
 
 
 from app.browser_handoff.bounds import browser_bounds_to_physical as _browser_bounds_to_physical
+from app.browser_handoff.launcher import BrowserWakeController
 
 class ConduitClient:
     def __init__(
         self, password, on_transfer_status=None, fingerprint_approval=None,
         trust_store=None, lane_timeout=10.0, on_app_shutdown=None,
+        expected_mac=None,
     ):
         self.password = password
         self.trust_store = trust_store or PeerTrustStore()
@@ -64,11 +67,13 @@ class ConduitClient:
         self.on_app_shutdown = on_app_shutdown
         self.windows_name = socket.gethostname()
         self.machine_id = windows_machine_id()
+        self.browser_wake_controller = BrowserWakeController()
         self.browser_handoff_desktop = BrowserHandoffDesktop(start_bridge=False)
         self.browser_handoff_endpoint = BrowserHandoffEndpoint(
             machine_id=self.machine_id,
             desktop=self.browser_handoff_desktop,
             send_control=lambda message: self.control_network.send_message(message),
+            wake_browser=lambda: self.browser_wake_controller.wake(activate=True),
         )
         self.browser_move_observer = WinEventMoveObserver()
         self.browser_handoff_coordinator = BrowserHandoffCoordinator(
@@ -92,6 +97,7 @@ class ConduitClient:
         self.control_network = NetworkClient(
             password, role='control', trust_store=self.trust_store,
             fingerprint_approval=fingerprint_approval,
+            expected_mac=expected_mac,
         )
         self.data_network = None
         self.file_network = FileLaneClient()
@@ -173,6 +179,9 @@ class ConduitClient:
         self.control_network.register_callback(
             'browser_handoff_result', self.browser_handoff_endpoint.on_control_message,
         )
+        self.control_network.register_callback(
+            'browser_handoff_wake', self.browser_handoff_endpoint.on_control_message,
+        )
         
         # Setup data network callbacks
         # Setup input callbacks
@@ -189,7 +198,8 @@ class ConduitClient:
         self.file_paste_service = FilePasteService(
             self.control_network, self.file_receiver, self.file_publisher,
             TransferSender(self.file_network, controller=self.transfer_controller),
-            lambda: snapshot_selection(self.clipboard.read_file_selection()),
+            lambda hash_algorithm: snapshot_selection(self.clipboard.read_file_selection(),
+                                                       hash_algorithm=hash_algorithm),
         )
         self.clipboard_sender = LatestWinsSender(self._send_clipboard_snapshot)
         self.speed_scale_x = 1.0
@@ -227,6 +237,9 @@ class ConduitClient:
         return lock
 
     def on_disconnected(self, data):
+        cancellation = getattr(self, 'transfer_cancellation', None)
+        if cancellation is not None:
+            cancellation.disconnect()
         logger.info("Disconnected from Server.")
         monitor = getattr(self, "display_monitor", None)
         if monitor is not None:
@@ -435,7 +448,7 @@ class ConduitClient:
                 self._report_connect(True, None)
                 return True
             except Exception as error:
-                logger.error("Session finish failed: %s", error, exc_info=True)
+                logger.error("Session finish failed (%s)", error_name(error))
                 message = public_error_message(error, "secure session setup failed")
                 self.connect_error = message
                 self.clipboard.stop()
@@ -512,6 +525,9 @@ class ConduitClient:
         )
 
     def disconnect(self, preserve_failure=False, error=None):
+        cancellation = getattr(self, 'transfer_cancellation', None)
+        if cancellation is not None:
+            cancellation.disconnect()
         observer = getattr(self, "browser_move_observer", None)
         if observer is not None:
             observer.stop()
@@ -563,8 +579,8 @@ class ConduitClient:
                 self._connect_file_lane(data)
             except Exception as error:
                 logger.error(
-                    "[3/3] Secure file lane connection failed (%s: %s)",
-                    error_name(error), error, exc_info=True
+                    "[3/3] Secure file lane connection failed (%s)",
+                    error_name(error),
                 )
                 message = public_error_message(error, "secure file connection failed")
                 self.connect_error = message
@@ -1008,6 +1024,9 @@ class ConduitClient:
                 or (desktop is not None and hasattr(desktop, "has_connections") and not desktop.has_connections)
                 or not coordinator.move_tracker.has_active_move()):
             return False
+        has_unclaimed = getattr(coordinator.move_tracker, 'has_unclaimed_active_move', None)
+        if callable(has_unclaimed) and not has_unclaimed(browser_only=True):
+            return True
         from app.browser_handoff.edge_band import configured_edge_region
         topology = getattr(self, 'active_topology_config', None) or {}
         version = topology.get('version', topology.get('topology_version'))
@@ -1020,8 +1039,7 @@ class ConduitClient:
             self.control_network.send_message(dict(type='browser_handoff_edge',
                 source_display_id=region.source_display_id, source_side=direction, ratio=ratio,
                 topology_version=version, gesture_id=gesture))
-            return True
-        return False
+        return True
 
     def on_client_edge_hit(self, direction, ratio, region=None):
         with self._get_paste_route_lock():
@@ -1300,7 +1318,7 @@ class ConduitClient:
             return self.file_paste_service.request_paste()
 
     def on_file_manifest_request(self, data):
-        self.file_paste_service.on_manifest_request(data)
+        self.file_paste_service.queue_manifest_request(data)
 
     def on_file_manifest_response(self, data):
         self.file_paste_service.on_manifest_response(data)
@@ -1363,22 +1381,37 @@ class ConduitClient:
         try:
             if not isinstance(encoded_key, str):
                 raise ValueError("missing stream key")
-            stream_key = base64.b64decode(encoded_key)
+            stream_key = base64.b64decode(encoded_key, validate=True)
             if len(stream_key) != 32:
                 raise ValueError("stream key must be 32 bytes")
+            if isinstance(udp_port, bool) or type(udp_port) is not int or not (1 <= udp_port <= 65535):
+                raise ValueError("invalid udp_port")
+            if isinstance(fps, bool) or type(fps) is not int or not (1 <= fps <= 240):
+                raise ValueError("invalid fps")
+            if isinstance(bitrate_kbps, bool) or type(bitrate_kbps) is not int or not (500 <= bitrate_kbps <= 100000):
+                raise ValueError("invalid bitrate_kbps")
 
             display_index = self._get_display_index(display_id)
-            server_ip = data.get('server_ip')
-            if not server_ip:
-                if hasattr(self.control_network, 'sock') and self.control_network.sock:
-                    try:
-                        server_ip = self.control_network.sock.getpeername()[0]
-                    except Exception:
-                        pass
-            if not server_ip:
-                server_ip = getattr(self.control_network, 'host', None)
-            if not server_ip:
-                server_ip = getattr(self, 'host', '127.0.0.1')
+            peer_ip = None
+            sock = getattr(self.control_network, 'sock', None)
+            if sock is not None:
+                try:
+                    raw_peer = sock.getpeername()[0]
+                    peer_ip = ipaddress.IPv4Address(raw_peer).compressed
+                except Exception:
+                    peer_ip = None
+            server_ip = (
+                data.get('server_ip')
+                or peer_ip
+                or getattr(self.control_network, 'host', None)
+                or getattr(self, 'host', '127.0.0.1')
+            )
+            try:
+                server_ip = ipaddress.IPv4Address(str(server_ip).strip()).compressed
+            except (ipaddress.AddressValueError, ValueError) as exc:
+                raise ValueError("invalid server_ip") from exc
+            if peer_ip is not None and server_ip != peer_ip:
+                raise ValueError("stream target must match authenticated server")
 
             self._stop_native_sender()
 
@@ -1392,13 +1425,17 @@ class ConduitClient:
                     logger.info("Native streamer sender stopped: %s", msg)
 
             sender = NativeStreamerSender(on_event=on_native_sender_event)
+            client_cursor = data.get('client_cursor') is True
+            if client_cursor and not sender.enable_client_cursor():
+                sender.destroy()
+                raise RuntimeError("Client cursor requires the updated streamer")
             started = sender.start(
                 display_index=display_index,
                 target_ip=server_ip,
-                target_port=int(udp_port),
+                target_port=udp_port,
                 session_key=stream_key,
-                fps=int(fps),
-                bitrate_kbps=int(bitrate_kbps),
+                fps=fps,
+                bitrate_kbps=bitrate_kbps,
             )
             if not started:
                 sender.destroy()
@@ -1410,17 +1447,18 @@ class ConduitClient:
                 'session_id': session_id,
                 'stream_id': stream_id,
                 'success': True,
+                'client_cursor': client_cursor,
             })
             logger.info("Native streaming sender started on display %d -> %s:%d",
                         display_index, server_ip, udp_port)
         except Exception as exc:
-            logger.warning("Failed to start native streaming sender: %s", exc)
+            logger.warning("Failed to start native streaming sender (%s)", error_name(exc))
             self.control_network.send_message({
                 'type': 'stream_started',
                 'session_id': session_id,
                 'stream_id': stream_id,
                 'success': False,
-                'error': str(exc),
+                'error': str(exc) if isinstance(exc, ValueError) else error_name(exc),
             })
 
     def on_stream_stop(self, data):

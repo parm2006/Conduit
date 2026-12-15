@@ -78,7 +78,7 @@ class ClusterFileRouter:
         with self._lock:
             return self._jobs.get(cluster_job_id)
 
-    def request_paste(self, destination_id, request_id):
+    def request_paste(self, destination_id, request_id, supported_hash_algorithms=None):
         try:
             validate_transfer_id(request_id, "request ID")
         except ValidationError:
@@ -111,6 +111,8 @@ class ClusterFileRouter:
                 "type": "file_manifest_request",
                 "request_id": request_id,
             })
+            if supported_hash_algorithms is not None:
+                message["supported_hash_algorithms"] = supported_hash_algorithms
         if self._send_control(job.source_id, message):
             return job
         self._finish(job, ClusterJobPhase.FAILED)
@@ -144,6 +146,10 @@ class ClusterFileRouter:
         request_id = message.get("request_id") if isinstance(message, dict) else None
         with self._lock:
             job = self._requests.get(request_id)
+            if (job is not None and source_id == job.destination_id
+                    and message.get('error') == 'ManifestPreparationTimeout'):
+                self._finish(job, ClusterJobPhase.FAILED)
+                return True
             if job is None or source_id != job.source_id:
                 return False
             forwarded = self._decorate(job, {
@@ -390,6 +396,7 @@ class ServerClusterFileLane:
         self._callbacks = {}
         for frame_type in self.FRAME_TYPES:
             network.register_callback(frame_type, self._remote_frame)
+        network.register_callback("disconnected", self._remote_disconnected)
 
     def register_callback(self, event_type, callback):
         self._callbacks.setdefault(event_type, []).append(callback)
@@ -409,3 +416,9 @@ class ServerClusterFileLane:
         if not isinstance(origin_id, str) or not origin_id:
             return False
         return self.router.relay_frame(origin_id, metadata, payload)
+
+    def _remote_disconnected(self, metadata, payload=b""):
+        origin_id = metadata.get("peer_identity")
+        if not isinstance(origin_id, str) or not origin_id:
+            return False
+        return self.router.endpoint_disconnected(origin_id)

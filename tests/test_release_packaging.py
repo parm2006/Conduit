@@ -57,13 +57,13 @@ class FakeDistribution:
 
 class ReleaseMetadataTests(unittest.TestCase):
     def test_product_and_tool_metadata_is_canonical(self):
-        self.assertEqual(PRODUCT_VERSION, "7.3.1")
-        self.assertEqual(FILE_VERSION, (7, 3, 1, 0))
-        self.assertEqual(FILE_VERSION_STRING, "7.3.1.0")
+        self.assertEqual(PRODUCT_VERSION, "7.3.3")
+        self.assertEqual(FILE_VERSION, (7, 3, 3, 0))
+        self.assertEqual(FILE_VERSION_STRING, "7.3.3.0")
         self.assertEqual(SOURCE_URL, "https://github.com/parm2006/Conduit")
         self.assertEqual(
             RELEASE_SOURCE_URL,
-            "https://github.com/parm2006/Conduit/tree/v7.3.1",
+            "https://github.com/parm2006/Conduit/tree/v7.3.3",
         )
         for value in (
             PYINSTALLER_LICENSE_URL,
@@ -271,11 +271,11 @@ class NsisInstallerContractTests(unittest.TestCase):
     def test_installer_shortcuts_explicitly_use_packaged_conduit_icon(self):
         desktop_shortcut = (
             'CreateShortCut "$DESKTOP\\Conduit.lnk" '
-            '\"$SYSDIR\\schtasks.exe\" \'/Run /TN "$StartupTaskName"\' "$INSTDIR\\Conduit.exe" 0 SW_SHOWMINIMIZED'
+            '"$INSTDIR\\ConduitLauncher.exe" "" "$INSTDIR\\Conduit.exe" 0'
         )
         start_menu_shortcut = (
             'CreateShortCut "$SMPROGRAMS\\Conduit.lnk" '
-            '\"$SYSDIR\\schtasks.exe\" \'/Run /TN "$StartupTaskName"\' "$INSTDIR\\Conduit.exe" 0 SW_SHOWMINIMIZED'
+            '"$INSTDIR\\ConduitLauncher.exe" "" "$INSTDIR\\Conduit.exe" 0'
         )
 
         self.assertIn(desktop_shortcut, self.script)
@@ -284,6 +284,41 @@ class NsisInstallerContractTests(unittest.TestCase):
             self.script.count('Delete "$SMPROGRAMS\\Conduit.lnk"'),
             2,
         )
+
+    def test_searchable_launcher_is_installed_and_removed_in_every_cleanup_path(self):
+        self.assertIn('File "..\\dist\\ConduitLauncher.exe"', self.script)
+        for name in ('CleanupPartialInstall', 'CleanupUpgradeRemnants', 'CleanupTransactionFiles'):
+            body = self.script.split('Function ' + name + '\n', 1)[1].split('FunctionEnd', 1)[0]
+            self.assertIn('Delete "$INSTDIR\\ConduitLauncher.exe"', body)
+        uninstall = self.script.split('Section "Uninstall"', 1)[1]
+        self.assertIn('Delete "$INSTDIR\\ConduitLauncher.exe"', uninstall)
+        launcher = (Path(__file__).resolve().parents[1] / 'installer' / 'ConduitLauncher.nsi').read_text()
+        self.assertIn('RequestExecutionLevel user', launcher)
+        self.assertIn('ReadRegStr $0 HKLM "Software\\Conduit" "LaunchTaskName"', launcher)
+        self.assertIn('/Run /TN "$0"', launcher)
+        self.assertIn('SetErrorLevel 3', launcher)
+        self.assertNotIn('/Create', launcher)
+        # The native NSIS Startup page sets $StartupHelperMode and runs headless before shortcuts are made.
+        self.assertNotIn('--conduit-startup-helper setup', self.script)
+        self.assertIn('Page custom StartupOptionsPage StartupOptionsLeave', self.script)
+        self.assertIn('Specific Wi-Fi networks only', self.script)
+        self.assertNotIn('wlanapi', self.script)
+        self.assertNotIn('System::Alloc', self.script)
+        self.assertIn('!define CURRENT_WIFI_PLACEHOLDER "(current Wi-Fi network)"', self.script)
+        from app.startup import CURRENT_WIFI_PLACEHOLDER
+        self.assertEqual(CURRENT_WIFI_PLACEHOLDER, '(current Wi-Fi network)')
+        self.assertIn('--conduit-startup-helper wifi --networks-file', self.script)
+        self.assertLess(
+            self.script.index('Page custom FirewallConsentPage'),
+            self.script.index('Page custom StartupOptionsPage StartupOptionsLeave'),
+        )
+        self.assertLess(
+            self.script.index('Page custom StartupOptionsPage StartupOptionsLeave'),
+            self.script.index('!insertmacro MUI_PAGE_INSTFILES'),
+        )
+        manual = self.script.index('--conduit-startup-helper $StartupHelperMode')
+        shortcuts = self.script.index('CreateShortCut "$SMPROGRAMS')
+        self.assertLess(manual, shortcuts)
 
     def test_verified_repair_is_the_final_fallible_step_before_completion(self):
         repair = (
@@ -463,6 +498,8 @@ class NsisInstallerContractTests(unittest.TestCase):
                 self.script.index("Function CleanupUpgradeRemnants"),
             )
         ]
+        self.assertIn("upgrade_conduit_del_loop:", cleanup)
+        self.assertIn("upgrade_uninst_del_loop:", cleanup)
         for filename in (
             "Conduit.exe",
             "Uninstall.exe",
@@ -543,6 +580,90 @@ class NsisInstallerContractTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertNotIn(marker, self.lower)
 
+    def test_installer_bundles_and_registers_browser_handoff_safely(self):
+        self.assertIn("BrowserHandoff", self.script)
+        self.assertIn("Function ClassifyBrowserHandoffDir", self.script)
+        self.assertIn("Function ClassifyBrowserExtensionDir", self.script)
+        self.assertIn('StrCmp $3 "BrowserHandoff"', self.script)
+        self.assertIn('StrCmp $5 "extension"', self.script)
+        for filename in (
+            "ConduitBrowserHost.exe",
+            "${NATIVE_HOST_NAME}.json",
+            "manifest.json",
+            "background.js",
+            "open_window.js",
+            "protocol.js",
+            "snapshot.js",
+            "url_policy.js",
+            "popup.html",
+            "popup.js",
+        ):
+            with self.subTest(filename=filename):
+                self.assertIn(filename, self.script)
+
+        reg_macro = self.script[
+            self.script.index("!macro RegisterBrowserHandoffHost"):
+            self.script.index("!macroend", self.script.index("!macro RegisterBrowserHandoffHost"))
+        ]
+        self.assertIn("SetRegView 64", reg_macro)
+        self.assertIn("SetRegView 32", reg_macro)
+        self.assertGreater(reg_macro.index("SetRegView 32"), reg_macro.index("SetRegView 64"))
+        self.assertIn('DeleteRegKey HKCU "${CHROME_NMH_KEY}"', reg_macro)
+        self.assertIn('DeleteRegKey HKCU "${EDGE_NMH_KEY}"', reg_macro)
+        self.assertIn('WriteRegStr HKLM "${CHROME_NMH_KEY}"', reg_macro)
+        self.assertIn('WriteRegStr HKLM "${EDGE_NMH_KEY}"', reg_macro)
+
+        unreg_macro = self.script[
+            self.script.index("!macro UnregisterBrowserHandoffHost"):
+            self.script.index("!macroend", self.script.index("!macro UnregisterBrowserHandoffHost"))
+        ]
+        self.assertIn("SetRegView 64", unreg_macro)
+        self.assertIn("SetRegView 32", unreg_macro)
+        self.assertGreater(unreg_macro.index("SetRegView 32"), unreg_macro.index("SetRegView 64"))
+        self.assertIn('DeleteRegKey HKLM "${CHROME_NMH_KEY}"', unreg_macro)
+        self.assertIn('DeleteRegKey HKLM "${EDGE_NMH_KEY}"', unreg_macro)
+
+        delete_macro = self.script[
+            self.script.index("!macro DeleteBrowserHandoffFiles"):
+            self.script.index("!macroend", self.script.index("!macro DeleteBrowserHandoffFiles"))
+        ]
+        self.assertNotIn("RMDir /r", delete_macro)
+        self.assertIn('Delete "$INSTDIR\\BrowserHandoff\\ConduitBrowserHost.exe"', delete_macro)
+
+        for block_name, marker in (
+            ("CleanupPartialInstall", "Function CleanupPartialInstall"),
+            ("CleanupUpgradeRemnants", "Function CleanupUpgradeRemnants"),
+            ("CleanupTransactionFiles", "Function CleanupTransactionFiles"),
+        ):
+            body = self.script.split(marker + "\n", 1)[1].split("FunctionEnd", 1)[0]
+            self.assertIn("!insertmacro UnregisterBrowserHandoffHost", body, block_name)
+            self.assertIn("!insertmacro DeleteBrowserHandoffFiles", body, block_name)
+            self.assertLess(
+                body.index("!insertmacro UnregisterBrowserHandoffHost"),
+                body.index("!insertmacro DeleteBrowserHandoffFiles"),
+                block_name,
+            )
+
+        section = self.script.split('Section "Conduit"', 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn('File "..\\dist\\ConduitBrowserHost.exe"', section)
+        self.assertIn("!insertmacro RegisterBrowserHandoffHost", section)
+        self.assertLess(
+            section.index("!insertmacro RegisterBrowserHandoffHost"),
+            section.index("--conduit-firewall-helper repair"),
+        )
+
+        uninstall = self.script.split('Section "Uninstall"\n', 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn("!insertmacro UnregisterBrowserHandoffHost", uninstall)
+        self.assertIn("!insertmacro DeleteBrowserHandoffFiles", uninstall)
+        self.assertLess(
+            uninstall.index("!insertmacro UnregisterBrowserHandoffHost"),
+            uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
+        )
+        self.assertLess(
+            uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
+            uninstall.index('RMDir "$INSTDIR"'),
+        )
+
 
 class ReleaseBuildScriptTests(unittest.TestCase):
     @classmethod
@@ -562,6 +683,8 @@ class ReleaseBuildScriptTests(unittest.TestCase):
             "# generate_third_party_notices.py",
             "# PyInstaller",
             "# --conduit-firewall-helper",
+            "# Build native browser handoff host",
+            "# Stage browser handoff extension",
             "# makensis",
         )
         positions = [self.lower.index(marker.casefold()) for marker in ordered]
@@ -586,6 +709,9 @@ class ReleaseBuildScriptTests(unittest.TestCase):
 
         self.assertIn(executable_cleanup, self.script)
         self.assertIn(installer_cleanup, self.script)
+        self.assertIn("$BrowserHostExecutable", self.script)
+        self.assertIn("$LauncherExecutable", self.script)
+        self.assertIn("$Checksums", self.script)
         self.assertLess(
             self.script.index(executable_cleanup),
             self.script.index("# compileall"),
@@ -599,14 +725,15 @@ class ReleaseBuildScriptTests(unittest.TestCase):
             self.script.index(pyinstaller),
         )
 
-    def test_release_output_directory_exists_before_notice_copy(self):
-        create_directory = "New-Item -ItemType Directory -Path $DistDirectory"
-        notice_copy = "Copy-Item -LiteralPath $notices"
+    def test_release_build_directory_exists_before_notice_generation(self):
+        create_directory = "New-Item -ItemType Directory -Path $BuildDirectory"
+        notice_gen = "# generate_third_party_notices.py"
         self.assertIn(create_directory, self.script)
         self.assertLess(
             self.script.index(create_directory),
-            self.script.index(notice_copy),
+            self.script.index(notice_gen),
         )
+        self.assertNotIn("Copy-Item -LiteralPath $notices", self.script)
 
     def test_supported_build_is_the_only_nsis_entry_point(self):
         root = Path(__file__).resolve().parents[1]
@@ -622,6 +749,7 @@ class ReleaseBuildScriptTests(unittest.TestCase):
     def test_fresh_helper_smoke_precedes_nsis_assembly(self):
         executable_check = 'Test-Path -LiteralPath $ConduitExecutable'
         helper_smoke = '# --conduit-firewall-helper'
+        browser_host = '# Build native browser handoff host'
         nsis = '# makensis'
         installer_check = 'Test-Path -LiteralPath $InstallerExecutable'
 
@@ -629,7 +757,8 @@ class ReleaseBuildScriptTests(unittest.TestCase):
             self.script.index(executable_check),
             self.script.index(helper_smoke),
         )
-        self.assertLess(self.script.index(helper_smoke), self.script.index(nsis))
+        self.assertLess(self.script.index(helper_smoke), self.script.index(browser_host))
+        self.assertLess(self.script.index(browser_host), self.script.index(nsis))
         self.assertGreater(
             self.script.rindex(installer_check),
             self.script.index(nsis),
@@ -659,14 +788,32 @@ class ReleaseBuildScriptTests(unittest.TestCase):
         self.assertIn("DevelopmentBuild", self.script)
         self.assertIn("RELEASE_MANIFEST.txt", self.script)
         self.assertIn("SHA256SUMS.txt", self.script)
-        self.assertIn("git archive", self.script)
+        self.assertNotIn("git archive", self.script)
+        self.assertIn("build_browser_host.ps1", self.script)
+        self.assertIn("build_browser_extension.ps1", self.script)
+        hashed_block = self.script[
+            self.script.index("$HashedArtifacts = @("):
+            self.script.index(")", self.script.index("$HashedArtifacts = @("))
+        ]
+        self.assertIn("$InstallerExecutable", hashed_block)
+        self.assertNotIn("$ConduitExecutable", hashed_block)
 
     def test_inner_executable_is_signed_before_installer_assembly(self):
         executable_signing = '"Conduit executable signing"'
+        browser_host_signing = '"Conduit browser host signing"'
+        launcher_signing = '"Conduit launcher signing"'
         installer_assembly = "# makensis"
         installer_signing = '"Conduit installer signing"'
         self.assertLess(
             self.script.index(executable_signing),
+            self.script.index(installer_assembly),
+        )
+        self.assertLess(
+            self.script.index(browser_host_signing),
+            self.script.index(installer_assembly),
+        )
+        self.assertLess(
+            self.script.index(launcher_signing),
             self.script.index(installer_assembly),
         )
         self.assertGreater(
@@ -675,7 +822,122 @@ class ReleaseBuildScriptTests(unittest.TestCase):
         )
 
 
+class ReleasePublishScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.script_path = cls.root / "scripts" / "publish_release.ps1"
+        cls.script = cls.script_path.read_text(encoding="utf-8")
+        cls.lower = cls.script.casefold()
+
+    def test_publish_script_has_no_secrets_private_paths_or_shell_eval(self):
+        forbidden = (
+            "Invoke-Expression",
+            "C:\\Users\\",
+            "gho_",
+            "ghp_",
+            "Conduit-wizard-preview",
+        )
+        for marker in forbidden:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker.casefold(), self.lower)
+
+    def test_publish_script_enforces_security_gates_in_order(self):
+        ordered = (
+            "# Validate release notes path and contents",
+            "# Validate Prerelease flag matches version string",
+            "# Verify PyInstaller bootloader has Control Flow Guard (GuardCF = 0x4000)",
+            "# Build release binaries via build_release.ps1",
+            "# Verify native browser host has Control Flow Guard (GuardCF = 0x4000)",
+            "# Run mandatory Windows Defender CLI scans on all binaries",
+            "# Validate RELEASE_MANIFEST.txt",
+            "# Cross-verify SHA256SUMS.txt against actual files on disk",
+            "# Push branch(es) and release tag to remote git repository",
+            "# Publish GitHub release via gh CLI",
+        )
+        positions = [self.lower.index(marker.casefold()) for marker in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("NotesFile", self.script)
+        self.assertIn("Prerelease", self.script)
+        self.assertIn("0x4000", self.script)
+        self.assertIn("build_release.ps1", self.script)
+        self.assertIn("ConduitBrowserHost.exe", self.script)
+        self.assertIn("MpCmdRun.exe", self.script)
+        self.assertIn("SHA256SUMS.txt", self.script)
+        self.assertIn("GitPushArgs", self.script)
+        self.assertIn("GhCreateArgs", self.script)
+
+        assets_block = self.script[
+            self.script.index("$Assets = @("):
+            self.script.index(")", self.script.index("$Assets = @("))
+        ]
+        self.assertIn("$Installer", assets_block)
+        self.assertIn("$ChecksumsFile", assets_block)
+        self.assertNotIn("$Executable", assets_block)
+        self.assertNotIn("$SourceArchive", assets_block)
+        self.assertNotIn("$ExtensionArchive", assets_block)
+        self.assertNotIn("$ReleaseManifest", assets_block)
+        self.assertNotIn("$NoticesFile", assets_block)
+
+    def test_publish_script_parses_cleanly_in_powershell(self):
+        command = (
+            "$errors = $null; $tokens = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{self.script_path}', [ref]$tokens, [ref]$errors); "
+            "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+        )
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
+
+    def test_publish_script_fails_closed_when_notes_file_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing_notes = Path(directory) / "does-not-exist.md"
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(self.script_path),
+                    "-NotesFile",
+                    str(missing_notes),
+                    "-DryRun",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Release notes file was not found", result.stderr + result.stdout)
+
+
 class ReleaseDependencyLockTests(unittest.TestCase):
+    def test_release_lock_covers_runtime_dependencies_and_notices(self):
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+
+        root = Path(__file__).resolve().parents[1]
+        def requirements(filename):
+            return [Requirement(line.strip())
+                    for line in (root / filename).read_text(encoding='utf-8').splitlines()
+                    if line.strip() and not line.lstrip().startswith('#')]
+
+        locked = {canonicalize_name(item.name): item
+                  for item in requirements('requirements-release.txt')}
+        notices = {canonicalize_name(name) for name in RELEASE_DISTRIBUTIONS}
+        for runtime in requirements('requirements.txt'):
+            name = canonicalize_name(runtime.name)
+            with self.subTest(dependency=name):
+                self.assertIn(name, locked)
+                self.assertIn(name, notices)
+                pins = list(locked[name].specifier)
+                self.assertEqual(len(pins), 1)
+                self.assertEqual(pins[0].operator, '==')
+                self.assertIn(pins[0].version, runtime.specifier)
+
     def test_release_dependency_graph_is_exactly_pinned(self):
         root = Path(__file__).resolve().parents[1]
         lock = root / "requirements-release.txt"

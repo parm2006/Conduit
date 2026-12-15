@@ -43,11 +43,25 @@ def configure_runtime_logging(log_root=None):
 
 def main(argv=None, *, helper_runner=None, gui_runner=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments == ["--conduit-check-wifi"]:
+        from app.startup import run_startup_helper
+        return run_startup_helper(["check"])
     if arguments[:1] == ["--conduit-startup-helper"]:
+        rest = arguments[1:]
+        valid_single = rest in (["manual"], ["enable"], ["setup"], ["remove"])
+        valid_wifi = (
+            len(rest) == 3
+            and rest[0] == "wifi"
+            and rest[1] == "--networks-file"
+            and isinstance(rest[2], str)
+            and bool(rest[2])
+        )
+        if not (valid_single or valid_wifi):
+            return 2
         configure_runtime_logging()
         from app.startup import run_startup_helper
 
-        return run_startup_helper(arguments[1:])
+        return run_startup_helper(rest)
     if arguments[:1] == ["--conduit-firewall-helper"]:
         if helper_runner is None:
             from app.firewall_helper import run_firewall_helper

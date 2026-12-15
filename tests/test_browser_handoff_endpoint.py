@@ -95,3 +95,46 @@ class BrowserHandoffEndpointTests(unittest.TestCase):
         logs = "\n".join(captured.output)
         self.assertIn("stage=transfer_result", logs)
         self.assertIn("status=complete opened=2 total=2", logs)
+
+    def test_disconnect_revokes_capability_or_reannounces_survivor(self):
+        self.desktop.on_capability("browser-1", "epoch-1")
+        self.desktop.on_capability("browser-2", "epoch-2")
+        self.sent.clear()
+
+        self.desktop.on_disconnect("browser-1", "epoch-1")
+        self.assertEqual(self.sent, [{
+            "type": "browser_handoff_capabilities",
+            "browser_instance_id": "browser-2",
+            "receiver_epoch": "epoch-2",
+        }])
+        self.sent.clear()
+
+        self.desktop.on_disconnect("browser-2", "epoch-2")
+        self.assertEqual(self.sent, [{
+            "type": "browser_handoff_capabilities_revoked",
+            "browser_instance_id": "browser-2",
+            "receiver_epoch": "epoch-2",
+        }])
+
+    def test_wake_message_launches_when_disconnected_or_reannounces_when_connected(self):
+        woke = []
+        endpoint = BrowserHandoffEndpoint(
+            machine_id="client-1",
+            desktop=self.desktop,
+            send_control=lambda message: self.sent.append(dict(message)) or True,
+            wake_browser=lambda: woke.append(True) or True,
+        )
+        self.desktop.has_connections = False
+        self.assertTrue(endpoint.on_control_message({"type": "browser_handoff_wake"}))
+        self.assertEqual(woke, [True])
+
+        self.desktop.on_capability("browser-1", "epoch-1")
+        self.desktop.has_connections = True
+        self.sent.clear()
+        self.assertTrue(endpoint.on_control_message({"type": "browser_handoff_wake"}))
+        self.assertEqual(len(woke), 1)
+        self.assertEqual(self.sent, [{
+            "type": "browser_handoff_capabilities",
+            "browser_instance_id": "browser-1",
+            "receiver_epoch": "epoch-1",
+        }])

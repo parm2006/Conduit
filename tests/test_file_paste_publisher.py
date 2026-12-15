@@ -1,3 +1,4 @@
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -666,6 +667,170 @@ class VirtualPastePublisherTests(unittest.TestCase):
         self.assertEqual(stream.Read(4), b"data")
         self.assertEqual(receiver.reads, [("job-A", "folder/file.txt", 0, 4)])
         self.assertEqual(receiver.consumed, [("job-A", "folder/file.txt", 0, 4)])
+
+    def test_edge_crossing_releases_after_inject_and_reacquires_for_cleanup(self):
+        receiver = self.make_receiver()
+        waiting_entered = threading.Event()
+        release_copy = threading.Event()
+        cleanup_entered = threading.Event()
+        release_cleanup = threading.Event()
+        observed_during_inject = []
+        observed_during_wait = []
+        observed_during_cleanup = []
+
+        class Session(self.RecordingSession):
+            def observe(self):
+                waiting_entered.set()
+                release_copy.wait(2)
+                return False
+
+            def cleanup_cancelled_empty_directories(self):
+                cleanup_entered.set()
+                release_cleanup.wait(2)
+                return {}
+
+        def publish_and_stream(file_set, on_performed_drop=None):
+            file_set.files[0].open_stream()
+            return object()
+
+        manifest = {
+            "job_id": "A",
+            "items": [
+                {
+                    "relative_path": "f.bin",
+                    "item_type": "file",
+                    "size": 4,
+                    "modified_ns": 0,
+                    "sha256": "0" * 64,
+                }
+            ],
+            "total_size": 4,
+            "file_count": 1,
+        }
+        publisher = VirtualPastePublisher(
+            publish=publish_and_stream,
+            inject=lambda keyboard: observed_during_inject.append(publisher.has_pending_paste),
+            release=lambda owner: None,
+            keyboard_factory=object,
+            session_factory=lambda m: Session(),
+        )
+
+        publisher.publish_and_paste(manifest, receiver)
+        self.assertTrue(waiting_entered.wait(1))
+        observed_during_wait.append(publisher.has_pending_paste)
+        receiver.cancel_job("A", "UserCancelled")
+        release_copy.set()
+        self.assertTrue(cleanup_entered.wait(1))
+        observed_during_cleanup.append(publisher.has_pending_paste)
+        release_cleanup.set()
+        self.assertTrue(publisher.wait_until_idle(1))
+        self.assertEqual(observed_during_inject, [True])
+        self.assertEqual(observed_during_wait, [False])
+        self.assertEqual(observed_during_cleanup, [True])
+        self.assertFalse(publisher.has_pending_paste)
+
+    def test_waiting_for_explorer_notified_at_start_and_on_collision_prompt(self):
+        receiver = self.make_receiver()
+        notified = []
+        receiver.notify_waiting_for_explorer = lambda job_id: notified.append(job_id) or True
+
+        class PromptSession(self.RecordingSession):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def observe(self):
+                self.calls += 1
+                if self.calls == 1:
+                    self.decision_pending = True
+                elif self.calls == 2:
+                    self.decision_pending = False
+                elif self.calls >= 3:
+                    receiver.terminals.add("A")
+                    receiver.phases["A"] = TransferPhase.COMPLETED
+                return False
+
+        def open_stream_publish(file_set, on_performed_drop=None):
+            file_set.files[0].open_stream()
+            return object()
+
+        manifest = {
+            "job_id": "A",
+            "items": [
+                {
+                    "relative_path": "f.bin",
+                    "item_type": "file",
+                    "size": 4,
+                    "modified_ns": 0,
+                    "sha256": "0" * 64,
+                }
+            ],
+            "total_size": 4,
+            "file_count": 1,
+        }
+        publisher = VirtualPastePublisher(
+            publish=open_stream_publish,
+            inject=lambda keyboard: None,
+            release=lambda owner: None,
+            keyboard_factory=object,
+            session_factory=lambda m: PromptSession(),
+        )
+        self.assertTrue(publisher._process(manifest, receiver, object()))
+        self.assertEqual(notified, ["A", "A"])
+
+    def test_stale_queued_paste_cancels_on_focus_change_but_runs_if_same_window(self):
+        receiver = self.make_receiver()
+        now = [100.0]
+        hwnd = [111]
+        published = []
+        injected = []
+
+        def publish(file_set, on_performed_drop=None):
+            published.append(True)
+            on_performed_drop(1)
+            return object()
+
+        publisher = VirtualPastePublisher(
+            publish=publish,
+            inject=lambda keyboard: injected.append(True),
+            release=lambda owner: None,
+            keyboard_factory=object,
+            clock=lambda: now[0],
+            stale_queue_timeout=2.0,
+            foreground_window_getter=lambda: hwnd[0],
+        )
+
+        # Case 1: Delayed >= 2.0s AND foreground HWND changed -> cancelled as stale
+        enqueued_at = now[0]
+        foreground_hwnd = hwnd[0]
+        now[0] = 102.5
+        hwnd[0] = 222
+        self.assertFalse(
+            publisher._process(
+                self.manifest("A"),
+                receiver,
+                object(),
+                enqueued_at=enqueued_at,
+                foreground_hwnd=foreground_hwnd,
+            )
+        )
+        self.assertEqual(receiver.cancellations, [("A", "StaleQueuedPaste")])
+        self.assertEqual(published, [])
+        self.assertEqual(injected, [])
+
+        # Case 2: Delayed >= 2.0s BUT foreground HWND stayed the same -> proceeds normally
+        self.assertTrue(
+            publisher._process(
+                self.manifest("B"),
+                receiver,
+                object(),
+                enqueued_at=100.0,
+                foreground_hwnd=222,
+            )
+        )
+        self.assertEqual(len(published), 1)
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(receiver.drops, [("B", 1)])
 
 
 if __name__ == "__main__":

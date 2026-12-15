@@ -57,7 +57,7 @@ class InputRouter:
         input_effects,
         handoff_id_factory=None,
         schedule_deadline=None,
-        handoff_timeout=0.75,
+        handoff_timeout=2.5,
         handoff_failed=None,
         ownership_changed=None,
         accepted_edge=None,

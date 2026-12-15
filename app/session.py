@@ -1,8 +1,11 @@
 """One logical Conduit session shared by its independent network lanes."""
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
+from functools import partial
+from app.hashing import new_hasher
+from app.machine_network import normalize_mac
 import hmac
 import ipaddress
 import secrets
@@ -66,6 +69,7 @@ class ClientSession:
     draft_placement: object = None
     cancellation_state: object = None
     replacement_color: str | None = None
+    peer_mac: str | None = None
 
     @property
     def ready(self):
@@ -110,6 +114,7 @@ class SessionAdmission:
     data_token: str | None = None
     file_token: str | None = None
     deadline: float | None = None
+    slot: int | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,7 @@ class _PendingCandidate:
     admission: SessionAdmission
     peer_address: str | None
     control_lane: object
+    peer_mac: str | None = None
 
 
 class SessionRegistry:
@@ -165,6 +171,7 @@ class SessionRegistry:
         peer_identity,
         windows_name,
         peer_address=None,
+        peer_mac=None,
         lane=None,
     ):
         candidate_bytes = (
@@ -195,11 +202,12 @@ class SessionRegistry:
         if not isinstance(windows_name, str) or not windows_name.strip():
             raise SessionAuthenticationError("Windows name is invalid")
         peer_address = self._normalize_peer_address(peer_address)
+        normalized_mac = normalize_mac(peer_mac) if peer_mac else None
         now = self._clock()
-        with self._lock:
+        with self._defer_disconnects() as disconnect:
             if len(self._sessions) >= self._capacity:
                 if self._pending is not None:
-                    self._close_lane(lane)
+                    disconnect(partial(self._close_lane, lane))
                     return self._candidate_admission(
                         AdmissionOutcome.REJECTED,
                         peer_identity,
@@ -214,7 +222,7 @@ class SessionRegistry:
                     self._unique_label(windows_name),
                     now + self._candidate_timeout,
                 )
-                self._pending = _PendingCandidate(admission, peer_address, lane)
+                self._pending = _PendingCandidate(admission, peer_address, lane, peer_mac=normalized_mac)
                 self._candidate_events[admission.session_id] = threading.Event()
                 self._candidate_expiry_handle = self._scheduler(
                     self._candidate_timeout,
@@ -231,6 +239,7 @@ class SessionRegistry:
                 slot,
                 CLIENT_SLOT_COLORS[slot - 1],
                 now,
+                peer_mac=normalized_mac,
             )
 
     def bind_lane(
@@ -246,7 +255,7 @@ class SessionRegistry:
         if not isinstance(token, str) or not isinstance(session_id, str):
             raise SessionAuthenticationError("lane token is invalid")
         peer_address = self._normalize_peer_address(peer_address)
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
+        digest = new_hasher(token.encode("utf-8")).digest()
         with self._lock:
             record = self._tokens.get(digest)
             if record is None:
@@ -316,11 +325,11 @@ class SessionRegistry:
         return self._candidate_timeout
 
     def close(self, session_id=None):
-        with self._lock:
+        with self._defer_disconnects() as disconnect:
             if session_id is None:
                 session_ids = tuple(self._sessions)
                 for active_session_id in session_ids:
-                    self._close_session_locked(active_session_id)
+                    self._close_session_locked(active_session_id, disconnect)
                 if self._pending is not None:
                     pending = self._pending
                     self._pending = None
@@ -335,14 +344,14 @@ class SessionRegistry:
                             pending.admission.color,
                         )
                     )
-                    self._close_lane(pending.control_lane)
+                    disconnect(partial(self._close_lane, pending.control_lane))
                 return True
-            return self._close_session_locked(session_id)
+            return self._close_session_locked(session_id, disconnect)
 
     def expire(self):
         expired = []
         now = self._clock()
-        with self._lock:
+        with self._defer_disconnects() as disconnect:
             for session in tuple(self._sessions.values()):
                 if not session.ready and now >= session.deadline:
                     expired.append(
@@ -355,10 +364,10 @@ class SessionRegistry:
                             session.color,
                         )
                     )
-                    self._close_session_locked(session.session_id)
+                    self._close_session_locked(session.session_id, disconnect)
             if self._pending is not None and now >= self._pending.admission.deadline:
                 pending = self._pending
-                self._close_lane(pending.control_lane)
+                disconnect(partial(self._close_lane, pending.control_lane))
                 self._pending = None
                 self._cancel_candidate_expiry_locked()
                 expired.append(
@@ -375,14 +384,14 @@ class SessionRegistry:
 
     def resolve_candidate(self, decision, *, replace_session_id=None):
         decision = CandidateDecision(decision)
-        with self._lock:
+        with self._defer_disconnects() as disconnect:
             if self._pending is None:
                 raise RuntimeError("there is no pending candidate")
             pending = self._pending
             if decision is CandidateDecision.REJECT:
                 self._pending = None
                 self._cancel_candidate_expiry_locked()
-                self._close_lane(pending.control_lane)
+                disconnect(partial(self._close_lane, pending.control_lane))
                 return self._publish_candidate_resolution_locked(SessionAdmission(
                     AdmissionOutcome.REJECTED,
                     pending.admission.session_id,
@@ -395,7 +404,7 @@ class SessionRegistry:
             if target is None:
                 raise KeyError(replace_session_id)
             slot, color = target.slot, target.color
-            self._close_session_locked(target.session_id)
+            self._close_session_locked(target.session_id, disconnect)
             self._pending = None
             self._cancel_candidate_expiry_locked()
             admission = self._admit_locked(
@@ -408,6 +417,7 @@ class SessionRegistry:
                 self._clock(),
                 label=pending.admission.label,
                 session_id=pending.admission.session_id,
+                peer_mac=pending.peer_mac,
             )
             self._sessions[admission.session_id].replacement_color = color
             return self._publish_candidate_resolution_locked(admission)
@@ -449,6 +459,7 @@ class SessionRegistry:
         *,
         label=None,
         session_id=None,
+        peer_mac=None,
     ):
         session_id = session_id or uuid.uuid4().hex
         label = label or self._unique_label(windows_name)
@@ -463,6 +474,7 @@ class SessionRegistry:
             color=color,
             created_at=now,
             deadline=now + self._lane_timeout,
+            peer_mac=peer_mac,
         )
         self._sessions[session_id] = session
         data_token = self._issue_locked(session, "data")
@@ -481,6 +493,7 @@ class SessionRegistry:
             data_token,
             file_token,
             session.deadline,
+            slot=slot,
         )
 
     def _candidate_admission(
@@ -503,7 +516,7 @@ class SessionRegistry:
 
     def _issue_locked(self, session, purpose):
         token = secrets.token_urlsafe(32)
-        digest = hashlib.sha256(token.encode("utf-8")).digest()
+        digest = new_hasher(token.encode("utf-8")).digest()
         self._tokens[digest] = _LaneToken(
             session.session_id,
             purpose,
@@ -528,12 +541,24 @@ class SessionRegistry:
             suffix += 1
         return f"{windows_name}.{suffix}"
 
-    def _close_session_locked(self, session_id):
+    @contextmanager
+    def _defer_disconnects(self):
+        # Lane teardown invokes callbacks synchronously, including callbacks
+        # waiting for Tk. The GUI reads this registry while processing events.
+        callbacks = []
+        try:
+            with self._lock:
+                yield callbacks.append
+        finally:
+            for callback in callbacks:
+                callback()
+
+    def _close_session_locked(self, session_id, disconnect):
         session = self._sessions.pop(session_id, None)
         if session is None:
             return False
         self._cancel_session_expiry_locked(session_id)
-        session.close()
+        disconnect(session.close)
         self._tokens = {
             digest: token
             for digest, token in self._tokens.items()

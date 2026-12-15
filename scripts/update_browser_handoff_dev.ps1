@@ -22,20 +22,18 @@ if (-not $BuildOnly) {
     }
 }
 
-# Native-host code is frozen into the EXE: git pull does not update that binary.
 # A unique output directory avoids overwriting a host still used by Chrome.
 $BuildId = [guid]::NewGuid().ToString("N")
 $OutputDirectory = Join-Path $RepoRoot "dist\browser-host-$BuildId"
-$WorkDirectory = Join-Path $RepoRoot "build\browser-host-$BuildId"
+$NewHost = Join-Path $OutputDirectory "ConduitBrowserHost.exe"
 Push-Location $RepoRoot
 try {
-    & $PythonPath -m PyInstaller --noconfirm --distpath $OutputDirectory --workpath $WorkDirectory ConduitBrowserHost.spec
+    & (Join-Path $PSScriptRoot "build_browser_host.ps1") -OutputPath $NewHost -PythonPath $PythonPath
     if ($LASTEXITCODE -ne 0) { throw "Native-host build failed; registration was not changed." }
     & (Join-Path $PSScriptRoot "build_browser_extension.ps1")
 } finally {
     Pop-Location
 }
-$NewHost = Join-Path $OutputDirectory "ConduitBrowserHost.exe"
 if (-not (Test-Path -LiteralPath $NewHost -PathType Leaf)) { throw "Native-host output is missing." }
 Write-Host "Built native host: $NewHost"
 if ($BuildOnly) {

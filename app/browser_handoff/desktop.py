@@ -19,9 +19,11 @@ class BrowserHandoffDesktop:
     def __init__(
         self, *, start_bridge=True, identity_verifier=None,
         on_capability=None, on_result=None, on_snapshot=None,
+        on_disconnect=None,
     ):
         self._lock = threading.RLock()
         self._connections = {}
+        self._capable_epochs = {}
         self._metadata = {}
         self._metadata_received_at = {}
         self._snapshots = {}
@@ -29,9 +31,11 @@ class BrowserHandoffDesktop:
         self.on_capability = on_capability or (lambda instance, epoch: None)
         self.on_result = on_result or (lambda instance, message: None)
         self.on_snapshot = on_snapshot or (lambda instance, message: None)
+        self.on_disconnect = on_disconnect or (lambda instance, epoch: None)
         self.bridge = DesktopBridge(
             on_message=self.on_message,
             identity_verifier=identity_verifier or verify_native_host_parent,
+            identity_resolver=_windows_parent_identity,
             on_connected=self.on_connected,
             on_disconnected=self.on_disconnected,
         )
@@ -50,6 +54,7 @@ class BrowserHandoffDesktop:
         with self._lock:
             self._started = False
             self._connections.clear()
+            self._capable_epochs.clear()
             self._metadata.clear()
             self._metadata_received_at.clear()
             self._snapshots.clear()
@@ -62,6 +67,7 @@ class BrowserHandoffDesktop:
             previous = self._connections.get(instance)
             if previous is not None and previous is not connection:
                 previous.close()
+                self._capable_epochs.pop(instance, None)
                 self._metadata.pop(instance, None)
                 self._metadata_received_at.pop(instance, None)
             self._connections[instance] = connection
@@ -69,15 +75,20 @@ class BrowserHandoffDesktop:
 
     def on_disconnected(self, connection):
         instance = connection.hello.browser_instance_id
+        removed = False
         with self._lock:
             if self._connections.get(instance) is connection:
                 self._connections.pop(instance, None)
+                self._capable_epochs.pop(instance, None)
                 self._metadata.pop(instance, None)
                 self._metadata_received_at.pop(instance, None)
                 for key in tuple(self._snapshots):
                     if key[0] == instance:
                         self._snapshots.pop(key, None)
+                removed = True
         logger.info("browser_handoff stage=bridge_disconnected instance=%s", instance)
+        if removed:
+            self._notify(self.on_disconnect, instance, getattr(connection, "epoch", None))
 
     def on_message(self, connection, message):
         if type(message) is not dict:
@@ -136,6 +147,10 @@ class BrowserHandoffDesktop:
                 or message.get("receiver_epoch") != connection.epoch
             ):
                 return False
+            with self._lock:
+                if self._connections.get(instance) is not connection:
+                    return False
+                self._capable_epochs[instance] = connection.epoch
             self._notify(self.on_capability, instance, connection.epoch)
             return True
         if message.get("type") == "browser_handoff_result":
@@ -242,6 +257,15 @@ class BrowserHandoffDesktop:
     def has_connections(self):
         with self._lock:
             return bool(self._connections)
+
+    def remaining_capability(self):
+        """Return one still-connected (browser_instance_id, epoch) pair, or None."""
+        with self._lock:
+            for instance, epoch in self._capable_epochs.items():
+                connection = self._connections.get(instance)
+                if connection is not None and connection.epoch == epoch:
+                    return instance, epoch
+        return None
 
     def close_window(self, browser_instance_id, window_id, *, expected_epoch=None):
         if type(window_id) is not int:

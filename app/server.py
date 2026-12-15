@@ -1,5 +1,6 @@
 import logging
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -31,6 +32,7 @@ from app.global_hotkey import GlobalHotkeyMonitor
 from app.ports import DEFAULT_BASE_PORT
 from app.input_router import InputRouter, LocalServer
 from app.machine_identity import windows_machine_id
+from app.machine_network import LanDiscoveryResponder, local_mac_for_ip
 from app.browser_handoff.desktop import BrowserHandoffDesktop
 from app.browser_handoff.endpoint import report_source_result
 from app.browser_handoff.cluster_router import ClusterBrowserRouter
@@ -42,6 +44,10 @@ logger = logging.getLogger(__name__)
 
 
 from app.browser_handoff.bounds import browser_bounds_to_physical as _browser_bounds_to_physical
+from app.browser_handoff.launcher import (
+    BrowserWakeController,
+    foreground_window_is_chrome_or_self,
+)
 
 
 class _ServerInputEffects:
@@ -126,9 +132,13 @@ class ConduitServer:
         
         self.identity = load_identity()
         self.session_registry = SessionRegistry(password)
+        self.server_machine_id = windows_machine_id()
+        self.server_windows_name = socket.gethostname()
         self.control_network = NetworkServer(
             password, '0.0.0.0', port, role='control',
             coordinator=self.session_registry, identity=self.identity,
+            windows_name=self.server_windows_name,
+            machine_id=self.server_machine_id,
         )
         self.data_network = NetworkServer(
             password, '0.0.0.0', port + 1, role='data',
@@ -138,18 +148,31 @@ class ConduitServer:
             host='0.0.0.0', port=port + 2, identity=self.identity,
             coordinator=self.session_registry,
         )
-        self.server_machine_id = windows_machine_id()
+        self.lan_discovery = (
+            LanDiscoveryResponder(
+                port + 3,
+                server_port=port,
+                get_mac=local_mac_for_ip,
+                get_machine_id=lambda: self.server_machine_id,
+            )
+            if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65532
+            else None
+        )
+        self._local_browser_handoff_until = 0.0
+        self.browser_wake_controller = BrowserWakeController()
         # The bridge is local-only and does not start a browser or retain URLs.
         self.browser_handoff_desktop = BrowserHandoffDesktop(
             start_bridge=False,
             on_capability=self._on_server_browser_capability,
             on_result=self._on_server_browser_result,
+            on_disconnect=self._on_server_browser_disconnected,
         )
         self.cluster_browser_router = ClusterBrowserRouter(
             server_session_id=self.server_machine_id,
             endpoint_available=self._browser_endpoint_available,
             send=self._send_browser_control,
             now=time.monotonic,
+            wake_destination=self._wake_browser_destination,
         )
         self.browser_move_observer = WinEventMoveObserver()
         self.browser_handoff_coordinator = BrowserHandoffCoordinator(
@@ -204,6 +227,7 @@ class ConduitServer:
         
         self.control_connected = False
         self.data_connected = False
+        self._running = False
         self._client_ready = False
         self._disconnecting = False
         self._disconnecting_sessions = set()
@@ -218,6 +242,7 @@ class ConduitServer:
         self._topology_commit_ack_version = None
         self._topology_transaction = None
         self._active_topology_session_ids = set()
+        self._handoff_timeouts = {}
         self.routing_suspended = False
         
         # Setup control network callbacks
@@ -228,6 +253,9 @@ class ConduitServer:
         self.control_network.register_callback('switch_ack', self.on_switch_ack)
         self.control_network.register_callback(
             'browser_handoff_capabilities', self.on_browser_handoff_capabilities,
+        )
+        self.control_network.register_callback(
+            'browser_handoff_capabilities_revoked', self.on_browser_handoff_capabilities_revoked,
         )
         self.control_network.register_callback(
             'browser_handoff_request', self.on_browser_handoff_request,
@@ -302,7 +330,8 @@ class ConduitServer:
                 self.cluster_file_lane,
                 controller=self.transfer_controller,
             ),
-            lambda: snapshot_selection(self.clipboard.read_file_selection()),
+            lambda hash_algorithm: snapshot_selection(self.clipboard.read_file_selection(),
+                                                       hash_algorithm=hash_algorithm),
         )
         self.clipboard_sender = LatestWinsSender(self._send_clipboard_snapshot)
         self.pressed_keys = set()
@@ -325,17 +354,41 @@ class ConduitServer:
         d_success = self.data_network.start()
         f_success = self.file_network.start()
         if c_success and d_success and f_success:
+            discovery = getattr(self, "lan_discovery", None)
+            if discovery is not None:
+                discovery.start()
             self.browser_handoff_desktop.start()
             try:
                 self.browser_move_observer.start()
             except Exception as error:
                 logger.warning("Browser move observer unavailable (%s)", type(error).__name__)
             self.global_hotkey_monitor.start()
+            self._running = True
             return True
         self.stop()
         return False
 
+    def pause_lan_discovery(self):
+        discovery = getattr(self, "lan_discovery", None)
+        if discovery is not None:
+            discovery.pause()
+
+    def resume_lan_discovery(self):
+        if not getattr(self, "_running", False):
+            return False
+        discovery = getattr(self, "lan_discovery", None)
+        if discovery is not None:
+            return discovery.resume()
+        return False
+
     def stop(self):
+        self._running = False
+        discovery = getattr(self, "lan_discovery", None)
+        if discovery is not None:
+            discovery.stop()
+        cancellation = getattr(self, 'transfer_cancellation', None)
+        if cancellation is not None:
+            cancellation.disconnect()
         observer = getattr(self, "browser_move_observer", None)
         if observer is not None:
             observer.stop()
@@ -465,6 +518,24 @@ class ConduitServer:
         elif getattr(self, 'control_connected', True):
             self.input_handler.start_edge_detection()
 
+    def set_remote_viewport(self, viewport):
+        """Enable or disable Remote Mode viewport routing on a live Server."""
+        if viewport is not None:
+            if not isinstance(viewport, (tuple, list)) or len(viewport) != 2:
+                raise ValueError("remote viewport must be a (width, height) pair")
+            normalized = (int(viewport[0]), int(viewport[1]))
+            if normalized[0] <= 0 or normalized[1] <= 0:
+                raise ValueError("remote viewport dimensions must be positive")
+        else:
+            normalized = None
+        if self._remote_destination_active():
+            self._return_cursor_to_server()
+        self.remote_viewport = normalized
+        topology = getattr(self, 'active_topology', None)
+        if topology is not None:
+            self._install_topology(topology)
+        return True
+
     def _session_for_machine(self, machine_id):
         authorized_session_ids = getattr(
             self,
@@ -499,6 +570,11 @@ class ConduitServer:
                 return report_source_result(message)
             instance = message.get("browser_instance_id")
             request = message.get("request")
+            if isinstance(instance, str) and isinstance(request, dict):
+                self._local_browser_handoff_until = max(
+                    getattr(self, "_local_browser_handoff_until", 0.0),
+                    time.monotonic() + 3.0,
+                )
             sent = bool(
                 isinstance(instance, str)
                 and isinstance(request, dict)
@@ -522,6 +598,79 @@ class ConduitServer:
                 message.get("type"), str(session_id)[:12], type(error).__name__,
             )
             return False
+
+    def _wake_browser_destination(self, session_id):
+        if session_id == self.server_machine_id:
+            if self.browser_handoff_desktop.has_connections:
+                remaining = self.browser_handoff_desktop.remaining_capability()
+                if remaining is not None:
+                    self.cluster_browser_router.register_capability(
+                        self.server_machine_id,
+                        self.server_machine_id,
+                        remaining[1],
+                        remaining[0],
+                    )
+                return True
+            self._local_browser_handoff_until = max(
+                getattr(self, "_local_browser_handoff_until", 0.0),
+                time.monotonic() + 8.0,
+            )
+            activate = not self._remote_destination_active()
+            launched = bool(self.browser_wake_controller.wake(activate=activate))
+            logger.info(
+                "browser_handoff stage=local_wake_browser launched=%s activate=%s",
+                launched, activate,
+            )
+            return launched
+        try:
+            sent = bool(
+                self.control_network.send_message(
+                    {"type": "browser_handoff_wake"},
+                    session_id=session_id,
+                )
+            )
+        except Exception:
+            sent = False
+        logger.info(
+            "browser_handoff stage=remote_wake_browser session=%s sent=%s",
+            str(session_id)[:12], sent,
+        )
+        return sent
+
+    def is_local_browser_handoff_opening(self):
+        return (
+            time.monotonic() < getattr(self, "_local_browser_handoff_until", 0.0)
+            and foreground_window_is_chrome_or_self()
+        )
+
+    def _on_server_browser_disconnected(self, browser_instance_id, receiver_epoch):
+        remaining = self.browser_handoff_desktop.remaining_capability()
+        if remaining is not None:
+            return self.cluster_browser_router.register_capability(
+                self.server_machine_id,
+                self.server_machine_id,
+                remaining[1],
+                remaining[0],
+            )
+        return self.cluster_browser_router.revoke_capability(
+            self.server_machine_id,
+            browser_instance_id=browser_instance_id,
+            receiver_epoch=receiver_epoch,
+        )
+
+    def on_browser_handoff_capabilities_revoked(self, data):
+        if not isinstance(data, dict):
+            return False
+        revoked = self.cluster_browser_router.revoke_capability(
+            data.get("session_id"),
+            browser_instance_id=data.get("browser_instance_id"),
+            receiver_epoch=data.get("receiver_epoch"),
+        )
+        logger.info(
+            "browser_handoff stage=capability_revoked_received instance=%s revoked=%s",
+            data.get("browser_instance_id"), revoked,
+        )
+        return revoked
 
     def on_browser_handoff_capabilities(self, data):
         if not isinstance(data, dict):
@@ -1000,6 +1149,9 @@ class ConduitServer:
             getattr(self, "_active_topology_session_ids", set()).discard(
                 session_id
             )
+            timeouts = self.__dict__.get("_handoff_timeouts")
+            if timeouts is not None:
+                timeouts.pop(session_id, None)
         endpoint_ids = getattr(self, '_clipboard_endpoint_ids', {})
         endpoint_id = endpoint_ids.pop(session_id, None)
         sessions_by_endpoint = getattr(
@@ -1011,6 +1163,9 @@ class ConduitServer:
         cluster_file_router = getattr(self, 'cluster_file_router', None)
         if cluster_file_router is not None and endpoint_id is not None:
             cluster_file_router.endpoint_disconnected(endpoint_id)
+        cluster_browser_router = getattr(self, 'cluster_browser_router', None)
+        if cluster_browser_router is not None and session_id is not None:
+            cluster_browser_router.endpoint_disconnected(session_id)
         clipboard_hub = getattr(self, 'clipboard_hub', None)
         if current_session_id == session_id:
             sessions_by_endpoint.pop(endpoint_id, None)
@@ -1090,6 +1245,24 @@ class ConduitServer:
         return not was_suspended
 
     def _on_handoff_failed(self, session_id, reason):
+        lock = self.__dict__.setdefault("_handoff_timeout_lock", threading.Lock())
+        with lock:
+            timeouts = self.__dict__.setdefault("_handoff_timeouts", {})
+            if reason == "handoff timeout":
+                count = timeouts.get(session_id, 0) + 1
+                timeouts[session_id] = count
+                if count < 2:
+                    logger.warning(
+                        "[cursor] Handoff timed out for session=%s (%d/2); "
+                        "returned cursor to Server without disconnecting",
+                        str(session_id)[:8],
+                        count,
+                    )
+                    apply_route = getattr(self, "_apply_clipboard_offer_route", None)
+                    if callable(apply_route):
+                        apply_route()
+                    return
+            timeouts.pop(session_id, None)
         logger.warning(
             "[cursor] Handoff failed for session=%s reason=%s; suspending routing",
             str(session_id)[:8],
@@ -1134,6 +1307,9 @@ class ConduitServer:
                 or (desktop is not None and hasattr(desktop, "has_connections") and not desktop.has_connections)
                 or not coordinator.move_tracker.has_active_move()):
             return False
+        has_unclaimed = getattr(coordinator.move_tracker, 'has_unclaimed_active_move', None)
+        if callable(has_unclaimed) and not has_unclaimed(browser_only=True):
+            return True
         from app.browser_handoff.edge_band import configured_edge_region
         gesture = coordinator.claim_edge(
             display_rect=region.source_rect,
@@ -1141,10 +1317,11 @@ class ConduitServer:
             source_display_id=region.source_display_id, source_side=direction,
             topology_version=router.topology.version, capture_active=True)
         if gesture is not None:
-            if router.authorize_browser_edge(region.source_machine_id, region.source_display_id,
-                direction, ratio, topology_version=router.topology.version, gesture_id=gesture):
-                return True
-        return False
+            router.authorize_browser_edge(
+                region.source_machine_id, region.source_display_id,
+                direction, ratio, topology_version=router.topology.version, gesture_id=gesture,
+            )
+        return True
 
     def on_edge_hit(self, direction, ratio, region=None):
         if getattr(self, "routing_suspended", False):
@@ -1214,12 +1391,22 @@ class ConduitServer:
         router = getattr(self, 'input_router', None)
         if router is None:
             return False
-        return router.acknowledge_handoff(
+        acked = router.acknowledge_handoff(
             handoff_id=data.get('handoff_id'),
             session_id=data.get('session_id'),
             machine_id=data.get('peer_identity'),
             topology_version=data.get('topology_version'),
         )
+        if acked and data.get('session_id') is not None:
+            lock = self.__dict__.get("_handoff_timeout_lock")
+            timeouts = self.__dict__.get("_handoff_timeouts")
+            if timeouts is not None:
+                if lock is not None:
+                    with lock:
+                        timeouts.pop(data.get('session_id'), None)
+                else:
+                    timeouts.pop(data.get('session_id'), None)
+        return acked
 
     def on_switch_back(self, data):
         if getattr(self, "routing_suspended", False):
@@ -1256,6 +1443,16 @@ class ConduitServer:
             data.get('ratio', 0.5),
             **edge_kwargs,
         )
+        if switched:
+            session_id = data.get('session_id')
+            timeouts = self.__dict__.get("_handoff_timeouts")
+            if timeouts is not None and session_id is not None:
+                lock = self.__dict__.get("_handoff_timeout_lock")
+                if lock is not None:
+                    with lock:
+                        timeouts.pop(session_id, None)
+                else:
+                    timeouts.pop(session_id, None)
         router_state = getattr(router, "state", None)
         if switched and (
             router_state is None or isinstance(router_state, LocalServer)
@@ -1562,22 +1759,23 @@ class ConduitServer:
             source_sequence = offer.sequence
         if source_sequence is None:
             source_sequence = self._next_local_clipboard_sequence()
-        item = self._get_clipboard_hub().accept_ordinary(
-            self.server_machine_id,
-            source_sequence,
-            snapshot,
-        )
-        sent = item is not None
-        if item is not None:
-            state = self._get_clipboard_offer_state()
-            state.accept_cluster(
-                item.revision,
-                "server",
-                item.kind,
-                item.source_sequence,
-                session_id="cluster",
+        with self._get_paste_route_lock():
+            item = self._get_clipboard_hub().accept_ordinary(
+                self.server_machine_id,
+                source_sequence,
+                snapshot,
             )
-            self._apply_clipboard_offer_route()
+            sent = item is not None
+            if item is not None:
+                state = self._get_clipboard_offer_state()
+                state.accept_cluster(
+                    item.revision,
+                    "server",
+                    item.kind,
+                    item.source_sequence,
+                    session_id="cluster",
+                )
+                self._apply_clipboard_offer_route()
         logger.info(
             "Clipboard snapshot accepted (role=server formats=%s bytes=%d accepted=%s)",
             ",".join(entry.kind for entry in snapshot.entries),
@@ -1686,19 +1884,22 @@ class ConduitServer:
         )
 
     def _deliver_clipboard_to_server(self, item):
-        state = self._get_clipboard_offer_state()
-        state.accept_cluster(
-            item.revision,
-            "client",
-            item.kind,
-            item.source_sequence,
-            session_id="cluster",
-        )
-        self._apply_clipboard_offer_route()
-        if item.kind != "ordinary" or item.snapshot is None:
-            return True
-        payload = encode_clipboard_message(item.snapshot)
-        return self.clipboard.inject(payload)
+        with self._get_paste_route_lock():
+            state = self._get_clipboard_offer_state()
+            accepted = state.accept_cluster(
+                item.revision,
+                "client",
+                item.kind,
+                item.source_sequence,
+                session_id="cluster",
+            )
+            if not accepted:
+                return False
+            self._apply_clipboard_offer_route()
+            if item.kind != "ordinary" or item.snapshot is None:
+                return True
+            payload = encode_clipboard_message(item.snapshot)
+            return self.clipboard.inject(payload)
 
     def _deliver_clipboard_to_client(self, session_id, item):
         offer = {
@@ -1842,37 +2043,38 @@ class ConduitServer:
         return kind
 
     def on_local_clipboard_offer(self, kind, sequence):
-        self._local_clipboard_sequence = max(
-            sequence,
-            getattr(self, "_local_clipboard_sequence", 0),
-        )
-        if not hasattr(self, "session_registry"):
-            state = self._get_clipboard_offer_state()
-            if state.session_id is None:
-                return False
-            offer = state.observe_local(kind, sequence)
-            self._apply_clipboard_offer_route()
-            return self.control_network.send_message(offer.to_message())
-        if kind == "files":
-            item = self._get_clipboard_hub().accept_offer(
-                self.server_machine_id,
+        with self._get_paste_route_lock():
+            self._local_clipboard_sequence = max(
                 sequence,
-                kind,
+                getattr(self, "_local_clipboard_sequence", 0),
             )
-            if item is not None:
+            if not hasattr(self, "session_registry"):
                 state = self._get_clipboard_offer_state()
-                state.accept_cluster(
-                    item.revision,
-                    "server",
-                    kind,
-                    sequence,
-                    session_id="cluster",
-                )
+                if state.session_id is None:
+                    return False
+                offer = state.observe_local(kind, sequence)
                 self._apply_clipboard_offer_route()
-            return item is not None
-        else:
-            self._pending_local_ordinary_sequence = sequence
-            return True
+                return self.control_network.send_message(offer.to_message())
+            if kind == "files":
+                item = self._get_clipboard_hub().accept_offer(
+                    self.server_machine_id,
+                    sequence,
+                    kind,
+                )
+                if item is not None:
+                    state = self._get_clipboard_offer_state()
+                    state.accept_cluster(
+                        item.revision,
+                        "server",
+                        kind,
+                        sequence,
+                        session_id="cluster",
+                    )
+                    self._apply_clipboard_offer_route()
+                return item is not None
+            else:
+                self._pending_local_ordinary_sequence = sequence
+                return True
 
     def on_remote_clipboard_offer(self, data):
         if isinstance(data, dict) and data.get("kind") == "files":
@@ -1898,6 +2100,10 @@ class ConduitServer:
                 "files",
                 source_domain=session_id,
             )
+            if item is not None:
+                # File routing must be ready before another input event arrives;
+                # the hub's clipboard publication worker may still be busy.
+                self._deliver_clipboard_to_server(item)
             return item is not None
         state = self._get_clipboard_offer_state()
         accepted = state.accept_remote(data)
@@ -1925,7 +2131,7 @@ class ConduitServer:
     def on_file_manifest_request(self, data):
         router = getattr(self, "cluster_file_router", None)
         if router is None:
-            return self.file_paste_service.on_manifest_request(data)
+            return self.file_paste_service.queue_manifest_request(data)
         return self._handle_cluster_file_control(
             data.get("peer_identity"),
             data,
@@ -1991,7 +2197,7 @@ class ConduitServer:
 
     def _dispatch_local_file_control(self, message):
         handlers = {
-            "file_manifest_request": self.file_paste_service.on_manifest_request,
+            "file_manifest_request": self.file_paste_service.queue_manifest_request,
             "file_manifest_response": self.file_paste_service.on_manifest_response,
             "file_manifest_failed": self.file_paste_service.on_manifest_failed,
             "file_manifest_ack": self.file_paste_service.on_manifest_ack,
@@ -2016,6 +2222,7 @@ class ConduitServer:
             job = self.cluster_file_router.request_paste(
                 origin_id,
                 message.get("request_id"),
+                supported_hash_algorithms=message.get("supported_hash_algorithms"),
             )
             if job is not None:
                 return True

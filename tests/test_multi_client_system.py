@@ -390,6 +390,7 @@ class MultiClientTlsSystemTests(unittest.TestCase):
             topology,
             session_for_machine=self._ready_session_for_machine,
             input_effects=effects,
+            handoff_timeout=0.75,
             handoff_failed=on_failure,
         )
         self.control_server.register_callback(
@@ -460,6 +461,7 @@ class MultiClientTlsSystemTests(unittest.TestCase):
             topology,
             session_for_machine=self._ready_session_for_machine,
             input_effects=effects,
+            handoff_timeout=0.75,
             handoff_failed=on_failure,
         )
         first = next(

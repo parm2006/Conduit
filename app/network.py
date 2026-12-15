@@ -1,6 +1,7 @@
 """Deadline-bound TLS control and clipboard lanes."""
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -16,8 +17,10 @@ from app.ports import DEFAULT_BASE_PORT
 from app.listener_socket import configure_listener_socket
 from app.safe_errors import error_name, public_error_message
 from app.machine_identity import windows_machine_id
+from app.machine_network import local_mac_for_ip, mac_for_ipv4, normalize_mac
 from app.session import (
     AdmissionOutcome,
+    CLIENT_SLOT_COLORS,
     SessionAuthenticationError,
     SessionRegistry,
 )
@@ -154,7 +157,7 @@ def _write_message(conn, value):
 
 
 class NetworkNode:
-    def __init__(self, heartbeat_interval=2.0, heartbeat_timeout=6.0):
+    def __init__(self, heartbeat_interval=2.0, heartbeat_timeout=15.0):
         self.sock = None
         self.connected = False
         self.authenticated = False
@@ -172,6 +175,16 @@ class NetworkNode:
 
     def register_callback(self, event_type, callback):
         self.callbacks.setdefault(event_type, []).append(callback)
+
+    def unregister_callback(self, event_type, callback):
+        callbacks = self.callbacks.get(event_type)
+        if not callbacks:
+            return False
+        try:
+            callbacks.remove(callback)
+            return True
+        except ValueError:
+            return False
 
     def peer_certificate_fingerprint(self):
         with self._state_lock:
@@ -400,6 +413,8 @@ class NetworkServer:
         identity=None,
         handshake_timeout=3.0,
         auth_timeout=120.0,
+        windows_name=None,
+        machine_id=None,
     ):
         if role not in {"control", "data"}:
             raise ValueError("network server role must be control or data")
@@ -410,10 +425,12 @@ class NetworkServer:
         self.role = role
         self.coordinator = coordinator or SessionRegistry(password)
         self.identity = identity or load_identity()
+        self.windows_name = windows_name or socket.gethostname()
+        self.machine_id = machine_id or windows_machine_id()
         self.handshake_timeout = float(handshake_timeout)
         self.auth_timeout = float(auth_timeout)
         self.heartbeat_interval = 2.0
-        self.heartbeat_timeout = 6.0
+        self.heartbeat_timeout = 15.0
         self.server_sock = None
         self.accept_thread = None
         self._running = False
@@ -458,6 +475,16 @@ class NetworkServer:
 
     def register_callback(self, event_type, callback):
         self.callbacks.setdefault(event_type, []).append(callback)
+
+    def unregister_callback(self, event_type, callback):
+        callbacks = self.callbacks.get(event_type)
+        if not callbacks:
+            return False
+        try:
+            callbacks.remove(callback)
+            return True
+        except ValueError:
+            return False
 
     def _trigger_callbacks(self, event_type, data):
         for callback in tuple(self.callbacks.get(event_type, ())):
@@ -592,11 +619,16 @@ class NetworkServer:
                         address,
                         candidate_socket=secure,
                     )
+                    peer_mac = (
+                        mac_for_ipv4(address[0])
+                        or normalize_mac(request.get("mac_address"))
+                    )
                     offer = self.coordinator.authenticate_control(
                         request.get("password"),
                         peer_identity=request.get("peer_identity"),
                         windows_name=request.get("windows_name"),
                         peer_address=address[0],
+                        peer_mac=peer_mac,
                         lane=connection,
                     )
                     if offer.outcome is AdmissionOutcome.PENDING:
@@ -670,7 +702,18 @@ class NetworkServer:
                         "session_id": offer.session_id,
                         "data_token": offer.data_token,
                         "file_token": offer.file_token,
+                        "server_windows_name": self.windows_name,
+                        "server_machine_id": self.machine_id,
                     }
+                    try:
+                        local_ip = secure.getsockname()[0]
+                    except OSError:
+                        local_ip = None
+                    server_mac = local_mac_for_ip(local_ip)
+                    if server_mac is not None:
+                        response["server_mac_address"] = server_mac
+                    if getattr(offer, "slot", None) is not None:
+                        response["slot"] = offer.slot
                     if getattr(offer, "color", None) is not None:
                         response["color"] = offer.color
                     if getattr(offer, "label", None) is not None:
@@ -774,6 +817,7 @@ class NetworkClient(NetworkNode):
         approval_timeout=120.0,
         peer_identity=None,
         windows_name=None,
+        expected_mac=None,
     ):
         super().__init__()
         if role not in {"control", "data"}:
@@ -792,6 +836,7 @@ class NetworkClient(NetworkNode):
         self.approval_timeout = float(approval_timeout)
         self.peer_identity = peer_identity or windows_machine_id()
         self.windows_name = windows_name or socket.gethostname()
+        self.expected_mac = normalize_mac(expected_mac) if expected_mac else None
         self.host = None
         self.port = None
         self.session_info = None
@@ -834,23 +879,56 @@ class NetworkClient(NetworkNode):
                         raw = socket.create_connection((host, port), timeout=self.connect_timeout)
                         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         raw.settimeout(self.handshake_timeout)
+                        try:
+                            local_ip = raw.getsockname()[0]
+                            remote_ip = raw.getpeername()[0]
+                        except OSError:
+                            local_ip = None
+                            remote_ip = host
                         secure = _tls_client_context().wrap_socket(raw, server_hostname=host)
                         certificate = secure.getpeercert(binary_form=True)
                         if not certificate:
                             raise ssl.SSLError("server did not provide a certificate")
                         fingerprint = hashlib.sha256(certificate).hexdigest()
                         logger.info("[%s-lane] TLS wrap successful; peer fingerprint %s", self.role, fingerprint[:12])
+                        self._pending_trust = None
                         if self.role == "control":
-                            peer = self.trust_store.peer_id(host, port)
-                            pinned = self.trust_store.load(peer)
-                            if pinned is not None and pinned != fingerprint:
-                                raise PeerIdentityChanged("server identity changed; re-pair is required")
-                            if pinned is None:
+                            observed_mac = mac_for_ipv4(remote_ip or host) or self.expected_mac
+                            ip_peer = self.trust_store.peer_id(host, port)
+                            mac_peer = (
+                                self.trust_store.mac_peer_id(observed_mac, port)
+                                if observed_mac is not None
+                                else None
+                            )
+                            pinned_mac = (
+                                self.trust_store.load(mac_peer)
+                                if mac_peer is not None
+                                else None
+                            )
+                            pinned_ip = self.trust_store.load(ip_peer)
+                            if pinned_mac is not None:
+                                if not hmac.compare_digest(pinned_mac, fingerprint):
+                                    raise PeerIdentityChanged("server identity changed; re-pair is required")
+                                if pinned_ip != fingerprint:
+                                    pending = PendingPeerTrust(self.trust_store, ip_peer, fingerprint)
+                                    pending.approve()
+                                    self._pending_trust = pending
+                            elif pinned_ip is not None:
+                                if not hmac.compare_digest(pinned_ip, fingerprint):
+                                    raise PeerIdentityChanged("server identity changed; re-pair is required")
+                                if mac_peer is not None:
+                                    pending = PendingPeerTrust(self.trust_store, mac_peer, fingerprint)
+                                    pending.approve()
+                                    self._pending_trust = pending
+                            else:
                                 self._set_phase(ConnectionPhase.AWAITING_APPROVAL)
-                                pending = PendingPeerTrust(self.trust_store, peer, fingerprint)
+                                extra = (mac_peer,) if mac_peer is not None else ()
+                                pending = PendingPeerTrust(
+                                    self.trust_store, ip_peer, fingerprint, extra_peers=extra
+                                )
                                 if self.fingerprint_approval is None:
                                     raise PairingRequired("first connection requires pairing approval")
-                                if not self._request_pairing_approval(fingerprint, peer):
+                                if not self._request_pairing_approval(fingerprint, ip_peer):
                                     pending.decline()
                                     raise PairingDeclined("Pairing was declined.")
                                 pending.approve()
@@ -861,8 +939,13 @@ class NetworkClient(NetworkNode):
                                 "peer_identity": self.peer_identity,
                                 "windows_name": self.windows_name,
                             }
+                            client_mac = local_mac_for_ip(local_ip)
+                            if client_mac is not None:
+                                request["mac_address"] = client_mac
                         else:
-                            if not self.expected_fingerprint or fingerprint != self.expected_fingerprint:
+                            if not self.expected_fingerprint or not hmac.compare_digest(
+                                fingerprint, self.expected_fingerprint.lower()
+                            ):
                                 raise PeerIdentityChanged("secondary lane certificate does not match control")
                             request = {
                                 "type": "lane_auth",
@@ -921,8 +1004,49 @@ class NetworkClient(NetworkNode):
                     if not all(isinstance(response.get(key), str) for key in required):
                         raise NetworkProtocolError("control session offer is incomplete")
                     self.session_info = {key: response[key] for key in required}
+                    slot = response.get("slot")
+                    if type(slot) is int and 1 <= slot <= len(CLIENT_SLOT_COLORS):
+                        self.session_info["slot"] = slot
+                    elif response.get("color") in CLIENT_SLOT_COLORS:
+                        # Older servers send only the assigned slot color.
+                        self.session_info["slot"] = CLIENT_SLOT_COLORS.index(response["color"]) + 1
+                    server_ip = host
+                    try:
+                        server_ip = secure.getpeername()[0]
+                    except OSError:
+                        pass
+                    self.session_info["server_ip"] = server_ip
+                    self.session_info["server_fingerprint"] = fingerprint.lower()
+                    server_windows_name = response.get("server_windows_name")
+                    if isinstance(server_windows_name, str) and server_windows_name.strip():
+                        self.session_info["server_windows_name"] = server_windows_name.strip()
+                    server_machine_id = response.get("server_machine_id")
+                    if isinstance(server_machine_id, str) and server_machine_id.strip():
+                        self.session_info["server_machine_id"] = server_machine_id.strip()
+                    server_mac = (
+                        mac_for_ipv4(server_ip)
+                        or normalize_mac(response.get("server_mac_address"))
+                        or self.expected_mac
+                    )
+                    if server_mac is not None:
+                        self.session_info["server_mac_address"] = server_mac
+
                     if self._pending_trust is not None:
+                        if server_mac is not None:
+                            self._pending_trust.add_extra_peer(
+                                self.trust_store.mac_peer_id(server_mac, port)
+                            )
                         self._pending_trust.authenticated()
+                    elif server_mac is not None:
+                        mac_peer = self.trust_store.mac_peer_id(server_mac, port)
+                        existing_mac_fp = self.trust_store.load(mac_peer)
+                        if existing_mac_fp is None:
+                            pending = PendingPeerTrust(self.trust_store, mac_peer, fingerprint)
+                            pending.approve()
+                            pending.authenticated()
+                            self._pending_trust = pending
+                        elif not hmac.compare_digest(existing_mac_fp, fingerprint):
+                            raise PeerIdentityChanged("server identity changed; re-pair is required")
                     self._set_phase(ConnectionPhase.BINDING_LANES)
                 else:
                     self._set_phase(ConnectionPhase.CONNECTED)
@@ -943,10 +1067,9 @@ class NetworkClient(NetworkNode):
                 report(True, None)
             except Exception as raw_error:
                 logger.error(
-                    "[%s-lane] Failed during phase %s: %s (%s)",
+                    "[%s-lane] Failed during phase %s (%s)",
                     self.role, getattr(self, 'phase', 'UNKNOWN'),
-                    type(raw_error).__name__, raw_error,
-                    exc_info=True,
+                    error_name(raw_error),
                 )
                 error = _actionable_connection_error(raw_error, self.role)
                 self.last_error = error

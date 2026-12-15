@@ -89,3 +89,38 @@ class CtrlEdgeTests(unittest.TestCase):
         server.input_router.authorize_browser_edge.assert_called_once_with(
             'server', 'screen', 'right', 0.5, topology_version=7, gesture_id='gesture')
         server.input_router.handle_edge.assert_not_called()
+
+    def test_already_claimed_browser_drag_suppresses_kvm_without_reclaiming(self):
+        server = ConduitServer.__new__(ConduitServer)
+        server.routing_suspended = False
+        server.input_router = Mock(topology=SimpleNamespace(version=7))
+        server.browser_handoff_coordinator = Mock()
+        server.browser_handoff_coordinator.desktop.has_connections = True
+        server.browser_handoff_coordinator.move_tracker.has_active_move.return_value = True
+        server.browser_handoff_coordinator.move_tracker.has_unclaimed_active_move.return_value = False
+
+        self.assertTrue(server.on_browser_edge_hit('right', 0.5, REGION))
+        server.browser_handoff_coordinator.claim_edge.assert_not_called()
+
+        client = ConduitClient.__new__(ConduitClient)
+        client.is_active = True
+        client.active_topology_config = {'version': 7}
+        client.browser_handoff_coordinator = server.browser_handoff_coordinator
+        client.control_network = Mock()
+
+        self.assertTrue(client.on_client_browser_edge_hit('right', 0.5, REGION))
+        server.browser_handoff_coordinator.claim_edge.assert_not_called()
+        client.control_network.send_message.assert_not_called()
+
+    def test_server_browser_drag_keeps_suppressing_even_if_edge_authorization_fails(self):
+        server = ConduitServer.__new__(ConduitServer)
+        server.routing_suspended = False
+        server.input_router = Mock(topology=SimpleNamespace(version=7))
+        server.input_router.authorize_browser_edge.return_value = False
+        server.browser_handoff_coordinator = Mock()
+        server.browser_handoff_coordinator.desktop.has_connections = True
+        server.browser_handoff_coordinator.move_tracker.has_active_move.return_value = True
+        server.browser_handoff_coordinator.move_tracker.has_unclaimed_active_move.return_value = True
+        server.browser_handoff_coordinator.claim_edge.return_value = 'gesture'
+
+        self.assertTrue(server.on_browser_edge_hit('right', 0.5, REGION))

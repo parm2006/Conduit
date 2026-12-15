@@ -18,6 +18,7 @@ handoffs/
 
 # Local development, logs, and agent planning artifacts
 docs/
+!docs/chrome-handoff.md
 features.md
 plan.md
 .worktrees/

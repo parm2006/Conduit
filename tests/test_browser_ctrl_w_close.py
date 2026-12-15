@@ -158,6 +158,79 @@ class TestBrowserCtrlWClose(unittest.TestCase):
         result = client.on_client_browser_edge_hit("left", 0.5, region)
         self.assertFalse(result)
 
+    def test_close_source_window_discards_move_session(self):
+        desktop = Mock()
+        desktop.has_connections = True
+        desktop.close_window.return_value = True
+        tracker = MoveTracker()
+        rect = PhysicalRect(100, 100, 500, 400)
+        tracker.observe(
+            0x000A, hwnd=12345, process_id=999, process_created=1000,
+            bounds=rect, timestamp=1.0, left_button_down=True, browser_move=True,
+        )
+        tracker.observe(
+            0x800B, hwnd=12345, process_id=999, process_created=1000,
+            bounds=PhysicalRect(110, 100, 510, 400), timestamp=1.1,
+            left_button_down=True, close_requested=True,
+        )
+        token = tracker.claim_active_move(now=1.2, browser_only=True)
+        self.assertTrue(tracker.has_active_move())
+
+        coordinator = BrowserHandoffCoordinator(
+            desktop=desktop,
+            move_tracker=tracker,
+            move_diagnostics=tracker.diagnostic_snapshot,
+            to_physical=lambda w: None,
+            send_candidate=lambda c: True,
+        )
+        task = CorrelationTask(
+            gesture_id="gesture-close",
+            token=token,
+            source_display_id="display1",
+            source_side="left",
+            topology_version=1,
+            expires_at=10.0,
+            close_source=True,
+        )
+        task.matched = SimpleNamespace(
+            browser_instance_id="inst1", window_id=42, bridge_epoch="epoch1",
+        )
+        coordinator._close_source_window(task)
+        self.assertFalse(tracker.has_active_move())
+        self.assertEqual(tracker.diagnostic_snapshot()["active_sessions"], 0)
+
+    def test_move_tracker_prunes_dead_windows_and_supersedes_old_moves(self):
+        alive = {101: True}
+        tracker = MoveTracker(is_window_alive=lambda hwnd: alive.get(hwnd, False))
+        tracker.observe(
+            0x000A, hwnd=101, process_id=1, process_created=10,
+            bounds=PhysicalRect(0, 0, 500, 400), timestamp=1.0,
+            left_button_down=True, browser_move=True,
+        )
+        tracker.observe(
+            0x800B, hwnd=101, process_id=1, process_created=10,
+            bounds=PhysicalRect(20, 0, 520, 400), timestamp=1.1,
+            left_button_down=True,
+        )
+        self.assertTrue(tracker.has_unclaimed_active_move(browser_only=True))
+        alive[101] = False
+        self.assertFalse(tracker.has_active_move())
+        self.assertEqual(tracker.diagnostic_snapshot()["active_sessions"], 0)
+
+        alive[202] = True
+        alive[303] = True
+        tracker.observe(
+            0x000A, hwnd=202, process_id=2, process_created=20,
+            bounds=PhysicalRect(0, 0, 500, 400), timestamp=2.0,
+            left_button_down=True, browser_move=True,
+        )
+        tracker.observe(
+            0x000A, hwnd=303, process_id=3, process_created=30,
+            bounds=PhysicalRect(0, 0, 500, 400), timestamp=2.5,
+            left_button_down=True, browser_move=True,
+        )
+        self.assertEqual(tracker.diagnostic_snapshot()["active_sessions"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

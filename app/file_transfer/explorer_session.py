@@ -11,6 +11,7 @@ from .status import TransferPhase
 
 
 logger = logging.getLogger(__name__)
+EXPLORER_OPERATION_DIALOG_CLASS = "OperationStatusWindow"
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,8 @@ class WindowSnapshot:
     owner_hwnd: int | None
     root_owner_hwnd: int | None
     visible: bool
+    class_name: str = ""
+    title: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,8 @@ class ExplorerPasteSession:
         self.popup_hwnd = None
         self._popup_identity = None
         self._popup_visible = False
+        self._popup_title = ""
+        self._last_raised_title = None
         self._popup_closed_at = None
         self._correlation_failed = False
         self._positive_evidence = False
@@ -130,9 +135,17 @@ class ExplorerPasteSession:
     def popup_visible(self):
         return self._popup_visible
 
+    @staticmethod
+    def _is_progress_title(title):
+        return isinstance(title, str) and "%" in title
+
     @property
     def decision_pending(self):
-        return self.popup_hwnd is not None and self._popup_visible
+        return (
+            self.popup_hwnd is not None
+            and self._popup_visible
+            and not self._is_progress_title(self._popup_title)
+        )
 
     @property
     def inferred_cancelled(self):
@@ -151,8 +164,16 @@ class ExplorerPasteSession:
             if self.popup_hwnd is not None:
                 current = self.adapter.window_snapshot(self.popup_hwnd)
                 if current is not None and self._matches_popup(current) and current.visible:
+                    previous_title = self._popup_title
+                    self._popup_title = current.title
                     self._popup_visible = True
                     self._popup_closed_at = None
+                    if (
+                        current.title != previous_title
+                        and not self._is_progress_title(current.title)
+                        and current.title != self._last_raised_title
+                    ):
+                        self._raise_popup_if_needed(current.title, on_discovery=False)
                 else:
                     self._popup_visible = False
                     if self._popup_closed_at is None:
@@ -184,17 +205,19 @@ class ExplorerPasteSession:
         for window in self.adapter.list_windows():
             if window.hwnd in self.windows_before or not window.visible:
                 continue
-            if self._is_destination_owned(window):
+            if self._is_paste_popup(window):
                 candidates.append(window)
         if len(candidates) == 1:
             popup = candidates[0]
             self.popup_hwnd = popup.hwnd
             self._popup_identity = popup
+            self._popup_title = popup.title
             self._popup_visible = True
             logger.info(
                 "Explorer paste popup correlated (job=%s, correlated=true)",
                 self.job_id,
             )
+            self._raise_popup_if_needed(popup.title, on_discovery=True)
         elif len(candidates) > 1:
             self._correlation_failed = True
             logger.info(
@@ -212,13 +235,50 @@ class ExplorerPasteSession:
             )
         )
 
+    def _is_paste_popup(self, window):
+        return (
+            self._is_destination_owned(window)
+            or (
+                window.process_id == self.destination.process_id
+                and window.hwnd != self.destination.hwnd
+                and window.class_name == EXPLORER_OPERATION_DIALOG_CLASS
+            )
+        )
+
     def _matches_popup(self, window):
         return (
             self._popup_identity is not None
             and window.hwnd == self._popup_identity.hwnd
             and window.process_id == self._popup_identity.process_id
-            and self._is_destination_owned(window)
+            and self._is_paste_popup(window)
         )
+
+    def _raise_popup_if_needed(self, title, *, on_discovery):
+        bring_to_front = getattr(self.adapter, "bring_to_front", None)
+        if not callable(bring_to_front) or self.popup_hwnd is None:
+            return False
+        foreground = None
+        foreground_getter = getattr(self.adapter, "foreground_window", None)
+        if callable(foreground_getter):
+            try:
+                foreground = foreground_getter()
+            except Exception:
+                foreground = None
+        if foreground == self.popup_hwnd:
+            return False
+        if (
+            not on_discovery
+            and self.destination is not None
+            and foreground == self.destination.hwnd
+        ):
+            return False
+        try:
+            result = bring_to_front(self.popup_hwnd)
+        except Exception:
+            self._last_raised_title = title
+            return False
+        self._last_raised_title = title
+        return result is not False
 
     def record_stream_open(self):
         self._positive_evidence = True
@@ -351,13 +411,56 @@ class WindowsExplorerAdapter:
         _thread_id, process_id = win32process.GetWindowThreadProcessId(hwnd)
         owner = win32gui.GetWindow(hwnd, win32con.GW_OWNER) or None
         root_owner = win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER) or None
+        try:
+            class_name = win32gui.GetClassName(hwnd) or ""
+        except Exception:
+            class_name = ""
+        try:
+            title = win32gui.GetWindowText(hwnd) or ""
+        except Exception:
+            title = ""
         return WindowSnapshot(
             int(hwnd),
             int(process_id),
             int(owner) if owner else None,
             int(root_owner) if root_owner else None,
             bool(win32gui.IsWindowVisible(hwnd)),
+            class_name=class_name,
+            title=title,
         )
+
+    def foreground_window(self):
+        import win32gui
+
+        try:
+            hwnd = win32gui.GetForegroundWindow()
+            return int(hwnd) if hwnd else None
+        except Exception:
+            return None
+
+    def bring_to_front(self, hwnd):
+        import win32con
+        import win32gui
+
+        if not hwnd or not win32gui.IsWindow(hwnd):
+            return False
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+        try:
+            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+            win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+        except Exception:
+            pass
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return True
 
     def close_window(self, hwnd):
         import win32con

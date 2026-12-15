@@ -16,11 +16,30 @@ export async function openDestinationWindow(chrome, request, { browser, allowFil
     return { status: "failed", opened_count: 0, total_count: request.entries.length, outcomes };
   }
 
-  let window;
-  try {
-    window = await chrome.windows.create({ url: "about:blank" });
-  } catch {
-    return { status: "failed", opened_count: 0, total_count: request.entries.length, outcomes: [{ reason: "window_create_failed" }] };
+  let window = null;
+  if (typeof chrome.windows.getAll === "function") {
+    try {
+      const existing = await chrome.windows.getAll({ populate: true });
+      if (
+        Array.isArray(existing)
+        && existing.length === 1
+        && existing[0]?.incognito !== true
+        && existing[0]?.type === "normal"
+        && Array.isArray(existing[0].tabs)
+        && existing[0].tabs.length === 1
+        && (existing[0].tabs[0]?.url || existing[0].tabs[0]?.pendingUrl) === "about:blank"
+        && existing[0].tabs[0]?.pinned !== true
+      ) {
+        window = existing[0];
+      }
+    } catch { /* fall back to creating a fresh window */ }
+  }
+  if (!window) {
+    try {
+      window = await chrome.windows.create({ url: "about:blank" });
+    } catch {
+      return { status: "failed", opened_count: 0, total_count: request.entries.length, outcomes: [{ reason: "window_create_failed" }] };
+    }
   }
   if (window.incognito === true) {
     return { status: "failed", opened_count: 0, total_count: request.entries.length, outcomes: [{ reason: "privacy_mismatch" }] };

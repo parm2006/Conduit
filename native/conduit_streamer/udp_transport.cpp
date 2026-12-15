@@ -1,4 +1,20 @@
 #include "udp_transport.h"
+#include "video_cursor_policy.h"
+#include "latency_trace.h"
+
+namespace {
+void PaceBurst(uint64_t start_us, uint16_t sent_frags, uint16_t total_fragments) {
+    if (total_fragments <= 8 || sent_frags >= total_fragments || (sent_frags % 4) != 0) {
+        return;
+    }
+    const uint64_t raw_span = static_cast<uint64_t>(total_fragments) * 50ULL;
+    const uint64_t target_span_us = raw_span < 8000ULL ? raw_span : 8000ULL;
+    const uint64_t target_us = start_us + (static_cast<uint64_t>(sent_frags) * target_span_us) / total_fragments;
+    while (conduit::QpcNowUs() < target_us) {
+        SwitchToThread();
+    }
+}
+} // namespace
 
 // ----------------------------------------------------------------------------
 // UdpSender
@@ -77,6 +93,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
     const uint16_t total_fragments = static_cast<uint16_t>((total_size + chunk_size - 1) / chunk_size);
 
     std::vector<uint8_t> buffer(sizeof(PacketHeader) + chunk_size + STREAMER_GCM_TAG_LEN);
+    const uint64_t send_start_us = (total_fragments > 8) ? conduit::QpcNowUs() : 0;
 
     for (uint16_t frag = 0; frag < total_fragments; ++frag) {
         const size_t offset = frag * chunk_size;
@@ -86,6 +103,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
         header.magic = STREAMER_PACKET_MAGIC;
         header.version = STREAMER_PROTOCOL_VERSION;
         header.flags = 0;
+        header.flags |= conduit::CursorPolicyFlags(packet.cursor_in_frame);
         if (packet.is_keyframe) header.flags |= STREAMER_FLAG_KEYFRAME;
         if (frag == 0) header.flags |= STREAMER_FLAG_START_OF_FRAME;
         if (frag == total_fragments - 1) header.flags |= STREAMER_FLAG_END_OF_FRAME;
@@ -126,6 +144,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
         if (sent <= 0) {
             return false;
         }
+        PaceBurst(send_start_us, static_cast<uint16_t>(frag + 1), total_fragments);
     }
 
     return true;
@@ -138,8 +157,6 @@ UdpReceiver::UdpReceiver()
     : m_socket(INVALID_SOCKET)
     , m_listen_port(0)
     , m_running(false)
-    , m_max_sequence(0)
-    , m_replay_window(0)
 {
 }
 
@@ -155,14 +172,14 @@ void UdpReceiver::Cleanup() {
     }
     m_crypto.Cleanup();
     m_assembler.Reset();
-    m_max_sequence = 0;
-    m_replay_window = 0;
+    m_replay.Reset();
 }
 
 bool UdpReceiver::Initialize(int listen_port, const uint8_t* key, size_t key_len,
                              FrameReadyCallback on_frame, KeyframeNeededCallback on_keyframe_needed) {
     Stop();
     Cleanup();
+    m_packets = 0; m_authenticated = 0; m_auth_rejected = 0; m_replay_rejected = 0;
     if (listen_port <= 0 || !key || key_len != 32) {
         return false;
     }
@@ -176,8 +193,7 @@ bool UdpReceiver::Initialize(int listen_port, const uint8_t* key, size_t key_len
 
     m_assembler.Initialize(std::move(on_frame), std::move(on_keyframe_needed));
     m_listen_port = listen_port;
-    m_max_sequence = 0;
-    m_replay_window = 0;
+    m_replay.Reset();
 
     m_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (m_socket == INVALID_SOCKET) {
@@ -238,6 +254,7 @@ void UdpReceiver::ReceiveLoop() {
         if (bytes <= 0 || !m_running) {
             break;
         }
+        ++m_packets;
 
         if (bytes < static_cast<int>(sizeof(PacketHeader) + STREAMER_GCM_TAG_LEN)) {
             continue; // Too small to be valid packet
@@ -269,29 +286,26 @@ void UdpReceiver::ReceiveLoop() {
                               auth_tag, STREAMER_GCM_TAG_LEN,
                               plaintext_buffer.data())) {
             // Authentication failed - corrupted or unauthorized packet, discard
+            ++m_auth_rejected;
             continue;
         }
+        ++m_authenticated;
 
-        // Replay protection: 64-packet sliding window bitmask
-        if (header.sequence_number > m_max_sequence) {
-            uint32_t diff = header.sequence_number - m_max_sequence;
-            if (diff < 64) {
-                m_replay_window <<= diff;
-            } else {
-                m_replay_window = 0;
-            }
-            m_replay_window |= 1ULL;
-            m_max_sequence = header.sequence_number;
-        } else {
-            uint32_t diff = m_max_sequence - header.sequence_number;
-            if (diff >= 64 || (m_replay_window & (1ULL << diff)) != 0) {
-                // Duplicate or replayed packet - discard
-                continue;
-            }
-            m_replay_window |= (1ULL << diff);
+        // Replay protection: 256-packet sliding window bitmask
+        if (!m_replay.Accept(header.sequence_number)) {
+            ++m_replay_rejected;
+            continue;
         }
 
         // Ingest validated fragment into reassembler
         m_assembler.IngestFragment(header, plaintext_buffer.data(), header.payload_len);
     }
+}
+
+std::string UdpReceiver::GetStats() const {
+    return "udp_packets=" + std::to_string(m_packets.load()) +
+        " authenticated=" + std::to_string(m_authenticated.load()) +
+        " auth_rejected=" + std::to_string(m_auth_rejected.load()) +
+        " replay_rejected=" + std::to_string(m_replay_rejected.load()) + "\n" +
+        m_assembler.GetStats();
 }

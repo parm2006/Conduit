@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: August 29, 2026
+Last updated: November 22, 2026
 
 ## Scope
 
@@ -29,7 +29,7 @@ Conduit communicates directly between participating machines over the local netw
 
 ## Local storage and retention
 
-Conduit stores application state under `%LOCALAPPDATA%\Conduit`, including preferences, identity and trust data, and transfer-related state. Preferences can include recent server addresses, ports, machine layout, and display information. Private identity keys are protected with Windows Data Protection API (DPAPI) for the current Windows user.
+Conduit stores application state under `%LOCALAPPDATA%\Conduit`, including preferences, identity and trust data, and transfer-related state. Preferences can include the most recent server address and port, machine layout, and display information. Private identity keys are protected with Windows Data Protection API (DPAPI) for the current Windows user.
 
 Conduit keeps local state until it is replaced or deleted. Uninstalling the application may leave this per-user data in place. After closing Conduit, you may delete `%LOCALAPPDATA%\Conduit` to remove it, but doing so also removes saved preferences, trust relationships, identity material, and any remaining transfer state.
 
@@ -40,6 +40,8 @@ Operational logs or screenshots may contain network addresses, machine names, lo
 ## Third-party services
 
 The Conduit application does not need a project-operated cloud service. Downloading Conduit or interacting with its source, issues, and releases through GitHub is governed by GitHub's own privacy practices.
+
+Starting with version 7.3.2-beta.1, installed copies automatically check GitHub for updates at launch. You can also check manually in the Updates tab. These requests expose your public IP address and a User-Agent containing the Conduit version to GitHub; installer downloads also contact GitHub's download infrastructure. Update requests do not include clipboard contents, input events, transferred files, passwords, trusted-peer information, or machine layout. Downloads and protected installer staging remain on the computer; protected staging is scheduled for removal at the next Windows reboot.
 
 ## Changes and contact
 

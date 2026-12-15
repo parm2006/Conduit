@@ -57,6 +57,38 @@ class RemoteVideoTests(unittest.TestCase):
             receiver._run()
         receiver._stop_native.assert_called_once_with()
 
+    def test_repeat_frame_requires_matching_digest_and_cursor_mode(self):
+        from app.display_topology import NativeRect
+        from unittest.mock import patch
+        video = self.module()
+        sent = []
+        lane = SimpleNamespace(authenticated=True, send_message=sent.append)
+        display = SimpleNamespace(enabled=True, rect=NativeRect(0, 0, 64, 48))
+        client = SimpleNamespace(is_active=True, data_network=lane,
+            display_group=SimpleNamespace(display=lambda _: display),
+            active_topology_config=dict(destination_display_id='d', handoff_id='h', topology_version=1))
+        producer = video.ClientVideoCapture(client)
+        request = dict(request_id='1', display_id='d', handoff_id='h', topology_version=1,
+                       max_width=64, max_height=48, previous_digest=None, client_cursor=False)
+        image = Image.new('RGB', (64, 48))
+        with patch('app.windows_capture.capture_monitor', return_value=(image, (.5, .5))) as capture:
+            producer._produce(request, lane, 0)
+            capture.assert_called_with(display.rect, draw_cursor=False)
+            self.assertIn('jpeg', sent[0])
+            request.update(previous_digest=sent[0]['digest'], request_id='2')
+            producer._produce(request, lane, 0)
+            self.assertEqual(sent[1]['repeat'], sent[0]['digest'])
+            self.assertNotIn('jpeg', sent[1])
+            request.update(client_cursor=True, request_id='3')
+            image.putpixel((1, 2), (255, 255, 255))
+            producer._produce(request, lane, 0)
+            capture.assert_called_with(display.rect, draw_cursor=True)
+            self.assertIn('jpeg', sent[2])
+            self.assertNotEqual(sent[2]['digest'], sent[0]['digest'])
+            producer.cancel()
+            producer._produce(request, lane, 0)
+            self.assertEqual(len(sent), 3)
+
     def test_monitor_handoff_during_capture_serves_newest_request(self):
         video = self.module()
         from app.display_topology import NativeRect
