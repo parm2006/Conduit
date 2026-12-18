@@ -451,6 +451,37 @@ class NativeStreamIntegrationTests(unittest.TestCase):
             self.assertEqual(args["error"], "stream target must match authenticated server")
             sender_cls.assert_not_called()
 
+    def test_stream_start_advertises_viewport_and_fec_and_client_applies_live_bitrate(self):
+        from app.client import ConduitClient
+
+        receiver = ServerVideoReceiver(self.mock_server, (1620, 1080), viewport_hwnd=self.test_hwnd, stream_port=54918)
+        try:
+            deadline = time.monotonic() + 1.0
+            stream_start_msgs = []
+            while time.monotonic() < deadline:
+                stream_start_msgs = [m for m in self.server_sent_messages if m.get("type") == "stream_start"]
+                if stream_start_msgs:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(stream_start_msgs), 1)
+            msg = stream_start_msgs[0]
+            self.assertEqual(msg["max_width"], 1620)
+            self.assertEqual(msg["max_height"], 1080)
+            self.assertTrue(msg["fec"])
+        finally:
+            receiver.stop()
+
+        client = ConduitClient.__new__(ConduitClient)
+        client.is_active = True
+        client.control_network = SimpleNamespace(authenticated=True, send_message=Mock())
+        client._native_sender = Mock()
+        client._native_sender.set_bitrate.return_value = True
+        client._native_stream_id = "s-1"
+        self.assertTrue(client.on_stream_bitrate({"stream_id": "s-1", "bitrate_kbps": 6500}))
+        client._native_sender.set_bitrate.assert_called_once_with(6500)
+        self.assertFalse(client.on_stream_bitrate({"stream_id": "wrong", "bitrate_kbps": 6500}))
+        self.assertFalse(client.on_stream_bitrate({"stream_id": "s-1", "bitrate_kbps": 10}))
+
 
 if __name__ == "__main__":
     unittest.main()

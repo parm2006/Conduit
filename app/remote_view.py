@@ -25,6 +25,8 @@ class RemoteView:
         self._returning = False
         self._pointer_style = None
         self._photo = None
+        self._status_badge = None
+        self._reconnecting = False
         self.map_window = WindowsMapOverlay()
         overlay = gui.overlay
         overlay.attributes('-alpha', 1.0)
@@ -80,6 +82,13 @@ class RemoteView:
             self._timer = None
         self.receiver.stop()
         self.map_window.close()
+        badge = getattr(self, '_status_badge', None)
+        if badge is not None:
+            try:
+                badge.destroy()
+            except Exception:
+                pass
+            self._status_badge = None
         if hasattr(self, 'native_surface'):
             self.native_surface.destroy()
         self.canvas.destroy()
@@ -128,9 +137,43 @@ class RemoteView:
             if native_surface is not None:
                 if visible:
                     native_surface.lift(self.canvas)
+                    badge = getattr(self, '_status_badge', None)
+                    if badge is not None:
+                        badge.lift()
                 else:
                     native_surface.lower(self.canvas)
             self._native_visible = visible
+
+    def _set_reconnecting(self, reconnecting):
+        if reconnecting == getattr(self, '_reconnecting', False):
+            return
+        self._reconnecting = reconnecting
+        overlay = getattr(getattr(self, 'gui', None), 'overlay', None)
+        if reconnecting:
+            if overlay is not None and getattr(self, '_status_badge', None) is None:
+                try:
+                    badge = tk.Label(
+                        overlay,
+                        text='Reconnecting video...',
+                        bg='#1f2937',
+                        fg='#f9fafb',
+                        font=('Segoe UI', 9),
+                        padx=10,
+                        pady=4,
+                        borderwidth=0,
+                    )
+                    badge.place(relx=0.5, y=14, anchor='n')
+                    self._status_badge = badge
+                except Exception:
+                    pass
+        else:
+            badge = getattr(self, '_status_badge', None)
+            if badge is not None:
+                try:
+                    badge.destroy()
+                except Exception:
+                    pass
+                self._status_badge = None
 
     def _update(self):
         import win32gui
@@ -139,11 +182,11 @@ class RemoteView:
         state = None if router is None else router.state
         remote = state if isinstance(state, RemoteClient) else None
         if remote is not None:
-            if self.receiver.stalled():
-                self._restore_local()
-                return
             if self._returning:
                 return
+            # Never kick the user back to Server view on transient video stalls.
+            # Keep the last presented frame visible and input forwarding active.
+            self._set_reconnecting(bool(self.receiver.stalled()))
             if remote != self._shown_selection:
                 self._show_native(False)
                 self._shown_selection = remote
@@ -175,6 +218,7 @@ class RemoteView:
         else:
             self._returning = False
             self._shown_selection = None
+            self._set_reconnecting(False)
             self._show_native(False)
             self._set_pointer(False)
             if self.gui.overlay_active:

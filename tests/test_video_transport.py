@@ -48,6 +48,9 @@ class NativeVideoTransportTests(unittest.TestCase):
     def test_modified_cursor_header_is_authenticated_then_keyframe_recovers(self):
         self.probe('tamper_header')
 
+    def test_fec_recovers_dropped_encrypted_fragment(self):
+        self.probe('fec_loss')
+
 
 if __name__ == '__main__':
     unittest.main()

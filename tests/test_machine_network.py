@@ -1,3 +1,4 @@
+import ipaddress
 import socket
 import unittest
 
@@ -102,16 +103,18 @@ class SavedMachineIpResolutionTests(unittest.TestCase):
             return "B8:9A:2A:12:AD:9F" if candidate == "192.168.86.44" else None
 
         record = {"mac": "B8:9A:2A:12:AD:9F", "port": 28903}
-        with patch(
-            "app.machine_network._local_ipv4_adapters",
-            return_value=[("192.168.86.208", "255.255.255.0", "00:11:22:33:44:55")],
-        ):
-            ip, method = resolve_saved_machine_ip(
-                record,
-                arp_lookup=lambda mac: ["192.168.4.40", "192.168.86.44"],
-                mac_lookup=fake_mac,
-                discover=lambda *a, **kw: None,
-            )
+        ip, method = resolve_saved_machine_ip(
+            record,
+            arp_lookup=lambda mac: ["192.168.4.40", "192.168.86.44"],
+            mac_lookup=fake_mac,
+            discover=lambda *a, **kw: None,
+            local_adapters=lambda: [{
+                "ip": "192.168.86.208",
+                "mask": "255.255.255.0",
+                "mac": "00:11:22:33:44:55",
+                "network": ipaddress.IPv4Network("192.168.86.0/24"),
+            }],
+        )
         self.assertEqual((ip, method), ("192.168.86.44", "arp"))
         self.assertEqual(checked, ["192.168.86.44"])
 

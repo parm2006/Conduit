@@ -12,8 +12,12 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <map>
+#include <mutex>
+#include <cmath>
 #include <utility>
 #include <stdexcept>
 #include <iterator>
@@ -157,15 +161,29 @@ struct StreamerSenderState {
     H264Encoder encoder;
     UdpSender udp;
     std::thread worker_thread;
+    std::thread send_thread;
+    std::mutex send_mutex;
+    std::condition_variable send_cv;
+    std::deque<EncodedPacket> send_queue;
+    std::atomic<bool> send_running{false};
     std::atomic<bool> running;
     std::atomic<bool> force_keyframe;
     std::atomic<uint64_t> frame_count;
+    std::atomic<int> max_width{0};
+    std::atomic<int> max_height{0};
+    std::atomic<int> pending_bitrate_kbps{0};
+    std::atomic<bool> fec_enabled{false};
+    std::atomic<uint32_t> target_width{0};
+    std::atomic<uint32_t> target_height{0};
+    std::mutex meta_mutex;
+    std::string encoder_name = "uninitialized";
     int display_index;
     int bitrate_kbps;
     int fps;
     bool stage1_sender = false;
     conduit::StageStats capture_time, encode_time, send_time;
     std::atomic<uint64_t> send_failures{0};
+    std::atomic<uint64_t> send_drops{0};
     std::atomic<uint64_t> encoder_errors{0};
     std::atomic<uint32_t> last_encoder_error{0};
     uint64_t last_encoder_warning_us = 0;
@@ -188,6 +206,70 @@ struct StreamerSenderState {
         }
     }
 };
+
+static void ComputeTargetSize(uint32_t src_w, uint32_t src_h, int max_w, int max_h,
+                              uint32_t* out_w, uint32_t* out_h) {
+    uint32_t w = src_w;
+    uint32_t h = src_h;
+    if (max_w > 0 && max_h > 0 && (src_w > static_cast<uint32_t>(max_w) || src_h > static_cast<uint32_t>(max_h))) {
+        const double scale = (std::min)(
+            static_cast<double>(max_w) / static_cast<double>(src_w),
+            static_cast<double>(max_h) / static_cast<double>(src_h));
+        w = static_cast<uint32_t>(std::lround(static_cast<double>(src_w) * scale));
+        h = static_cast<uint32_t>(std::lround(static_cast<double>(src_h) * scale));
+    }
+    w = (std::max)(64u, w & ~1u);
+    h = (std::max)(64u, h & ~1u);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+static void StreamerSendWorker(StreamerSenderState* state) {
+    constexpr size_t kMaxSendQueueDepth = 4;
+    (void)kMaxSendQueueDepth;
+    while (true) {
+        EncodedPacket packet;
+        {
+            std::unique_lock<std::mutex> lock(state->send_mutex);
+            state->send_cv.wait(lock, [state] {
+                return !state->send_running.load() || !state->send_queue.empty();
+            });
+            if (state->send_queue.empty()) {
+                if (!state->send_running.load()) break;
+                continue;
+            }
+            packet = std::move(state->send_queue.front());
+            state->send_queue.pop_front();
+        }
+        const uint64_t send_at = conduit::QpcNowUs();
+        if (!state->udp.SendFrame(packet)) {
+            ++state->send_failures;
+            if (state->stage1_sender) state->force_keyframe = true;
+        }
+        state->send_time.Add(conduit::QpcNowUs() - send_at);
+    }
+}
+
+static void EnqueueSendPacket(StreamerSenderState* state, EncodedPacket&& packet) {
+    constexpr size_t kMaxSendQueueDepth = 4;
+    bool overflowed = false;
+    {
+        std::lock_guard<std::mutex> lock(state->send_mutex);
+        if (packet.is_keyframe && !state->send_queue.empty()) {
+            state->send_drops += state->send_queue.size();
+            state->send_queue.clear();
+        } else if (state->send_queue.size() >= kMaxSendQueueDepth) {
+            state->send_drops += state->send_queue.size();
+            state->send_queue.clear();
+            overflowed = true;
+        }
+        state->send_queue.push_back(std::move(packet));
+    }
+    if (overflowed) {
+        state->force_keyframe = true;
+    }
+    state->send_cv.notify_one();
+}
 
 static void StreamerSenderLoop(StreamerSenderState* state) {
     const HRESULT com_hr = state->stage1_sender ? CoInitializeEx(nullptr, COINIT_MULTITHREADED) : S_FALSE;
@@ -213,9 +295,16 @@ static void StreamerSenderLoop(StreamerSenderState* state) {
         return;
     }
 
+    uint32_t target_w = 0, target_h = 0;
+    ComputeTargetSize(state->capture.GetWidth(), state->capture.GetHeight(),
+                      state->max_width.load(), state->max_height.load(),
+                      &target_w, &target_h);
+    state->target_width = target_w;
+    state->target_height = target_h;
+
     if (!state->encoder.Initialize(state->capture.GetDevice(),
                                   state->capture.GetWidth(), state->capture.GetHeight(),
-                                  state->capture.GetWidth(), state->capture.GetHeight(),
+                                  target_w, target_h,
                                   state->fps, state->bitrate_kbps)) {
         state->Notify(STREAMER_EVENT_ERROR, "H264Encoder initialize failed");
         state->capture.Cleanup();
@@ -223,8 +312,34 @@ static void StreamerSenderLoop(StreamerSenderState* state) {
         state->running = false;
         return;
     }
+    {
+        std::lock_guard<std::mutex> lock(state->meta_mutex);
+        state->encoder_name = state->encoder.GetEncoderName();
+    }
 
-    state->Notify(STREAMER_EVENT_STARTED, "Sender started");
+    state->udp.SetFecEnabled(state->fec_enabled.load());
+    {
+        std::lock_guard<std::mutex> lock(state->send_mutex);
+        state->send_queue.clear();
+    }
+    state->send_running = true;
+    try {
+        state->send_thread = std::thread(StreamerSendWorker, state);
+    } catch (...) {
+        state->send_running = false;
+        state->Notify(STREAMER_EVENT_ERROR, "Sender UDP thread start failed");
+        state->encoder.Cleanup();
+        state->capture.Cleanup();
+        MFShutdown();
+        state->running = false;
+        return;
+    }
+
+    char started_msg[192];
+    snprintf(started_msg, sizeof(started_msg), "Sender started (%s %ux%u fec=%d)",
+             state->encoder.GetEncoderName().c_str(), target_w, target_h,
+             state->fec_enabled.load() ? 1 : 0);
+    state->Notify(STREAMER_EVENT_STARTED, started_msg);
 
     const auto frame_interval = std::chrono::microseconds(1000000 / state->fps);
     conduit::SendScheduler scheduler(static_cast<uint32_t>(state->fps));
@@ -235,6 +350,11 @@ static void StreamerSenderLoop(StreamerSenderState* state) {
 
     while (state->running) {
         auto start_time = std::chrono::steady_clock::now();
+        const int new_bitrate = state->pending_bitrate_kbps.exchange(0);
+        if (new_bitrate > 0) {
+            state->bitrate_kbps = (std::max)(500, (std::min)(new_bitrate, 40000));
+            state->encoder.SetBitrate(static_cast<uint32_t>(state->bitrate_kbps));
+        }
         if (state->force_keyframe.exchange(false)) {
             state->encoder.RequestKeyframe();
             scheduler.MarkDirty();
@@ -277,16 +397,11 @@ static void StreamerSenderLoop(StreamerSenderState* state) {
                 }
             }
             if (output && !packets.empty()) {
-                const uint64_t send_at = conduit::QpcNowUs();
                 for (auto& packet : packets) {
                     // IDs describe emitted access units, not calls that produced no output.
                     if (state->stage1_sender) packet.frame_id = frame_id++;
-                    if (!state->udp.SendFrame(packet)) {
-                        ++state->send_failures;
-                        if (state->stage1_sender) state->force_keyframe = true;
-                    }
+                    EnqueueSendPacket(state, std::move(packet));
                 }
-                state->send_time.Add(conduit::QpcNowUs() - send_at);
                 state->frame_count.fetch_add(1);
                 scheduler.OnEncoded(enc_at);
             } else if (state->stage1_sender) {
@@ -301,6 +416,11 @@ static void StreamerSenderLoop(StreamerSenderState* state) {
         }
     }
 
+    state->send_running = false;
+    state->send_cv.notify_all();
+    if (state->send_thread.joinable()) {
+        state->send_thread.join();
+    }
     state->encoder.Cleanup();
     state->capture.Cleanup();
     state->udp.Cleanup();
@@ -319,6 +439,29 @@ STREAMER_API int streamer_sender_set_cursor(StreamerSenderHandle handle, int ena
     return 0;
 }
 
+STREAMER_API int streamer_sender_set_target_size(StreamerSenderHandle handle, int max_width, int max_height) {
+    auto* state = static_cast<StreamerSenderState*>(handle);
+    if (!state || state->running) return -1;
+    if (max_width < 0 || max_height < 0 || max_width > 8192 || max_height > 8192) return -1;
+    state->max_width = max_width;
+    state->max_height = max_height;
+    return 0;
+}
+
+STREAMER_API int streamer_sender_set_bitrate(StreamerSenderHandle handle, int bitrate_kbps) {
+    auto* state = static_cast<StreamerSenderState*>(handle);
+    if (!state || bitrate_kbps < 500 || bitrate_kbps > 40000) return -1;
+    state->pending_bitrate_kbps = bitrate_kbps;
+    return 0;
+}
+
+STREAMER_API int streamer_sender_set_fec(StreamerSenderHandle handle, int enabled) {
+    auto* state = static_cast<StreamerSenderState*>(handle);
+    if (!state || state->running) return -1;
+    state->fec_enabled = (enabled != 0);
+    return 0;
+}
+
 STREAMER_API int streamer_sender_start(StreamerSenderHandle handle, int display_index, const char* target_ip, int target_port, const unsigned char* session_key, int key_len, int bitrate_kbps, int fps) {
     if (!handle || !target_ip || target_port <= 0 || !session_key || key_len != 32) return -1;
     auto* state = static_cast<StreamerSenderState*>(handle);
@@ -328,8 +471,12 @@ STREAMER_API int streamer_sender_start(StreamerSenderHandle handle, int display_
     state->stage1_sender = Stage1Enabled(L"sender");
     state->display_index = display_index;
     state->bitrate_kbps = (bitrate_kbps > 0) ? (std::min)(bitrate_kbps, 40000) : 10000;
+    state->pending_bitrate_kbps = 0;
     state->fps = (fps > 0) ? (std::min)(fps, 60) : 60;
     state->force_keyframe = true;
+    state->send_drops = 0;
+    state->send_failures = 0;
+    state->udp.SetFecEnabled(state->fec_enabled.load());
 
     if (!state->udp.Initialize(target_ip, target_port, session_key, key_len)) {
         return -2;
@@ -495,7 +642,12 @@ static bool StartReceiverPipeline(StreamerReceiverState* state) {
     cb.request_keyframe = [state] { state->need_keyframe = true; };
     cb.first_frame = [state] { state->first_frame_rendered = true; state->Notify(STREAMER_EVENT_FIRST_FRAME, "Stage1 first frame presented"); };
     cb.fatal = [state](const char* message) { state->Notify(STREAMER_EVENT_ERROR, message); };
-    state->pipeline = std::make_unique<conduit::ReceivePipeline>(conduit::PipelineConfig{}, std::move(cb));
+    conduit::PipelineConfig cfg;
+    cfg.skip_missing_frames = true;
+    cfg.reorder_window_us = 12000;
+    cfg.max_reorder_frames = 2;
+    cfg.max_present_gap_us = 16000;
+    state->pipeline = std::make_unique<conduit::ReceivePipeline>(cfg, std::move(cb));
     return state->pipeline->Start();
 }
 
@@ -617,6 +769,21 @@ STREAMER_API int streamer_receiver_get_cursor_in_frame(StreamerReceiverHandle ha
     return static_cast<StreamerReceiverState*>(handle)->cursor_in_frame.load();
 }
 
+STREAMER_API int streamer_receiver_get_metrics(StreamerReceiverHandle handle, uint64_t* out_presented, uint64_t* out_gaps, uint64_t* out_fec_frames, uint64_t* out_evicted) {
+    if (!handle) return -1;
+    auto* state = static_cast<StreamerReceiverState*>(handle);
+    const auto asm_stats = state->udp.GetAssemblerStats();
+    uint64_t gaps = 0;
+    if (state->pipeline) {
+        gaps = state->pipeline->queue_stats().gaps;
+    }
+    if (out_presented) *out_presented = state->frame_count.load();
+    if (out_gaps) *out_gaps = gaps;
+    if (out_fec_frames) *out_fec_frames = asm_stats.fec_recovered_frames;
+    if (out_evicted) *out_evicted = asm_stats.evicted_incomplete;
+    return 0;
+}
+
 STREAMER_API int streamer_receiver_stop(StreamerReceiverHandle handle) {
     if (!handle) return -1;
     auto* state = static_cast<StreamerReceiverState*>(handle);
@@ -644,7 +811,18 @@ STREAMER_API void streamer_receiver_destroy(StreamerReceiverHandle handle) {
 STREAMER_API int streamer_sender_get_stats(StreamerSenderHandle handle, char* buffer, int size) {
     if (!handle) return 0;
     auto* state = static_cast<StreamerSenderState*>(handle);
+    std::string enc_name;
+    {
+        std::lock_guard<std::mutex> lock(state->meta_mutex);
+        enc_name = state->encoder_name;
+    }
     std::string report = state->stage1_sender ? "sender mode=stage1\n" : "sender mode=baseline\n";
+    char meta[256];
+    std::snprintf(meta, sizeof meta, "encoder=%s target=%ux%u bitrate=%d fec=%d send_drops=%llu\n",
+                  enc_name.c_str(), state->target_width.load(), state->target_height.load(),
+                  state->bitrate_kbps, state->fec_enabled.load() ? 1 : 0,
+                  static_cast<unsigned long long>(state->send_drops.load()));
+    report += meta;
     report += state->capture_time.Format("acquire call (includes waiting)");
     report += state->encode_time.Format("encode call");
     report += state->send_time.Format("send call");

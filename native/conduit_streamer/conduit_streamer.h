@@ -35,6 +35,9 @@ typedef void (*StreamerEventCallback)(int event_code, const char* message, void*
 // Sender (Client) API
 STREAMER_API StreamerSenderHandle streamer_sender_create(StreamerEventCallback cb, void* user_data);
 STREAMER_API int streamer_sender_set_cursor(StreamerSenderHandle handle, int enabled);
+STREAMER_API int streamer_sender_set_target_size(StreamerSenderHandle handle, int max_width, int max_height);
+STREAMER_API int streamer_sender_set_bitrate(StreamerSenderHandle handle, int bitrate_kbps);
+STREAMER_API int streamer_sender_set_fec(StreamerSenderHandle handle, int enabled);
 STREAMER_API int streamer_sender_start(StreamerSenderHandle handle, int display_index, const char* target_ip, int target_port, const unsigned char* session_key, int key_len, int bitrate_kbps, int fps);
 STREAMER_API int streamer_sender_request_keyframe(StreamerSenderHandle handle);
 STREAMER_API int streamer_sender_stop(StreamerSenderHandle handle);
@@ -47,6 +50,7 @@ STREAMER_API int streamer_receiver_resize(StreamerReceiverHandle handle, int wid
 STREAMER_API uint64_t streamer_receiver_get_frame_count(StreamerReceiverHandle handle);
 // Last successfully presented image: -1 unknown, 0 separate, 1 image-owned/hidden.
 STREAMER_API int streamer_receiver_get_cursor_in_frame(StreamerReceiverHandle handle);
+STREAMER_API int streamer_receiver_get_metrics(StreamerReceiverHandle handle, uint64_t* out_presented, uint64_t* out_gaps, uint64_t* out_fec_frames, uint64_t* out_evicted);
 STREAMER_API int streamer_receiver_stop(StreamerReceiverHandle handle);
 STREAMER_API void streamer_receiver_destroy(StreamerReceiverHandle handle);
 

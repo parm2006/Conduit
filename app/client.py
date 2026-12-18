@@ -131,9 +131,11 @@ class ConduitClient:
         self.video_capture = ClientVideoCapture(self)
         self.control_network.register_callback('remote_video_request', self.video_capture.request)
         self._native_sender = None
+        self._native_stream_id = None
         self.control_network.register_callback('stream_start', self.on_stream_start)
         self.control_network.register_callback('stream_stop', self.on_stream_stop)
         self.control_network.register_callback('stream_keyframe_request', self.on_stream_keyframe_request)
+        self.control_network.register_callback('stream_bitrate', self.on_stream_bitrate)
         self.clipboard_offer_state = ClipboardOfferState("client")
         self.control_connected = False
         self.data_connected = False
@@ -1338,6 +1340,7 @@ class ConduitClient:
             except Exception:
                 pass
             self._native_sender = None
+        self._native_stream_id = None
 
     def _get_display_index(self, display_id):
         group = getattr(self, 'display_group', None)
@@ -1429,6 +1432,16 @@ class ConduitClient:
             if client_cursor and not sender.enable_client_cursor():
                 sender.destroy()
                 raise RuntimeError("Client cursor requires the updated streamer")
+            max_width = data.get('max_width')
+            max_height = data.get('max_height')
+            if (type(max_width) is int and type(max_height) is int
+                    and 0 < max_width <= 8192 and 0 < max_height <= 8192):
+                if hasattr(sender, 'set_target_size'):
+                    sender.set_target_size(max_width, max_height)
+            fec_requested = data.get('fec') is True
+            fec_active = False
+            if fec_requested and hasattr(sender, 'set_fec'):
+                fec_active = bool(sender.set_fec(True))
             started = sender.start(
                 display_index=display_index,
                 target_ip=server_ip,
@@ -1442,15 +1455,17 @@ class ConduitClient:
                 raise RuntimeError("Native sender start returned False")
 
             self._native_sender = sender
+            self._native_stream_id = stream_id
             self.control_network.send_message({
                 'type': 'stream_started',
                 'session_id': session_id,
                 'stream_id': stream_id,
                 'success': True,
                 'client_cursor': client_cursor,
+                'fec': fec_active,
             })
-            logger.info("Native streaming sender started on display %d -> %s:%d",
-                        display_index, server_ip, udp_port)
+            logger.info("Native streaming sender started on display %d -> %s:%d (fec=%s)",
+                        display_index, server_ip, udp_port, fec_active)
         except Exception as exc:
             logger.warning("Failed to start native streaming sender (%s)", error_name(exc))
             self.control_network.send_message({
@@ -1472,3 +1487,20 @@ class ConduitClient:
                 sender.request_keyframe()
             except Exception as exc:
                 logger.debug("Failed to request keyframe on native sender: %s", exc)
+
+    def on_stream_bitrate(self, data):
+        if not getattr(self, 'is_active', False) or not getattr(self.control_network, 'authenticated', False):
+            return False
+        sender = getattr(self, '_native_sender', None)
+        if sender is None:
+            return False
+        stream_id = data.get('stream_id')
+        active_id = getattr(self, '_native_stream_id', None)
+        if stream_id is not None and active_id is not None and stream_id != active_id:
+            return False
+        bitrate_kbps = data.get('bitrate_kbps')
+        if isinstance(bitrate_kbps, bool) or type(bitrate_kbps) is not int or not (500 <= bitrate_kbps <= 100000):
+            return False
+        if hasattr(sender, 'set_bitrate'):
+            return bool(sender.set_bitrate(bitrate_kbps))
+        return False

@@ -1,5 +1,6 @@
 // Adapted from the user-supplied Claude Stage 1 implementation. Network ingress
 // is bounded; initialization, decode, presentation and teardown share one worker.
+// Supports reorder buffering and skip-missing-frame playback (no NACK stalls).
 #pragma once
 #include "latency_trace.h"
 #include <objbase.h>
@@ -7,8 +8,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -26,12 +27,22 @@ struct EncodedFrame {
     uint64_t complete_us = 0;
     int cursor_in_frame = -1;
 };
+
+struct FrameIdLess {
+    bool operator()(uint32_t a, uint32_t b) const {
+        return static_cast<int32_t>(a - b) < 0;
+    }
+};
+
 struct PipelineConfig {
     size_t max_queue_depth = 8;
     size_t max_queue_bytes = 16 * 1024 * 1024;
     uint64_t max_queue_age_us = 250000;
     uint64_t keyframe_request_interval_us = 250000;
-    uint64_t max_present_gap_us = 33000;
+    uint64_t max_present_gap_us = 16000;
+    uint64_t reorder_window_us = 12000;
+    size_t max_reorder_frames = 2;
+    bool skip_missing_frames = true;
     // Zero disables this heuristic: NeedMoreInput is normal decoder backpressure.
     uint32_t max_no_output_inputs = 0;
 };
@@ -42,7 +53,7 @@ public:
         uint64_t pushed = 0, delivered = 0;
         uint64_t dropped_stale = 0, dropped_awaiting_key = 0, dropped_overflow = 0;
         uint64_t dropped_superseded = 0, dropped_age = 0, dropped_loss = 0, dropped_stop = 0;
-        uint64_t gaps = 0, keyframe_requests = 0;
+        uint64_t gaps = 0, skipped_missing = 0, reordered = 0, keyframe_requests = 0;
     };
     explicit FrameQueue(PipelineConfig cfg = {}) : cfg_(cfg) {
         if (!cfg.max_queue_depth || !cfg.max_queue_bytes || !cfg.keyframe_request_interval_us)
@@ -51,7 +62,10 @@ public:
     void Reset() {
         std::lock_guard<std::mutex> lock(m_);
         q_.clear(); bytes_ = 0; awaiting_key_ = true;
-        have_last_ = false; last_id_ = 0; last_req_valid_ = false; last_req_ = 0;
+        have_last_ = false; last_id_ = 0;
+        have_released_ = false; last_released_id_ = 0;
+        gap_wait_since_us_ = 0;
+        last_req_valid_ = false; last_req_ = 0;
         stats_ = Stats{};
     }
     void DiscardStopped() {
@@ -71,46 +85,164 @@ public:
         }
         if (f.keyframe) {
             have_last_ = true; last_id_ = f.frame_id;
-            Flush(stats_.dropped_superseded);
-            awaiting_key_ = false; bytes_ = f.data.size();
-            q_.push_back(std::move(f)); return false;
-        }
-        bool gap = false;
-        if (have_last_) {
-            const uint32_t delta = f.frame_id - last_id_;
-            if (!delta || delta > 0x7fffffffU) { ++stats_.dropped_stale; return false; }
-            gap = delta != 1;
-        }
-        if (gap) {
-            ++stats_.gaps;
-            if (!awaiting_key_) {
-                ++stats_.dropped_loss;
-                awaiting_key_ = true;
-                return WantKey(now_us);
+            if (cfg_.skip_missing_frames) {
+                // Supersede only frames strictly older than this keyframe.
+                auto it = q_.begin();
+                while (it != q_.end() && static_cast<int32_t>(it->first - f.frame_id) <= 0) {
+                    bytes_ -= it->second.data.size();
+                    ++stats_.dropped_superseded;
+                    it = q_.erase(it);
+                }
+                // Keep strict keyframe behavior: flush newer P-frames too so IDR starts clean.
+                Flush(stats_.dropped_superseded);
+                have_released_ = true;
+                last_released_id_ = f.frame_id - 1;
+                gap_wait_since_us_ = 0;
+            } else {
+                Flush(stats_.dropped_superseded);
             }
+            awaiting_key_ = false;
+            bytes_ += f.data.size();
+            q_.emplace(f.frame_id, std::move(f));
+            return false;
         }
-        if (awaiting_key_) { ++stats_.dropped_awaiting_key; return WantKey(now_us); }
-        if (!q_.empty() && TooOld(q_.front(), now_us)) {
+
+        if (!cfg_.skip_missing_frames) {
+            bool gap = false;
+            if (have_last_) {
+                const uint32_t delta = f.frame_id - last_id_;
+                if (!delta || delta > 0x7fffffffU) { ++stats_.dropped_stale; return false; }
+                gap = delta != 1;
+            }
+            if (gap) {
+                ++stats_.gaps;
+                if (!awaiting_key_) {
+                    ++stats_.dropped_loss;
+                    awaiting_key_ = true;
+                    return WantKey(now_us);
+                }
+            }
+            if (awaiting_key_) { ++stats_.dropped_awaiting_key; return WantKey(now_us); }
+            if (!q_.empty() && TooOld(q_.begin()->second, now_us)) {
+                Flush(stats_.dropped_age); ++stats_.dropped_age;
+                awaiting_key_ = true; return WantKey(now_us);
+            }
+            if (q_.size() >= cfg_.max_queue_depth || f.data.size() > cfg_.max_queue_bytes - bytes_) {
+                Flush(stats_.dropped_overflow); ++stats_.dropped_overflow;
+                awaiting_key_ = true; return WantKey(now_us);
+            }
+            have_last_ = true; last_id_ = f.frame_id;
+            bytes_ += f.data.size();
+            q_.emplace(f.frame_id, std::move(f));
+            return false;
+        }
+
+        // Reorder + skip-missing-frame mode (no NACK stalls).
+        if (awaiting_key_) {
+            ++stats_.dropped_awaiting_key;
+            return WantKey(now_us);
+        }
+        if (have_released_ && static_cast<int32_t>(f.frame_id - last_released_id_) <= 0) {
+            ++stats_.dropped_stale;
+            return false;
+        }
+        if (q_.count(f.frame_id)) {
+            ++stats_.dropped_stale;
+            return false;
+        }
+        if (!q_.empty() && TooOld(q_.begin()->second, now_us)) {
             Flush(stats_.dropped_age); ++stats_.dropped_age;
-            awaiting_key_ = true; return WantKey(now_us);
+            awaiting_key_ = true;
+            return WantKey(now_us);
         }
         if (q_.size() >= cfg_.max_queue_depth || f.data.size() > cfg_.max_queue_bytes - bytes_) {
-            Flush(stats_.dropped_overflow); ++stats_.dropped_overflow;
-            awaiting_key_ = true; return WantKey(now_us);
+            // Drop oldest buffered frames to stay low-latency instead of stalling on a missing frame.
+            while (!q_.empty() && (q_.size() >= cfg_.max_queue_depth ||
+                                   f.data.size() > cfg_.max_queue_bytes - bytes_)) {
+                auto oldest = q_.begin();
+                bytes_ -= oldest->second.data.size();
+                ++stats_.dropped_overflow;
+                q_.erase(oldest);
+            }
+            gap_wait_since_us_ = 0;
         }
-        have_last_ = true; last_id_ = f.frame_id;
-        bytes_ += f.data.size(); q_.push_back(std::move(f)); return false;
+        if (have_last_ && static_cast<int32_t>(f.frame_id - last_id_) < 0) {
+            ++stats_.reordered;
+        } else {
+            have_last_ = true;
+            last_id_ = f.frame_id;
+        }
+        bytes_ += f.data.size();
+        q_.emplace(f.frame_id, std::move(f));
+        if (have_released_) {
+            const uint32_t head_id = q_.begin()->first;
+            if (head_id != last_released_id_ + 1) {
+                if (!gap_wait_since_us_) gap_wait_since_us_ = now_us;
+            } else {
+                gap_wait_since_us_ = 0;
+            }
+        }
+        return false;
     }
-    bool TryPop(EncodedFrame* out, uint64_t now_us = QpcNowUs()) {
+
+    bool TryPop(EncodedFrame* out, uint64_t now_us = QpcNowUs(), bool* out_request_keyframe = nullptr) {
+        if (out_request_keyframe) *out_request_keyframe = false;
         std::lock_guard<std::mutex> lock(m_);
         if (!out || q_.empty()) return false;
+        auto head = q_.begin();
         // Recheck when consuming: an idle queue can age without another Push.
-        if (TooOld(q_.front(), now_us)) {
-            Flush(stats_.dropped_age); awaiting_key_ = true; return false;
+        if (TooOld(head->second, now_us)) {
+            Flush(stats_.dropped_age); awaiting_key_ = true;
+            if (out_request_keyframe) *out_request_keyframe = WantKey(now_us);
+            return false;
         }
-        bytes_ -= q_.front().data.size();
-        *out = std::move(q_.front()); q_.pop_front(); ++stats_.delivered; return true;
+        if (cfg_.skip_missing_frames && have_released_ && !head->second.keyframe) {
+            const uint32_t expected = last_released_id_ + 1;
+            if (head->first != expected) {
+                if (!gap_wait_since_us_) gap_wait_since_us_ = now_us;
+                const uint64_t waited = (now_us >= gap_wait_since_us_) ? (now_us - gap_wait_since_us_) : 0;
+                const bool timed_out = cfg_.reorder_window_us == 0 || waited >= cfg_.reorder_window_us;
+                const bool queue_full = q_.size() >= cfg_.max_reorder_frames;
+                if (!timed_out && !queue_full) {
+                    return false;
+                }
+                const uint32_t missing = head->first - expected;
+                ++stats_.gaps;
+                stats_.skipped_missing += missing;
+                if (out_request_keyframe) *out_request_keyframe = WantKey(now_us);
+            }
+        }
+        bytes_ -= head->second.data.size();
+        *out = std::move(head->second);
+        q_.erase(head);
+        have_released_ = true;
+        last_released_id_ = out->frame_id;
+        gap_wait_since_us_ = 0;
+        if (!q_.empty() && cfg_.skip_missing_frames && !q_.begin()->second.keyframe &&
+            q_.begin()->first != last_released_id_ + 1) {
+            gap_wait_since_us_ = now_us;
+        }
+        ++stats_.delivered;
+        return true;
     }
+
+    bool HasReadyFrame(uint64_t now_us) const {
+        std::lock_guard<std::mutex> lock(m_);
+        return HasReadyLocked(now_us);
+    }
+
+    uint32_t WaitHintMs(uint64_t now_us) const {
+        std::lock_guard<std::mutex> lock(m_);
+        if (q_.empty()) return 25;
+        if (HasReadyLocked(now_us)) return 0;
+        if (!gap_wait_since_us_ || cfg_.reorder_window_us == 0) return 2;
+        const uint64_t waited = (now_us >= gap_wait_since_us_) ? (now_us - gap_wait_since_us_) : 0;
+        if (waited >= cfg_.reorder_window_us) return 0;
+        const uint64_t remain_us = cfg_.reorder_window_us - waited;
+        const uint32_t remain_ms = static_cast<uint32_t>((remain_us + 999ULL) / 1000ULL);
+        return remain_ms < 1 ? 1 : (remain_ms > 25 ? 25 : remain_ms);
+    }
+
     bool ReportDecodeFailure(uint64_t now_us) {
         std::lock_guard<std::mutex> lock(m_);
         Flush(stats_.dropped_loss); awaiting_key_ = true; return WantKey(now_us);
@@ -124,20 +256,31 @@ public:
     bool AwaitingKeyframe() const { std::lock_guard<std::mutex> lock(m_); return awaiting_key_; }
     Stats GetStats() const { std::lock_guard<std::mutex> lock(m_); return stats_; }
 private:
+    bool HasReadyLocked(uint64_t now_us) const {
+        if (q_.empty()) return false;
+        if (!cfg_.skip_missing_frames || !have_released_) return true;
+        const auto head = q_.begin();
+        if (head->second.keyframe) return true;
+        if (head->first == last_released_id_ + 1) return true;
+        if (q_.size() >= cfg_.max_reorder_frames || cfg_.reorder_window_us == 0) return true;
+        if (!gap_wait_since_us_) return false;
+        return now_us >= gap_wait_since_us_ + cfg_.reorder_window_us;
+    }
     bool TooOld(const EncodedFrame& f, uint64_t now) const {
         return now > f.complete_us && now - f.complete_us > cfg_.max_queue_age_us;
     }
-    void Flush(uint64_t& counter) { counter += q_.size(); q_.clear(); bytes_ = 0; }
+    void Flush(uint64_t& counter) { counter += q_.size(); q_.clear(); bytes_ = 0; gap_wait_since_us_ = 0; }
     bool WantKey(uint64_t now) {
         if (last_req_valid_ && now >= last_req_ && now - last_req_ < cfg_.keyframe_request_interval_us) return false;
         last_req_ = now; last_req_valid_ = true; ++stats_.keyframe_requests; return true;
     }
     PipelineConfig cfg_;
     mutable std::mutex m_;
-    std::deque<EncodedFrame> q_;
+    std::map<uint32_t, EncodedFrame, FrameIdLess> q_;
     size_t bytes_ = 0;
-    bool awaiting_key_ = true, have_last_ = false, last_req_valid_ = false;
-    uint32_t last_id_ = 0;
+    bool awaiting_key_ = true, have_last_ = false, have_released_ = false, last_req_valid_ = false;
+    uint32_t last_id_ = 0, last_released_id_ = 0;
+    uint64_t gap_wait_since_us_ = 0;
     uint64_t last_req_ = 0;
     Stats stats_;
 };
@@ -217,12 +360,14 @@ public:
         s += metrics_.complete_to_present.Format("complete->present return");
         s += metrics_.first_rx_to_present.Format("first_rx->present return");
         const auto q = queue_.GetStats();
-        char b[512];
-        std::snprintf(b, sizeof b, "presented=%llu skipped_present=%llu pushed=%llu gaps=%llu drop_overflow=%llu "
+        char b[640];
+        std::snprintf(b, sizeof b, "presented=%llu skipped_present=%llu pushed=%llu gaps=%llu "
+                      "skipped_missing=%llu reordered=%llu drop_overflow=%llu "
                       "drop_loss=%llu drop_age=%llu drop_await_key=%llu superseded=%llu stale=%llu "
                       "kf_requests=%llu depth=%zu bytes=%zu\n",
                       (unsigned long long)presented_.load(), (unsigned long long)skipped_present_.load(),
                       (unsigned long long)q.pushed, (unsigned long long)q.gaps,
+                      (unsigned long long)q.skipped_missing, (unsigned long long)q.reordered,
                       (unsigned long long)q.dropped_overflow, (unsigned long long)q.dropped_loss,
                       (unsigned long long)q.dropped_age, (unsigned long long)q.dropped_awaiting_key,
                       (unsigned long long)q.dropped_superseded, (unsigned long long)q.dropped_stale,
@@ -271,19 +416,22 @@ private:
         uint64_t last_present_us = 0;
         DecodedFrame last_presented; // retain decoder surface until its replacement is presented
         while (running_.load()) {
-            {
+            const uint32_t wait_ms = queue_.WaitHintMs(QpcNowUs());
+            if (wait_ms > 0) {
                 std::unique_lock<std::mutex> lock(cv_m_);
-                cv_.wait_for(lock, std::chrono::milliseconds(25),
-                             [this] { return !running_.load() || queue_.Size() > 0; });
+                cv_.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                             [this] { return !running_.load() || queue_.HasReadyFrame(QpcNowUs()); });
             }
             if (!running_.load()) break;
             if (cb_.tick) cb_.tick();
             EncodedFrame f;
+            bool req_kf = false;
             const uint64_t t_pop = QpcNowUs();
-            if (!queue_.TryPop(&f, t_pop)) {
-                if (queue_.PollRerequest(t_pop)) RequestKeyframe();
+            if (!queue_.TryPop(&f, t_pop, &req_kf)) {
+                if (req_kf || queue_.PollRerequest(t_pop)) RequestKeyframe();
                 continue;
             }
+            if (req_kf) RequestKeyframe();
             metrics_.queue_wait.Add(t_pop >= f.complete_us ? t_pop - f.complete_us : 0);
             DecodedFrame d;
             DecodeStatus status = cb_.decode ? cb_.decode(f, &d) : DecodeStatus::Failed;
@@ -300,7 +448,7 @@ private:
                 continue;
             }
             no_output = 0;
-            if (queue_.Size() > 0 && last_present_us && t_dec - last_present_us < cfg_.max_present_gap_us) {
+            if (queue_.HasReadyFrame(t_dec) && last_present_us && t_dec - last_present_us < cfg_.max_present_gap_us) {
                 ++skipped_present_; continue;
             }
             const bool ok = cb_.present ? cb_.present(d) : true;

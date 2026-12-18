@@ -15,10 +15,13 @@
 // Optional authenticated metadata. Old peers omit both bits (unknown).
 #define STREAMER_FLAG_CURSOR_KNOWN   0x08
 #define STREAMER_FLAG_CURSOR_IN_FRAME 0x10
+// Striped XOR FEC parity packet (backward-compatible capability negotiated on stream_start).
+#define STREAMER_FLAG_FEC_PARITY     0x20
 
-#define STREAMER_MAX_PAYLOAD_SIZE 1280 // Keeps datagram comfortably below 1500 byte MTU
-#define STREAMER_GCM_IV_LEN       12
-#define STREAMER_GCM_TAG_LEN      16
+#define STREAMER_MAX_PAYLOAD_SIZE     1280 // Keeps datagram comfortably below 1500 byte MTU
+#define STREAMER_MAX_FEC_PAYLOAD_SIZE (STREAMER_MAX_PAYLOAD_SIZE + 2) // 2-byte XOR length prefix
+#define STREAMER_GCM_IV_LEN           12
+#define STREAMER_GCM_TAG_LEN          16
 
 struct PacketHeader {
     uint16_t magic;           // STREAMER_PACKET_MAGIC (0x4353)

@@ -190,14 +190,52 @@ static void Tamper(bool header) {
                      : "tamper_ciphertext: modified ciphertext rejected; recovery passed");
 }
 
+static void FecLoss() {
+    Transport transport;
+    transport.sender.SetFecEnabled(true);
+    const auto frame = LargeIdrFrame(1, 8);
+    Check(transport.sender.SendFrame(frame), "FEC sender failed");
+    const size_t data_count = 8;
+    const size_t parity_count = 2; // 25% of 8
+    const size_t total = data_count + parity_count;
+    Datagrams datagrams;
+    for (size_t index = 0; index < total; ++index) {
+        fd_set readable;
+        FD_ZERO(&readable); FD_SET(transport.proxy.handle, &readable);
+        timeval timeout = {1, 0};
+        Check(select(0, &readable, nullptr, nullptr, &timeout) == 1, "FEC capture timed out");
+        Datagram datagram(2048);
+        const int size = recv(transport.proxy.handle, reinterpret_cast<char*>(datagram.data()),
+                              static_cast<int>(datagram.size()), 0);
+        Check(size > static_cast<int>(sizeof(PacketHeader) + STREAMER_GCM_TAG_LEN), "invalid FEC datagram");
+        datagram.resize(static_cast<size_t>(size));
+        datagrams.push_back(std::move(datagram));
+    }
+    // Drop fragment 0 (stripe 0) and fragment 3 (stripe 1) before forwarding.
+    Datagrams kept;
+    for (size_t i = 0; i < datagrams.size(); ++i) {
+        if (i == 0 || i == 3) continue;
+        kept.push_back(std::move(datagrams[i]));
+    }
+    transport.ForwardReversed(kept);
+    Check(transport.observed.WaitFor(1, 2000), "FEC did not recover dropped fragments");
+    transport.observed.Expect(1, frame);
+    const auto stats = transport.receiver.GetStats();
+    Check(stats.find("fec_recovered_frags=2") != std::string::npos &&
+          stats.find("fec_recovered_frames=1") != std::string::npos,
+          "FEC stats missing expected recovery counts");
+    std::puts("fec_loss: encrypted 2-fragment loss recovered with zero retransmissions");
+}
+
 int main(int argc, char** argv) {
     try {
         WSADATA data = {};
         Check(WSAStartup(MAKEWORD(2, 2), &data) == 0, "WSAStartup failed");
-        Check(argc == 2, "expected roundtrip, tamper_ciphertext, or tamper_header");
+        Check(argc == 2, "expected roundtrip, tamper_ciphertext, tamper_header, or fec_loss");
         if (std::strcmp(argv[1], "roundtrip") == 0) Roundtrip();
         else if (std::strcmp(argv[1], "tamper_ciphertext") == 0) Tamper(false);
         else if (std::strcmp(argv[1], "tamper_header") == 0) Tamper(true);
+        else if (std::strcmp(argv[1], "fec_loss") == 0) FecLoss();
         else throw std::runtime_error("unknown probe mode");
         WSACleanup();
         return 0;

@@ -37,8 +37,12 @@ FRAME_INTERVAL = 1 / 20
 # control to the local display. Keep the original hard watchdog deadline.
 KEYFRAME_RETRY_AFTER = 0.45
 KEYFRAME_RETRY_INTERVAL = 0.55
-NATIVE_FALLBACK_TIMEOUT = 2.5
-FIRST_NATIVE_FRAME_TIMEOUT = 2.0
+STREAM_START_ACK_TIMEOUT = 3.0
+NATIVE_FALLBACK_TIMEOUT = 4.0
+FIRST_NATIVE_FRAME_TIMEOUT = 3.5
+ABR_INTERVAL = 0.5
+MIN_BITRATE_KBPS = 2500
+INITIAL_BITRATE_CAP_KBPS = 8000
 NATIVE_RETRY_DELAY = 8.0
 NATIVE_RETRY_BACKOFF = 20.0
 MAX_CONSECUTIVE_JPEG_TIMEOUTS = 3
@@ -227,6 +231,7 @@ class ServerVideoReceiver:
         self._native_failed_selection = None
         self._fallback_sessions = {}
         self._native_recovery_attempts = {}
+        self._active_bitrate_kbps = 0
         self._compatibility = False
         self._native_started_event = threading.Event()
         self._native_started_success = False
@@ -344,9 +349,13 @@ class ServerVideoReceiver:
                     attempts_map.pop(next(iter(attempts_map)))
                 attempts = attempts_map.get(selection.session_id, 0) + 1
                 attempts_map[selection.session_id] = attempts
-                target_bitrate = min(self.bitrate, 6000 if attempts == 1 else 4000)
+                target_bitrate = max(
+                    MIN_BITRATE_KBPS,
+                    min(self.bitrate - 1000, 6000 if attempts == 1 else 4000),
+                )
             else:
-                target_bitrate = self.bitrate
+                target_bitrate = min(self.bitrate, INITIAL_BITRATE_CAP_KBPS)
+            self._active_bitrate_kbps = target_bitrate
 
             sent = self.server.control_network.send_message({
                 'type': 'stream_start',
@@ -358,14 +367,17 @@ class ServerVideoReceiver:
                 'stream_key': base64.b64encode(stream_key).decode('ascii'),
                 'fps': 30 if recovering else 60,
                 'bitrate_kbps': target_bitrate,
+                'max_width': int(self.viewport[0]),
+                'max_height': int(self.viewport[1]),
+                'fec': True,
                 'client_cursor': self.client_cursor,
             }, session_id=selection.session_id)
             if not sent:
                 self._stop_native()
                 return False
 
-            # Wait up to 1.5s for client's stream_started acknowledgment over Wi-Fi
-            if self._native_started_event.wait(1.5) and self._native_started_success:
+            # Wait up to 3.0s for client's stream_started acknowledgment (allows HW MFT init on Wi-Fi).
+            if self._native_started_event.wait(STREAM_START_ACK_TIMEOUT) and self._native_started_success:
                 if self._native_failed_selection == selection:
                     self._stop_native()
                     return False
@@ -539,10 +551,14 @@ class ServerVideoReceiver:
                     if self.current_selection() != selection or self._stop.is_set():
                         continue
 
-            # While native streaming is active, monitor its liveness without pulling JPEG frames
+            # While native streaming is active, monitor its liveness and adapt bitrate live.
             last_native_count = 0
             if self._native_active:
                 last_kf_request_at = 0.0
+                last_abr_at = time.monotonic()
+                prev_metrics = (0, 0, 0, 0)
+                clean_intervals = 0
+                current_bitrate = self._active_bitrate_kbps or min(self.bitrate, INITIAL_BITRATE_CAP_KBPS)
 
                 while (not self._stop.is_set()
                        and self.current_selection() == selection
@@ -565,6 +581,39 @@ class ServerVideoReceiver:
                                 logger.info("H.264 stable for 10 seconds after recovery")
 
                     now = time.monotonic()
+                    # Closed-loop live ABR (no stream restart): react to gaps/evictions/FEC recoveries.
+                    if receiver is not None and hasattr(receiver, 'get_metrics') and now - last_abr_at >= ABR_INTERVAL:
+                        metrics = receiver.get_metrics()
+                        if isinstance(metrics, tuple) and len(metrics) == 4:
+                            d_pres = metrics[0] - prev_metrics[0]
+                            d_gaps = metrics[1] - prev_metrics[1]
+                            d_fec = metrics[2] - prev_metrics[2]
+                            d_evict = metrics[3] - prev_metrics[3]
+                            prev_metrics = metrics
+                            target = current_bitrate
+                            if d_gaps > 0 or d_evict > 0:
+                                clean_intervals = 0
+                                target = max(MIN_BITRATE_KBPS, int(current_bitrate * 0.8))
+                            elif d_fec >= 3:
+                                clean_intervals = 0
+                            elif d_pres > 0:
+                                clean_intervals += 1
+                                if clean_intervals >= 2 and current_bitrate < self.bitrate:
+                                    clean_intervals = 0
+                                    target = min(self.bitrate, current_bitrate + 1000)
+                            if abs(target - current_bitrate) >= 500:
+                                current_bitrate = target
+                                self._active_bitrate_kbps = target
+                                try:
+                                    self.server.control_network.send_message({
+                                        'type': 'stream_bitrate',
+                                        'session_id': selection.session_id,
+                                        'stream_id': self._native_stream_id,
+                                        'bitrate_kbps': int(target),
+                                    }, session_id=selection.session_id)
+                                except OSError:
+                                    pass
+                        last_abr_at = now
                     elapsed = (now - self.last_frame_at
                                if self.last_frame_at > 0.0
                                else now - self.started_at)
@@ -699,8 +748,12 @@ class ServerVideoReceiver:
                         self._latest = (selection, image, (x, y), frame.get('cursor'))
                         self.last_frame_at = time.monotonic()
             except Exception as error:
-                logger.warning('Paired JPEG video failed (%s, response received=%s)',
+                logger.warning('Paired JPEG video failed (%s, response received=%s); will retry',
                                type(error).__name__, self._wake.is_set())
-                self.failed_selection = selection
+                consecutive_timeouts = 0
+                compact = True
+                previous_digest = None
+                self._stop.wait(0.5)
+                continue
             self._stop.wait(max(0, FRAME_INTERVAL - (time.monotonic() - started)))
 

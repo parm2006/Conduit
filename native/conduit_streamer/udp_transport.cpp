@@ -1,20 +1,21 @@
 #include "udp_transport.h"
+#include "fec.h"
 #include "video_cursor_policy.h"
 #include "latency_trace.h"
 
 namespace {
-void PaceBurst(uint64_t start_us, uint16_t sent_frags, uint16_t total_fragments, bool is_keyframe) {
-    if (total_fragments <= 8 || sent_frags >= total_fragments) {
+void PaceBurst(uint64_t start_us, uint16_t sent_pkts, uint16_t total_packets, bool is_keyframe) {
+    if (total_packets <= 10 || sent_pkts >= total_packets) {
         return;
     }
     const uint16_t cadence = is_keyframe ? 2 : 4;
-    if ((sent_frags % cadence) != 0) {
+    if ((sent_pkts % cadence) != 0) {
         return;
     }
-    const uint64_t raw_span = static_cast<uint64_t>(total_fragments) * (is_keyframe ? 180ULL : 80ULL);
-    const uint64_t max_span = is_keyframe ? 24000ULL : 10000ULL;
+    const uint64_t raw_span = static_cast<uint64_t>(total_packets) * (is_keyframe ? 60ULL : 40ULL);
+    const uint64_t max_span = is_keyframe ? 10000ULL : 5000ULL;
     const uint64_t target_span_us = raw_span < max_span ? raw_span : max_span;
-    const uint64_t target_us = start_us + (static_cast<uint64_t>(sent_frags) * target_span_us) / total_fragments;
+    const uint64_t target_us = start_us + (static_cast<uint64_t>(sent_pkts) * target_span_us) / total_packets;
     while (conduit::QpcNowUs() < target_us) {
         SwitchToThread();
     }
@@ -88,6 +89,49 @@ bool UdpSender::Initialize(const char* target_ip, int target_port, const uint8_t
     return true;
 }
 
+bool UdpSender::SendEncryptedDatagram(const EncodedPacket& packet, uint16_t fragment_index,
+                                      uint16_t total_fragments, uint8_t extra_flags,
+                                      const uint8_t* payload, size_t payload_len,
+                                      std::vector<uint8_t>& buffer) {
+    PacketHeader header = {};
+    header.magic = STREAMER_PACKET_MAGIC;
+    header.version = STREAMER_PROTOCOL_VERSION;
+    header.flags = extra_flags | conduit::CursorPolicyFlags(packet.cursor_in_frame);
+    if (packet.is_keyframe) header.flags |= STREAMER_FLAG_KEYFRAME;
+
+    header.sequence_number = m_next_sequence++;
+    header.frame_id = packet.frame_id;
+    header.fragment_index = fragment_index;
+    header.total_fragments = total_fragments;
+    header.timestamp_ms = packet.timestamp_ms;
+    header.payload_len = static_cast<uint16_t>(payload_len);
+
+    // Deterministic 12-byte (96-bit) AES-GCM Nonce (NIST SP 800-38D Section 8.2.1):
+    // [0..3]: 32-bit CSPRNG session salt
+    // [4..11]: 64-bit strictly monotonic packet counter (never repeats or wraps across 58M+ years)
+    uint64_t packet_counter = ++m_packet_counter;
+    memcpy(&header.iv[0], &m_session_salt, sizeof(m_session_salt));
+    memcpy(&header.iv[4], &packet_counter, sizeof(packet_counter));
+
+    memcpy(buffer.data(), &header, sizeof(PacketHeader));
+
+    uint8_t* ciphertext_dest = buffer.data() + sizeof(PacketHeader);
+    uint8_t* auth_tag_dest = ciphertext_dest + payload_len;
+
+    if (!m_crypto.Encrypt(payload, payload_len,
+                          buffer.data(), sizeof(PacketHeader),
+                          header.iv, sizeof(header.iv),
+                          ciphertext_dest,
+                          auth_tag_dest, STREAMER_GCM_TAG_LEN)) {
+        return false;
+    }
+
+    const int packet_size = static_cast<int>(sizeof(PacketHeader) + payload_len + STREAMER_GCM_TAG_LEN);
+    int sent = sendto(m_socket, reinterpret_cast<const char*>(buffer.data()), packet_size, 0,
+                      reinterpret_cast<const sockaddr*>(&m_dest_addr), sizeof(m_dest_addr));
+    return sent > 0;
+}
+
 bool UdpSender::SendFrame(const EncodedPacket& packet) {
     if (m_socket == INVALID_SOCKET || packet.data.empty()) {
         return false;
@@ -96,60 +140,45 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
     const size_t total_size = packet.data.size();
     const size_t chunk_size = STREAMER_MAX_PAYLOAD_SIZE;
     const uint16_t total_fragments = static_cast<uint16_t>((total_size + chunk_size - 1) / chunk_size);
+    const uint8_t parity_count = m_fec_enabled
+        ? conduit::fec::ComputeParityCount(total_fragments, packet.is_keyframe)
+        : 0;
+    const uint16_t total_packets = static_cast<uint16_t>(total_fragments + parity_count);
 
-    std::vector<uint8_t> buffer(sizeof(PacketHeader) + chunk_size + STREAMER_GCM_TAG_LEN);
-    const uint64_t send_start_us = (total_fragments > 8) ? conduit::QpcNowUs() : 0;
+    std::vector<uint8_t> buffer(sizeof(PacketHeader) + STREAMER_MAX_FEC_PAYLOAD_SIZE + STREAMER_GCM_TAG_LEN);
+    const uint64_t send_start_us = (total_packets > 10) ? conduit::QpcNowUs() : 0;
+    uint16_t sent_packets = 0;
 
     for (uint16_t frag = 0; frag < total_fragments; ++frag) {
         const size_t offset = frag * chunk_size;
         const size_t current_chunk = min(chunk_size, total_size - offset);
+        uint8_t extra_flags = 0;
+        if (frag == 0) extra_flags |= STREAMER_FLAG_START_OF_FRAME;
+        if (frag == total_fragments - 1) extra_flags |= STREAMER_FLAG_END_OF_FRAME;
 
-        PacketHeader header = {};
-        header.magic = STREAMER_PACKET_MAGIC;
-        header.version = STREAMER_PROTOCOL_VERSION;
-        header.flags = 0;
-        header.flags |= conduit::CursorPolicyFlags(packet.cursor_in_frame);
-        if (packet.is_keyframe) header.flags |= STREAMER_FLAG_KEYFRAME;
-        if (frag == 0) header.flags |= STREAMER_FLAG_START_OF_FRAME;
-        if (frag == total_fragments - 1) header.flags |= STREAMER_FLAG_END_OF_FRAME;
-
-        header.sequence_number = m_next_sequence++;
-        header.frame_id = packet.frame_id;
-        header.fragment_index = frag;
-        header.total_fragments = total_fragments;
-        header.timestamp_ms = packet.timestamp_ms;
-        header.payload_len = static_cast<uint16_t>(current_chunk);
-
-        // Deterministic 12-byte (96-bit) AES-GCM Nonce (NIST SP 800-38D Section 8.2.1):
-        // [0..3]: 32-bit CSPRNG session salt
-        // [4..11]: 64-bit strictly monotonic packet counter (never repeats or wraps across 58M+ years)
-        uint64_t packet_counter = ++m_packet_counter;
-        memcpy(&header.iv[0], &m_session_salt, sizeof(m_session_salt));
-        memcpy(&header.iv[4], &packet_counter, sizeof(packet_counter));
-
-        // Copy header to buffer
-        memcpy(buffer.data(), &header, sizeof(PacketHeader));
-
-        // Encrypt payload directly into buffer after header
-        uint8_t* ciphertext_dest = buffer.data() + sizeof(PacketHeader);
-        uint8_t* auth_tag_dest = ciphertext_dest + current_chunk;
-
-        // AAD is the entire packet header
-        if (!m_crypto.Encrypt(packet.data.data() + offset, current_chunk,
-                              buffer.data(), sizeof(PacketHeader),
-                              header.iv, sizeof(header.iv),
-                              ciphertext_dest,
-                              auth_tag_dest, STREAMER_GCM_TAG_LEN)) {
+        if (!SendEncryptedDatagram(packet, frag, total_fragments, extra_flags,
+                                   packet.data.data() + offset, current_chunk, buffer)) {
             return false;
         }
+        PaceBurst(send_start_us, ++sent_packets, total_packets, packet.is_keyframe);
+    }
 
-        const int packet_size = static_cast<int>(sizeof(PacketHeader) + current_chunk + STREAMER_GCM_TAG_LEN);
-        int sent = sendto(m_socket, reinterpret_cast<const char*>(buffer.data()), packet_size, 0,
-                          reinterpret_cast<const sockaddr*>(&m_dest_addr), sizeof(m_dest_addr));
-        if (sent <= 0) {
-            return false;
+    if (parity_count > 0) {
+        std::vector<uint8_t> parity_payload;
+        for (uint8_t g = 0; g < parity_count; ++g) {
+            if (!conduit::fec::BuildParityPayload(packet.data.data(), total_size,
+                                                  total_fragments, parity_count, g,
+                                                  &parity_payload)) {
+                continue;
+            }
+            const uint16_t packed_index = conduit::fec::PackParityIndex(g, parity_count);
+            if (!SendEncryptedDatagram(packet, packed_index, total_fragments,
+                                       STREAMER_FLAG_FEC_PARITY,
+                                       parity_payload.data(), parity_payload.size(), buffer)) {
+                return false;
+            }
+            PaceBurst(send_start_us, ++sent_packets, total_packets, packet.is_keyframe);
         }
-        PaceBurst(send_start_us, static_cast<uint16_t>(frag + 1), total_fragments, packet.is_keyframe);
     }
 
     return true;
@@ -247,7 +276,7 @@ void UdpReceiver::Stop() {
 
 void UdpReceiver::ReceiveLoop() {
     std::vector<uint8_t> recv_buffer(2048);
-    std::vector<uint8_t> plaintext_buffer(STREAMER_MAX_PAYLOAD_SIZE);
+    std::vector<uint8_t> plaintext_buffer(STREAMER_MAX_FEC_PAYLOAD_SIZE);
 
     while (m_running) {
         sockaddr_in src_addr = {};

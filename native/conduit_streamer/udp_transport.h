@@ -22,14 +22,22 @@ public:
     void Cleanup();
 
     bool SendFrame(const EncodedPacket& packet);
+    void SetFecEnabled(bool enabled) { m_fec_enabled = enabled; }
+    bool IsFecEnabled() const { return m_fec_enabled; }
 
 private:
+    bool SendEncryptedDatagram(const EncodedPacket& packet, uint16_t fragment_index,
+                               uint16_t total_fragments, uint8_t extra_flags,
+                               const uint8_t* payload, size_t payload_len,
+                               std::vector<uint8_t>& buffer);
+
     SOCKET m_socket;
     sockaddr_in m_dest_addr;
     CryptoAead m_crypto;
     uint32_t m_next_sequence;
     uint32_t m_session_salt;
     uint64_t m_packet_counter;
+    bool m_fec_enabled = false;
 };
 
 struct ReplayWindow {
@@ -96,6 +104,7 @@ public:
 
     bool Start();
     void Stop();
+    PacketAssembler::Stats GetAssemblerStats() const { return m_assembler.GetStatsStruct(); }
     std::string GetStats() const;
 
 private:

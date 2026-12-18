@@ -60,6 +60,18 @@ def get_streamer_dll():
             dll.streamer_sender_set_cursor.argtypes = [ctypes.c_void_p, ctypes.c_int]
             dll.streamer_sender_set_cursor.restype = ctypes.c_int
 
+        if hasattr(dll, 'streamer_sender_set_target_size'):
+            dll.streamer_sender_set_target_size.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            dll.streamer_sender_set_target_size.restype = ctypes.c_int
+
+        if hasattr(dll, 'streamer_sender_set_bitrate'):
+            dll.streamer_sender_set_bitrate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            dll.streamer_sender_set_bitrate.restype = ctypes.c_int
+
+        if hasattr(dll, 'streamer_sender_set_fec'):
+            dll.streamer_sender_set_fec.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            dll.streamer_sender_set_fec.restype = ctypes.c_int
+
         # Sender API
         dll.streamer_sender_create.restype = ctypes.c_void_p
         dll.streamer_sender_create.argtypes = [STREAMER_EVENT_CALLBACK, ctypes.c_void_p]
@@ -123,6 +135,16 @@ def get_streamer_dll():
         if cursor_reader is not None:
             cursor_reader.restype = ctypes.c_int
             cursor_reader.argtypes = [ctypes.c_void_p]
+        metrics_reader = getattr(dll, 'streamer_receiver_get_metrics', None)
+        if metrics_reader is not None:
+            metrics_reader.restype = ctypes.c_int
+            metrics_reader.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
         for name in ('streamer_sender_get_stats', 'streamer_receiver_get_stats'):
             reader = getattr(dll, name, None)
             if reader is not None:
@@ -210,6 +232,24 @@ class NativeStreamerSender:
         return (hasattr(self._dll, 'streamer_sender_set_cursor')
                 and self._dll.streamer_sender_set_cursor(self._handle, 1) == 0)
 
+    def set_target_size(self, max_width, max_height):
+        setter = getattr(self._dll, 'streamer_sender_set_target_size', None)
+        if not self._handle or setter is None:
+            return False
+        return setter(self._handle, int(max_width), int(max_height)) == 0
+
+    def set_bitrate(self, bitrate_kbps):
+        setter = getattr(self._dll, 'streamer_sender_set_bitrate', None)
+        if not self._handle or setter is None:
+            return False
+        return setter(self._handle, int(bitrate_kbps)) == 0
+
+    def set_fec(self, enabled):
+        setter = getattr(self._dll, 'streamer_sender_set_fec', None)
+        if not self._handle or setter is None:
+            return False
+        return setter(self._handle, 1 if enabled else 0) == 0
+
     def request_keyframe(self):
         return self._dll.streamer_sender_request_keyframe(self._handle) == 0
 
@@ -279,6 +319,19 @@ class NativeStreamerReceiver:
         if self._handle and hasattr(self._dll, "streamer_receiver_get_frame_count"):
             return int(self._dll.streamer_receiver_get_frame_count(self._handle))
         return 0
+
+    def get_metrics(self):
+        reader = getattr(self._dll, 'streamer_receiver_get_metrics', None)
+        if not self._handle or reader is None:
+            return None
+        presented = ctypes.c_uint64()
+        gaps = ctypes.c_uint64()
+        fec_frames = ctypes.c_uint64()
+        evicted = ctypes.c_uint64()
+        if reader(self._handle, ctypes.byref(presented), ctypes.byref(gaps),
+                  ctypes.byref(fec_frames), ctypes.byref(evicted)) != 0:
+            return None
+        return (int(presented.value), int(gaps.value), int(fec_frames.value), int(evicted.value))
 
     def stop(self):
         if self._handle:

@@ -363,3 +363,37 @@ class RemoteViewLifecycleTests(unittest.TestCase):
             gui.show_overlay()
 
         receiver_inst.resize.assert_called_once_with(1920, 1080)
+
+    def test_transient_video_stall_does_not_kick_back_to_server_view(self):
+        from app.input_router import RemoteClient
+        from app.remote_view import RemoteView
+
+        state = RemoteClient('session', 'client', 'display', (5, 5), 'h-stall')
+        view = RemoteView.__new__(RemoteView)
+        view.server = SimpleNamespace(active_topology=None,
+                                      input_router=SimpleNamespace(state=state))
+        view.gui = SimpleNamespace(overlay_active=True, _remote_overlay_handoff='h-stall',
+                                   overlay=None, show_overlay=Mock())
+        view.receiver = SimpleNamespace(stalled=lambda: True, native_picture_ready=lambda _: True,
+                                        show_client_cursor=False)
+        view._native_visible = True
+        view._pointer_style = 'arrow'
+        view.canvas = Mock()
+        view.native_surface = Mock()
+        view.map_window = Mock()
+        view._returning = False
+        view._shown_selection = state
+        view._status_badge = None
+        view._reconnecting = False
+        view._restore_local = Mock()
+
+        with patch('win32gui.GetCursorPos', return_value=(5, 5)):
+            view._update()
+
+        view._restore_local.assert_not_called()
+        self.assertTrue(view._reconnecting)
+        view.receiver = SimpleNamespace(stalled=lambda: False, native_picture_ready=lambda _: True,
+                                        show_client_cursor=False)
+        with patch('win32gui.GetCursorPos', return_value=(5, 5)):
+            view._update()
+        self.assertFalse(view._reconnecting)

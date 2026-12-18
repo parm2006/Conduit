@@ -87,7 +87,7 @@ bool D3D11Renderer::Initialize(HWND hwnd, uint32_t width, uint32_t height, bool 
     scDesc.Stereo = FALSE;
     scDesc.SampleDesc.Count = 1;
     scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2; // Double buffering
+    scDesc.BufferCount = 3; // Triple buffering for non-blocking DWM flip presentation
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -106,7 +106,7 @@ bool D3D11Renderer::Initialize(HWND hwnd, uint32_t width, uint32_t height, bool 
 
     if (low_latency) {
         ComPtr<IDXGISwapChain2> swap2;
-        if (SUCCEEDED(m_swap_chain.As(&swap2)) && SUCCEEDED(swap2->SetMaximumFrameLatency(1)))
+        if (SUCCEEDED(m_swap_chain.As(&swap2)) && SUCCEEDED(swap2->SetMaximumFrameLatency(2)))
             m_latency_handle = swap2->GetFrameLatencyWaitableObject();
     }
 
@@ -131,7 +131,7 @@ bool D3D11Renderer::Resize(uint32_t width, uint32_t height) {
     m_vp.Reset();
     m_vp_enumerator.Reset();
 
-    HRESULT hr = m_swap_chain->ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, m_swap_flags);
+    HRESULT hr = m_swap_chain->ResizeBuffers(3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, m_swap_flags);
     if (FAILED(hr)) return false;
 
     m_width = width;
@@ -263,7 +263,7 @@ bool D3D11Renderer::RenderFrame(ID3D11Texture2D* pTexture, uint32_t src_width, u
     );
     if (FAILED(hr)) return false;
 
-    // Present with V-Sync (1) or immediate (0)
-    hr = m_swap_chain->Present(1, 0);
+    // Immediate flip presentation (0): tear-free under DWM flip-discard and never stalls decode on V-Blank.
+    hr = m_swap_chain->Present(0, 0);
     return SUCCEEDED(hr);
 }

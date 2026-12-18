@@ -58,7 +58,9 @@ static void TestFirstPFrameRequestsKeyframe() {
 }
 
 static void TestGapRecovery() {
-    FrameQueue q;
+    PipelineConfig strict;
+    strict.skip_missing_frames = false;
+    FrameQueue q(strict);
     EncodedFrame f;
     q.Push(mk(1, true, 0), 0);  q.TryPop(&f, 0);
     q.Push(mk(2, false, 0), 0); q.TryPop(&f, 0);
@@ -74,6 +76,59 @@ static void TestGapRecovery() {
     CHECK(q.Size() == 1);
 }
 
+static void TestReorderBufferAndSkipMissing() {
+    // 1. Out-of-order delivery within reorder window: 1,2,3,5,4 -> 1,2,3,4,5 (no skip, no freeze).
+    {
+        PipelineConfig cfg;
+        cfg.skip_missing_frames = true;
+        cfg.reorder_window_us = 12000;
+        cfg.max_reorder_frames = 3;
+        FrameQueue q(cfg);
+        EncodedFrame f;
+        bool req_kf = false;
+        CHECK(!q.Push(mk(1, true, 0), 0));
+        CHECK(q.TryPop(&f, 0, &req_kf) && f.frame_id == 1 && !req_kf);
+        CHECK(!q.Push(mk(2, false, 1000), 1000));
+        CHECK(q.TryPop(&f, 1000, &req_kf) && f.frame_id == 2);
+        CHECK(!q.Push(mk(3, false, 2000), 2000));
+        CHECK(q.TryPop(&f, 2000, &req_kf) && f.frame_id == 3);
+        // 5 arrives before 4: hold inside reorder window without awaiting_key.
+        CHECK(!q.Push(mk(5, false, 3000), 3000));
+        CHECK(!q.AwaitingKeyframe());
+        CHECK(!q.TryPop(&f, 5000, &req_kf));
+        // 4 arrives inside window: deliver 4 then 5 in order!
+        CHECK(!q.Push(mk(4, false, 6000), 6000));
+        CHECK(q.TryPop(&f, 6000, &req_kf) && f.frame_id == 4 && !req_kf);
+        CHECK(q.TryPop(&f, 6000, &req_kf) && f.frame_id == 5 && !req_kf);
+        CHECK(q.GetStats().reordered >= 1);
+        CHECK(q.GetStats().skipped_missing == 0);
+    }
+    // 2. Missing frame 4 never arrives: 1,2,3,5 -> after reorder window, skip 4 and deliver 5.
+    {
+        PipelineConfig cfg;
+        cfg.skip_missing_frames = true;
+        cfg.reorder_window_us = 12000;
+        cfg.max_reorder_frames = 3;
+        FrameQueue q(cfg);
+        EncodedFrame f;
+        bool req_kf = false;
+        q.Push(mk(1, true, 0), 0);   q.TryPop(&f, 0);
+        q.Push(mk(2, false, 100), 100); q.TryPop(&f, 100);
+        q.Push(mk(3, false, 200), 200); q.TryPop(&f, 200);
+        CHECK(!q.Push(mk(5, false, 1000), 1000));
+        CHECK(!q.AwaitingKeyframe());
+        CHECK(!q.TryPop(&f, 10000, &req_kf)); // still waiting (9ms < 12ms)
+        CHECK(q.TryPop(&f, 13001, &req_kf));  // window expired -> skip 4, deliver 5!
+        CHECK(f.frame_id == 5);
+        CHECK(req_kf);                        // async background IDR refresh
+        CHECK(q.GetStats().gaps == 1);
+        CHECK(q.GetStats().skipped_missing == 1);
+        // Frame 6 continues smoothly without waiting for an IDR!
+        CHECK(!q.Push(mk(6, false, 14000), 14000));
+        CHECK(q.TryPop(&f, 14000, &req_kf) && f.frame_id == 6);
+    }
+}
+
 static void TestKeyframeSupersedes() {
     FrameQueue q;
     EncodedFrame f;
@@ -87,6 +142,7 @@ static void TestKeyframeSupersedes() {
 static void TestOverflowAndAgeAndStale() {
     {
         PipelineConfig c;
+        c.skip_missing_frames = false;
         c.max_queue_depth = 3;
         FrameQueue q(c);
         q.Push(mk(1, true, 0), 0); q.Push(mk(2, false, 0), 0); q.Push(mk(3, false, 0), 0);
@@ -165,16 +221,17 @@ static void TestPipelineThread() {
     cb.request_keyframe = [&] { ++kf; };
     cb.first_frame = [&] { ++first; };
 
-    ReceivePipeline p(PipelineConfig{}, cb);
+    ReceivePipeline p(PipelineConfig{8, 16 * 1024 * 1024, 250000, 250000, 16000, 0, 2, true, 0}, cb);
     p.Start();
     p.Submit(mk(1, true, QpcNowUs()));
     CHECK(WaitFor([&] { return p.presented_count() >= 1; }));
     CHECK(first == 1);
 
-    p.Submit(mk(3, false, QpcNowUs()));  // id 2 never arrived
+    p.Submit(mk(3, false, QpcNowUs()));  // id 2 never arrived -> skip 2, deliver 3, request bg IDR
+    CHECK(WaitFor([&] { return p.presented_count() >= 2; }));
     CHECK(kf >= 1);
     p.Submit(mk(4, true, QpcNowUs()));
-    CHECK(WaitFor([&] { return p.presented_count() >= 2; }));
+    CHECK(WaitFor([&] { return p.presented_count() >= 3; }));
 
     // Burst far faster than the 5 ms decoder: the queue must stay bounded.
     p.Submit(mk(10, true, QpcNowUs()));
@@ -191,6 +248,7 @@ static void TestPipelineThread() {
 
 static void TestAgeAtPopAndByteBound() {
     PipelineConfig cfg;
+    cfg.skip_missing_frames = false;
     cfg.max_queue_age_us = 100;
     cfg.max_queue_bytes = 32;
     FrameQueue q(cfg);
@@ -282,7 +340,9 @@ static void TestPresentedSurfaceLifetime() {
 }
 
 static void TestGapPreservesQueuedKeyframe() {
-    FrameQueue q;
+    PipelineConfig strict;
+    strict.skip_missing_frames = false;
+    FrameQueue q(strict);
     EncodedFrame f;
     CHECK(!q.Push(mk(1, true, 0), 0));
     CHECK(!q.AwaitingKeyframe());
@@ -302,6 +362,7 @@ int main() {
     TestInOrder();
     TestFirstPFrameRequestsKeyframe();
     TestGapRecovery();
+    TestReorderBufferAndSkipMissing();
     TestGapPreservesQueuedKeyframe();
     TestKeyframeSupersedes();
     TestOverflowAndAgeAndStale();
