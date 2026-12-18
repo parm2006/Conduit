@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.5] - 2026-12-17
+
+### Fixed
+
+- **Fixed in-app updates failing with missing Python modules & cascading popups**: Stripped inherited PyInstaller bootloader variables (`_PYI_APPLICATION_HOME_DIR`, `_PYI_ARCHIVE_FILE`, `_PYI_PARENT_PROCESS_LEVEL`, `_PYI_SPLASH_IPC`, `_MEIPASS2`, `PYTHONHOME`, `PYTHONPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and temporary `_MEI` `PATH` entries) in `app/updater.py` and inside `installer/Conduit.nsi` (`.onInit` and `Section "Uninstall"`) so child helpers spawned during `Uninstall.exe /S` no longer look for modules inside an already-exited app's temporary folder (fixing upgrades from `7.3.3` too).
+- **Consolidated installer failures into one clear dialog**: Suppressed duplicate error dialogs during silent upgrades (`/S`), included the exact failing reason and exit code in Setup failure dialogs, added a 5-second exit-wait retry loop in `PreflightUpgrade` for a just-exiting `Conduit.exe`, and caught unhandled helper exceptions cleanly in `run.py` so headless installer helpers never stack PyInstaller error dialogs.
+
 ## [7.3.4] - 2026-12-17
 
 ### Changed

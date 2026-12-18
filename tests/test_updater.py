@@ -10,6 +10,7 @@ from unittest.mock import patch
 from app.updater import (
     API_URL,
     Download,
+    _clean_installer_env,
     download_update,
     fetch_url,
     launch_installer,
@@ -41,16 +42,78 @@ class UpdaterTests(unittest.TestCase):
             stage.assert_not_called()
 
     def test_install_launches_protected_copy_and_schedules_cleanup(self):
-        path = Path('C:/Program Files/Conduit-Update-test/Conduit-v7.3.2-Setup.exe')
-        with (patch('app.updater.can_install', return_value=True),
+        path = Path('C:/Program Files/Conduit-Update-test/Conduit-v7.3.5-Setup.exe')
+        dirty_env = {
+            'SystemRoot': 'C:/Windows',
+            'LOCALAPPDATA': 'C:/Users/test/AppData/Local',
+            'PATH': 'C:/Temp/_MEI12345;C:/Windows/System32',
+            '_PYI_APPLICATION_HOME_DIR': 'C:/Temp/_MEI12345',
+            '_PYI_ARCHIVE_FILE': 'C:/Program Files/Conduit/Conduit.exe',
+            '_PYI_PARENT_PROCESS_LEVEL': '1',
+            '_PYI_SPLASH_IPC': '1234',
+            '_MEIPASS2': 'C:/Temp/_MEI12345',
+            'PYTHONHOME': 'C:/Temp/_MEI12345',
+            'PYTHONPATH': 'C:/Temp/_MEI12345',
+            'TCL_LIBRARY': 'C:/Temp/_MEI12345/_tcl_data',
+            'TK_LIBRARY': 'C:/Temp/_MEI12345/_tk_data',
+        }
+        with (patch.dict('app.updater.os.environ', dirty_env, clear=True),
+              patch.object(__import__('sys'), '_MEIPASS', 'C:/Temp/_MEI12345', create=True),
+              patch('app.updater.can_install', return_value=True),
               patch('app.updater.stage_installer', return_value=path),
               patch('app.updater.subprocess.Popen') as launch,
               patch('win32api.GetSystemDirectory', return_value='C:/Windows/System32'),
               patch('win32file.MoveFileEx') as cleanup):
             process = launch_installer(None)
-        launch.assert_called_once_with([str(path)], cwd='C:/Windows/System32')
+        launch.assert_called_once()
+        args, kwargs = launch.call_args
+        self.assertEqual(args, ([str(path)],))
+        self.assertEqual(kwargs['cwd'], 'C:/Windows/System32')
+        passed_env = {k.upper(): v for k, v in kwargs['env'].items()}
+        for banned in (
+            '_PYI_APPLICATION_HOME_DIR',
+            '_PYI_ARCHIVE_FILE',
+            '_PYI_PARENT_PROCESS_LEVEL',
+            '_PYI_SPLASH_IPC',
+            '_MEIPASS2',
+            'PYTHONHOME',
+            'PYTHONPATH',
+            'TCL_LIBRARY',
+            'TK_LIBRARY',
+        ):
+            self.assertNotIn(banned, passed_env)
+        self.assertEqual(passed_env['SYSTEMROOT'], 'C:/Windows')
+        self.assertNotIn('_MEI12345', passed_env['PATH'])
+        self.assertIn('C:/Windows/System32', passed_env['PATH'])
         self.assertIs(process, launch.return_value)
         self.assertEqual(cleanup.call_count, 2)
+
+    def test_clean_installer_env_strips_pyinstaller_and_meipass_vars(self):
+        cleaned = _clean_installer_env(
+            {
+                'SystemRoot': r'C:\Windows',
+                'LocalAppData': r'C:\Users\parth\AppData\Local',
+                'Path': r'C:\Users\parth\AppData\Local\Temp\_MEI999\;' + r'C:\Windows\System32',
+                '_pyi_application_home_dir': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+                '_PYI_ARCHIVE_FILE': r'C:\Program Files\Conduit\Conduit.exe',
+                '_PYI_PARENT_PROCESS_LEVEL': '1',
+                '_PYI_SPLASH_IPC': '999',
+                '_meipass2': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+                'pythonhome': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+                'PYTHONPATH': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+                'tcl_library': r'C:\Users\parth\AppData\Local\Temp\_MEI999\tcl',
+                'TK_LIBRARY': r'C:\Users\parth\AppData\Local\Temp\_MEI999\tk',
+            },
+            meipass=r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+        )
+        self.assertEqual(
+            cleaned,
+            {
+                'SystemRoot': r'C:\Windows',
+                'LocalAppData': r'C:\Users\parth\AppData\Local',
+                'Path': r'C:\Windows\System32',
+            },
+        )
 
     def test_windows_staging_uses_explicit_security_and_verifies_copy(self):
         import win32api

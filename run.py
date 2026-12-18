@@ -44,8 +44,12 @@ def configure_runtime_logging(log_root=None):
 def main(argv=None, *, helper_runner=None, gui_runner=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments == ["--conduit-check-wifi"]:
-        from app.startup import run_startup_helper
-        return run_startup_helper(["check"])
+        try:
+            from app.startup import run_startup_helper
+            return run_startup_helper(["check"])
+        except Exception:
+            logging.getLogger(__name__).exception("Wi-Fi startup helper failed")
+            return 3
     if arguments[:1] == ["--conduit-startup-helper"]:
         rest = arguments[1:]
         valid_single = rest in (["manual"], ["enable"], ["setup"], ["remove"])
@@ -59,15 +63,23 @@ def main(argv=None, *, helper_runner=None, gui_runner=None):
         if not (valid_single or valid_wifi):
             return 2
         configure_runtime_logging()
-        from app.startup import run_startup_helper
+        try:
+            from app.startup import run_startup_helper
 
-        return run_startup_helper(rest)
+            return run_startup_helper(rest)
+        except Exception:
+            logging.getLogger(__name__).exception("Startup helper failed")
+            return 3
     if arguments[:1] == ["--conduit-firewall-helper"]:
-        if helper_runner is None:
-            from app.firewall_helper import run_firewall_helper
+        try:
+            if helper_runner is None:
+                from app.firewall_helper import run_firewall_helper
 
-            helper_runner = run_firewall_helper
-        return helper_runner(arguments[1:])
+                helper_runner = run_firewall_helper
+            return helper_runner(arguments[1:])
+        except Exception:
+            logging.getLogger(__name__).exception("Firewall helper failed")
+            return 3
 
     configure_runtime_logging()
     if gui_runner is None:

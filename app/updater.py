@@ -29,7 +29,46 @@ _ALLOWED_HOSTS = (
 )
 MAX_INSTALLER_SIZE = 300 * 1024 * 1024
 VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?')
+_PYINSTALLER_ENV_KEYS = frozenset({
+    '_PYI_APPLICATION_HOME_DIR',
+    '_PYI_ARCHIVE_FILE',
+    '_PYI_PARENT_PROCESS_LEVEL',
+    '_PYI_SPLASH_IPC',
+    '_MEIPASS2',
+    'PYTHONHOME',
+    'PYTHONPATH',
+    'TCL_LIBRARY',
+    'TK_LIBRARY',
+})
 logger = logging.getLogger(__name__)
+
+
+def _clean_installer_env(base_env=None, *, meipass=None):
+    source = os.environ if base_env is None else base_env
+    meipass_value = getattr(sys, '_MEIPASS', None) if meipass is None else meipass
+    norm_meipass = (
+        os.path.normcase(os.path.normpath(str(meipass_value)))
+        if meipass_value
+        else None
+    )
+    cleaned = {}
+    for key, value in source.items():
+        upper_key = key.upper()
+        if upper_key in _PYINSTALLER_ENV_KEYS:
+            continue
+        if upper_key == 'PATH' and norm_meipass and value:
+            parts = [
+                part
+                for part in value.split(os.pathsep)
+                if not (
+                    part.strip()
+                    and os.path.normcase(os.path.normpath(part.strip())) == norm_meipass
+                )
+            ]
+            cleaned[key] = os.pathsep.join(parts)
+            continue
+        cleaned[key] = value
+    return cleaned
 
 
 def version_key(value):
@@ -352,7 +391,11 @@ def launch_installer(download):
     path = stage_installer(download)
     import win32api
     # Neither executable nor working directory may be writable by an unelevated process.
-    process = subprocess.Popen([str(path)], cwd=win32api.GetSystemDirectory())
+    process = subprocess.Popen(
+        [str(path)],
+        cwd=win32api.GetSystemDirectory(),
+        env=_clean_installer_env(),
+    )
     # The app exits after handoff, so cleanup cannot depend on one of its threads.
     # Keep the installer available for setup, then remove it at the next reboot.
     import win32file

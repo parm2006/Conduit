@@ -57,13 +57,13 @@ class FakeDistribution:
 
 class ReleaseMetadataTests(unittest.TestCase):
     def test_product_and_tool_metadata_is_canonical(self):
-        self.assertEqual(PRODUCT_VERSION, "7.3.4")
-        self.assertEqual(FILE_VERSION, (7, 3, 4, 0))
-        self.assertEqual(FILE_VERSION_STRING, "7.3.4.0")
+        self.assertEqual(PRODUCT_VERSION, "7.3.5")
+        self.assertEqual(FILE_VERSION, (7, 3, 5, 0))
+        self.assertEqual(FILE_VERSION_STRING, "7.3.5.0")
         self.assertEqual(SOURCE_URL, "https://github.com/parm2006/Conduit")
         self.assertEqual(
             RELEASE_SOURCE_URL,
-            "https://github.com/parm2006/Conduit/tree/v7.3.4",
+            "https://github.com/parm2006/Conduit/tree/v7.3.5",
         )
         for value in (
             PYINSTALLER_LICENSE_URL,
@@ -659,6 +659,49 @@ class NsisInstallerContractTests(unittest.TestCase):
             uninstall.index("!insertmacro UnregisterBrowserHandoffHost"),
             uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
         )
+
+    def test_installer_clears_pyinstaller_env_retries_lock_and_suppresses_silent_uninstall_popups(self):
+        self.assertNotIn("System::Alloc", self.script)
+        self.assertNotIn("wlanapi", self.lower)
+        clear_macro = self.script[
+            self.script.index("!macro ClearPyInstallerEnv"):
+            self.script.index("!macroend", self.script.index("!macro ClearPyInstallerEnv"))
+        ]
+        for env_name in (
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_PYI_SPLASH_IPC",
+            "_MEIPASS2",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "TCL_LIBRARY",
+            "TK_LIBRARY",
+        ):
+            self.assertIn(f'SetEnvironmentVariableW(w "{env_name}", p 0)', clear_macro)
+
+        on_init = self.script[
+            self.script.index("Function .onInit"):
+            self.script.index("FunctionEnd", self.script.index("Function .onInit"))
+        ]
+        self.assertIn("!insertmacro ClearPyInstallerEnv", on_init)
+
+        uninstall = self.script[
+            self.script.index('Section "Uninstall"'):
+            self.script.index("SectionEnd", self.script.index('Section "Uninstall"'))
+        ]
+        self.assertIn("!insertmacro ClearPyInstallerEnv", uninstall)
+        self.assertIn("IfSilent uninstall_startup_error_done 0", uninstall)
+        self.assertLess(
+            uninstall.index("IfSilent uninstall_startup_error_done 0"),
+            uninstall.index("could not remove its startup tasks"),
+        )
+
+        preflight = self.script[
+            self.script.index("Function PreflightUpgrade"):
+            self.script.index("FunctionEnd", self.script.index("Function PreflightUpgrade"))
+        ]
+        self.assertIn("upgrade_lock_retry_loop:", preflight)
         self.assertLess(
             uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
             uninstall.index('RMDir "$INSTDIR"'),

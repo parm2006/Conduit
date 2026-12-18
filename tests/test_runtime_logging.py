@@ -109,6 +109,26 @@ class RuntimeLoggingTests(unittest.TestCase):
         configure.assert_called_once_with()
         self.assertEqual(calls, ["gui"])
 
+    def test_headless_helpers_return_exit_code_on_unhandled_exception(self):
+        with self.assertLogs("run", level="ERROR"):
+            fw_code = run.main(
+                ["--conduit-firewall-helper", "repair", "--base-port", "28903"],
+                helper_runner=lambda _args: (_ for _ in ()).throw(RuntimeError("boom")),
+                gui_runner=lambda: self.fail("GUI should not start"),
+            )
+        self.assertEqual(fw_code, 3)
+
+        with (
+            patch("run.configure_runtime_logging"),
+            patch("app.startup.run_startup_helper", side_effect=RuntimeError("boom")),
+            self.assertLogs("run", level="ERROR"),
+        ):
+            st_code = run.main(
+                ["--conduit-startup-helper", "remove"],
+                gui_runner=lambda: self.fail("GUI should not start"),
+            )
+        self.assertEqual(st_code, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

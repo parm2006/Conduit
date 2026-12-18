@@ -14,9 +14,9 @@ SetCompressor /SOLID lzma
 !define MUI_CUSTOMFUNCTION_ABORT OnUserAbort
 
 !define PRODUCT_NAME "Conduit"
-!define PRODUCT_VERSION "7.3.4"
-!define FILE_VERSION "7.3.4.0"
-!define SOURCE_URL "https://github.com/parm2006/Conduit/tree/v7.3.4"
+!define PRODUCT_VERSION "7.3.5"
+!define FILE_VERSION "7.3.5.0"
+!define SOURCE_URL "https://github.com/parm2006/Conduit/tree/v7.3.5"
 !define UNINSTALL_KEY \
   "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conduit"
 !define NATIVE_HOST_NAME "com.conduit.browser_handoff"
@@ -171,7 +171,20 @@ ${PREFIX}_bh_failed:
 ${PREFIX}_bh_ok:
 !macroend
 
+!macro ClearPyInstallerEnv
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_APPLICATION_HOME_DIR", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_ARCHIVE_FILE", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_PARENT_PROCESS_LEVEL", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_SPLASH_IPC", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_MEIPASS2", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PYTHONHOME", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PYTHONPATH", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "TCL_LIBRARY", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "TK_LIBRARY", p 0)'
+!macroend
+
 Function .onInit
+  !insertmacro ClearPyInstallerEnv
   StrCpy $INSTDIR "$PROGRAMFILES64\Conduit"
   StrCpy $FirewallConsentGranted "0"
   StrCpy $InstallComplete "0"
@@ -322,10 +335,19 @@ FunctionEnd
 Function PreflightUpgrade
   IfFileExists "$INSTDIR\Conduit.upgrade-lock-test" upgrade_reserved_exists 0
 
+  StrCpy $9 0
+upgrade_lock_retry_loop:
   ClearErrors
   Rename "$INSTDIR\Conduit.exe" "$INSTDIR\Conduit.upgrade-lock-test"
-  IfErrors upgrade_executable_locked
+  IfErrors 0 upgrade_lock_renamed
+  IntOp $9 $9 + 1
+  ${If} $9 < 25
+    Sleep 200
+    Goto upgrade_lock_retry_loop
+  ${EndIf}
+  Goto upgrade_executable_locked
 
+upgrade_lock_renamed:
   ClearErrors
   Rename "$INSTDIR\Conduit.upgrade-lock-test" "$INSTDIR\Conduit.exe"
   IfErrors upgrade_restore_failed
@@ -807,7 +829,7 @@ FunctionEnd
 Function AbortAfterRollback
   Call RollbackInstall
   MessageBox MB_ICONSTOP|MB_OK \
-    "Windows Firewall setup failed. Conduit was not installed."
+    "Conduit setup failed: Windows Firewall setup failed (exit code $R0). Conduit was not installed."
   SetErrorLevel 3
   Quit
 FunctionEnd
@@ -824,7 +846,7 @@ Section "Conduit" SEC_CONDUIT
     ExecWait '"$INSTDIR\Uninstall.exe" /S _?=$INSTDIR' $0
     ${If} $0 != 0
       MessageBox MB_ICONSTOP|MB_OK \
-        "The existing Conduit uninstaller failed. The new version was not installed."
+        "Conduit setup failed: the existing Conduit uninstaller exited with code $0 (it could not remove the previous version's scheduled startup tasks or run Conduit.exe).$\r$\n$\r$\nClose Conduit completely and retry setup as administrator. The new version was not installed."
       SetErrorLevel 3
       Quit
     ${EndIf}
@@ -912,15 +934,16 @@ upgrade_ready:
     ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper $StartupHelperMode' $0
   ${EndIf}
   ${If} $0 != 0
+    StrCpy $R0 $0
     Call RollbackInstall
-    MessageBox MB_ICONSTOP|MB_OK "Conduit could not configure automatic startup. Setup was rolled back."
+    MessageBox MB_ICONSTOP|MB_OK "Conduit setup failed: could not configure automatic startup (exit code $R0). Setup was rolled back."
     SetErrorLevel 3
     Quit
   ${EndIf}
   ReadRegStr $StartupTaskName HKLM "Software\Conduit" "LaunchTaskName"
   ${If} $StartupTaskName == ""
     Call RollbackInstall
-    MessageBox MB_ICONSTOP|MB_OK "Conduit could not find its approved launch task. Setup was rolled back."
+    MessageBox MB_ICONSTOP|MB_OK "Conduit setup failed: could not verify its approved launch task after registration. Setup was rolled back."
     SetErrorLevel 3
     Quit
   ${EndIf}
@@ -930,6 +953,7 @@ upgrade_ready:
   ExecWait \
     '"$INSTDIR\Conduit.exe" --conduit-firewall-helper repair --base-port 28903' $0
   ${If} $0 != 0
+    StrCpy $R0 $0
     Call AbortAfterRollback
   ${EndIf}
 
@@ -948,9 +972,12 @@ install_complete:
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro ClearPyInstallerEnv
   ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper remove' $0
   ${If} $0 != 0
-    MessageBox MB_ICONSTOP|MB_OK "Conduit could not remove its startup tasks. Uninstall was stopped; retry as administrator."
+    IfSilent uninstall_startup_error_done 0
+    MessageBox MB_ICONSTOP|MB_OK "Conduit could not remove its startup tasks (exit code $0). Uninstall was stopped; retry as administrator."
+uninstall_startup_error_done:
     SetErrorLevel 3
     Quit
   ${EndIf}
