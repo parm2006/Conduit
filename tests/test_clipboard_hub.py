@@ -240,6 +240,24 @@ class ClipboardHubTests(unittest.TestCase):
         self.assertIsNone(self.hub.latest_item)
         self.assertIsNone(self.hub.accept_ordinary("server", 2, snapshot("late")))
 
+    def test_clear_state_drops_retained_item_for_future_endpoints(self):
+        self.hub.accept_ordinary("server", 1, snapshot("stale-screenshot"))
+        self.hub.disconnect_endpoint("client-1")
+
+        self.assertTrue(self.hub.clear_state())
+        self.assertIsNone(self.hub.latest_item)
+
+        rejoined = RecordingEndpoint()
+        self.hub.register_endpoint("client-1", rejoined)
+        time_waited = rejoined.wait_for(1)
+        self.assertFalse(time_waited)
+        self.assertEqual(rejoined.items, [])
+
+        fresh = self.hub.accept_ordinary("server", 1, snapshot("fresh"))
+        self.assertIsNotNone(fresh)
+        self.assertTrue(rejoined.wait_for(1))
+        self.assertEqual(rejoined.items, [fresh])
+
 
 class ServerClipboardHubRoutingTests(unittest.TestCase):
     def setUp(self):

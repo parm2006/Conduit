@@ -152,11 +152,72 @@ class RemoteVideoTests(unittest.TestCase):
 
     def test_watchdog_uses_fresh_frames_and_only_current_remote_owner(self):
         receiver = self.receiver()
-        self.assertFalse(receiver.stalled(11.4))
-        self.assertTrue(receiver.stalled(11.5))
+        self.assertFalse(receiver.stalled(16.4))
+        self.assertTrue(receiver.stalled(16.5))
         from app.input_router import LocalServer
         receiver.server.input_router.state = LocalServer('server', (20, 20))
         self.assertFalse(receiver.stalled(30))
+
+    def test_fallback_jpeg_uses_lanczos_444_subsampling_and_crisp_dimensions(self):
+        from unittest.mock import patch
+        from PIL import Image, JpegImagePlugin
+        from app.display_topology import Display, MachineDisplayGroup, NativeRect
+
+        video = self.module()
+        self.assertEqual(video.JPEG_MAX_WIDTH, 1920)
+        self.assertEqual(video.JPEG_MAX_HEIGHT, 1200)
+        self.assertEqual(video.JPEG_COMPACT_MAX_WIDTH, 1440)
+        self.assertEqual(video.JPEG_COMPACT_MAX_HEIGHT, 900)
+
+        sent = []
+        source = Image.new('RGB', (2560, 1440), '#1f4e78')
+        client = SimpleNamespace(
+            is_active=True,
+            display_group=MachineDisplayGroup(
+                'client', 'Client',
+                (Display('screen', NativeRect(0, 0, 2560, 1440), 100, 0, True),),
+            ),
+            active_topology_config={
+                'destination_display_id': 'screen',
+                'handoff_id': 'h1',
+                'topology_version': 1,
+            },
+        )
+        lane = SimpleNamespace(authenticated=True, send_message=lambda msg: sent.append(msg))
+        client.data_network = lane
+        capture = video.ClientVideoCapture(client, capture=lambda _rect: (source.copy(), (0.5, 0.5)))
+
+        resize_calls = []
+        save_calls = []
+        orig_resize = Image.Image.resize
+        orig_save = Image.Image.save
+
+        def tracked_resize(img, size, resample=None, *args, **kwargs):
+            resize_calls.append((size, resample))
+            return orig_resize(img, size, resample, *args, **kwargs)
+
+        def tracked_save(img, fp, format=None, *args, **kwargs):
+            save_calls.append((format, dict(kwargs)))
+            return orig_save(img, fp, format, *args, **kwargs)
+
+        with patch.object(Image.Image, 'resize', tracked_resize), patch.object(
+                Image.Image, 'save', tracked_save):
+            capture._produce({
+                'display_id': 'screen', 'handoff_id': 'h1', 'topology_version': 1,
+                'request_id': 'r1', 'max_width': 1920, 'max_height': 1200, 'compact': False,
+            }, lane, capture._generation)
+            capture._produce({
+                'display_id': 'screen', 'handoff_id': 'h1', 'topology_version': 1,
+                'request_id': 'r2', 'max_width': 1440, 'max_height': 900, 'compact': True,
+            }, lane, capture._generation)
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(resize_calls[0], ((1920, 1080), Image.Resampling.LANCZOS))
+        self.assertEqual(resize_calls[1], ((1440, 810), Image.Resampling.LANCZOS))
+        self.assertEqual(save_calls[0], ('JPEG', {'quality': 92, 'subsampling': 0}))
+        self.assertEqual(save_calls[1], ('JPEG', {'quality': 85, 'subsampling': 0}))
+        decoded = Image.open(BytesIO(base64.b64decode(sent[0]['jpeg'])))
+        self.assertEqual(JpegImagePlugin.get_sampling(decoded), 0)
 
     def module(self):
         self.assertIsNotNone(importlib.util.find_spec('app.remote_video'))

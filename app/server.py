@@ -32,7 +32,7 @@ from app.global_hotkey import GlobalHotkeyMonitor
 from app.ports import DEFAULT_BASE_PORT
 from app.input_router import InputRouter, LocalServer
 from app.machine_identity import windows_machine_id
-from app.machine_network import LanDiscoveryResponder, local_mac_for_ip
+from app.machine_network import LanDiscoveryResponder, local_macs
 from app.browser_handoff.desktop import BrowserHandoffDesktop
 from app.browser_handoff.endpoint import report_source_result
 from app.browser_handoff.cluster_router import ClusterBrowserRouter
@@ -152,7 +152,7 @@ class ConduitServer:
             LanDiscoveryResponder(
                 port + 3,
                 server_port=port,
-                get_mac=local_mac_for_ip,
+                get_macs=local_macs,
                 get_machine_id=lambda: self.server_machine_id,
             )
             if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65532
@@ -1184,6 +1184,8 @@ class ConduitServer:
             self.on_capture_stop()
         self.input_handler.stop()
         self.clipboard.stop()
+        if clipboard_hub is not None:
+            clipboard_hub.clear_state()
         if session_id is None:
             self.file_network.close()
         self.paste_coordinator.reset()
@@ -1251,9 +1253,9 @@ class ConduitServer:
             if reason == "handoff timeout":
                 count = timeouts.get(session_id, 0) + 1
                 timeouts[session_id] = count
-                if count < 2:
+                if count < 4:
                     logger.warning(
-                        "[cursor] Handoff timed out for session=%s (%d/2); "
+                        "[cursor] Handoff timed out for session=%s (%d/4); "
                         "returned cursor to Server without disconnecting",
                         str(session_id)[:8],
                         count,

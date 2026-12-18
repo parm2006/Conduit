@@ -57,7 +57,7 @@ from app.browser_handoff.launcher import BrowserWakeController
 class ConduitClient:
     def __init__(
         self, password, on_transfer_status=None, fingerprint_approval=None,
-        trust_store=None, lane_timeout=10.0, on_app_shutdown=None,
+        trust_store=None, lane_timeout=15.0, on_app_shutdown=None,
         expected_mac=None,
     ):
         self.password = password

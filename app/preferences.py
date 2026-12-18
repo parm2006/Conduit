@@ -28,23 +28,12 @@ MAX_SAVED_MACHINES_PER_ROLE = 16
 _FINGERPRINT_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
-def _validated_successful_host(ip, port):
-    try:
-        address = ipaddress.IPv4Address(str(ip).strip()).compressed
-        parsed_port = int(port)
-    except (ipaddress.AddressValueError, TypeError, ValueError) as error:
-        raise ValueError("host must contain a valid IPv4 address and port") from error
-    if isinstance(port, bool) or not (1 <= parsed_port <= 65533):
-        raise ValueError("host port must be between 1 and 65533")
-    return {"ip": address, "port": parsed_port}
-
-
-def _clean_machine_name(name, fallback_ip):
+def _clean_machine_name(name, fallback_mac):
     if isinstance(name, str):
         cleaned = re.sub(r"[\r\n\0]+", " ", name).strip()[:128]
         if cleaned:
             return cleaned
-    return fallback_ip
+    return fallback_mac
 
 
 def _validated_saved_machine(raw, *, allow_fallback_name=True):
@@ -53,21 +42,10 @@ def _validated_saved_machine(raw, *, allow_fallback_name=True):
     role = raw.get("role")
     if role not in VALID_ROLES:
         raise ValueError("saved machine role must be server or client")
-    try:
-        ip_value = raw.get("ip")
-        if not isinstance(ip_value, str):
-            raise ValueError("ip must be a string")
-        address = ipaddress.IPv4Address(ip_value.strip()).compressed
-    except (ipaddress.AddressValueError, TypeError, ValueError) as error:
-        raise ValueError("saved machine must contain a valid IPv4 address") from error
 
-    raw_mac = raw.get("mac")
-    if raw_mac in (None, ""):
-        mac = None
-    else:
-        mac = normalize_mac(raw_mac)
-        if mac is None:
-            raise ValueError("saved machine MAC address is invalid")
+    mac = normalize_mac(raw.get("mac"))
+    if mac is None:
+        raise ValueError("saved machine must contain a valid MAC address")
 
     raw_port = raw.get("port")
     if raw_port is None:
@@ -101,14 +79,13 @@ def _validated_saved_machine(raw, *, allow_fallback_name=True):
         raise ValueError("saved machine fingerprint is invalid")
 
     raw_name = raw.get("name")
-    name = _clean_machine_name(raw_name, address) if allow_fallback_name else (
+    name = _clean_machine_name(raw_name, mac) if allow_fallback_name else (
         _clean_machine_name(raw_name, "") if isinstance(raw_name, str) and raw_name.strip() else None
     )
     return {
         "role": role,
         "mac": mac,
         "name": name,
-        "ip": address,
         "port": parsed_port,
         "machine_id": machine_id,
         "fingerprint": fingerprint,
@@ -288,24 +265,43 @@ class UserPreferences:
         )
 
     def load_successful_hosts(self):
-        stored = self._load_values().get("successful_hosts", [])
-        if not isinstance(stored, list):
-            return []
-        for value in stored:
-            if not isinstance(value, dict):
-                continue
-            try:
-                host = _validated_successful_host(
-                    value.get("ip"),
-                    value.get("port"),
-                )
-            except ValueError:
-                continue
-            return [host]
         return []
 
-    def save_successful_host(self, ip, port):
-        self._save_value("successful_hosts", [_validated_successful_host(ip, port)])
+    def purge_legacy_ips(self):
+        """Remove legacy saved IP lists and strip any IP fields from saved_machines."""
+        values = self._load_values()
+        if not values:
+            return False
+        dirty = "successful_hosts" in values
+        raw_saved = values.get("saved_machines")
+        cleaned_saved = None
+        if isinstance(raw_saved, list):
+            per_role = {"server": 0, "client": 0}
+            cleaned_saved = []
+            for entry in raw_saved:
+                if not isinstance(entry, dict) or "ip" in entry:
+                    dirty = True
+                try:
+                    validated = _validated_saved_machine(entry)
+                except ValueError:
+                    dirty = True
+                    continue
+                role = validated["role"]
+                if per_role[role] >= MAX_SAVED_MACHINES_PER_ROLE:
+                    dirty = True
+                    continue
+                per_role[role] += 1
+                cleaned_saved.append(validated)
+        elif "saved_machines" in values:
+            dirty = True
+            cleaned_saved = []
+        if not dirty:
+            return False
+        values.pop("successful_hosts", None)
+        if cleaned_saved is not None:
+            values["saved_machines"] = cleaned_saved
+        self._write_values(values)
+        return True
 
     def _all_saved_machines(self):
         stored = self._load_values().get("saved_machines", [])
@@ -337,9 +333,8 @@ class UserPreferences:
         self,
         role,
         *,
-        mac=None,
+        mac,
         name=None,
-        ip,
         port=None,
         machine_id=None,
         fingerprint=None,
@@ -349,7 +344,6 @@ class UserPreferences:
                 "role": role,
                 "mac": mac,
                 "name": name,
-                "ip": ip,
                 "port": port,
                 "machine_id": machine_id,
                 "fingerprint": fingerprint,
@@ -361,19 +355,13 @@ class UserPreferences:
         other_role = [entry for entry in all_entries if entry["role"] != role]
 
         matched_index = None
-        if candidate["mac"] is not None:
-            for idx, entry in enumerate(same_role):
-                if entry.get("mac") == candidate["mac"]:
-                    matched_index = idx
-                    break
+        for idx, entry in enumerate(same_role):
+            if entry.get("mac") == candidate["mac"]:
+                matched_index = idx
+                break
         if matched_index is None and candidate["machine_id"] is not None:
             for idx, entry in enumerate(same_role):
                 if entry.get("machine_id") == candidate["machine_id"]:
-                    matched_index = idx
-                    break
-        if matched_index is None:
-            for idx, entry in enumerate(same_role):
-                if entry.get("mac") is None and entry.get("ip") == candidate["ip"]:
                     matched_index = idx
                     break
 
@@ -381,18 +369,20 @@ class UserPreferences:
         resolved_name = candidate["name"]
         if not resolved_name:
             prev_name = existing.get("name")
-            resolved_name = prev_name if prev_name else candidate["ip"]
+            resolved_name = prev_name if prev_name else candidate["mac"]
         merged = {
             "role": role,
-            "mac": candidate["mac"] or existing.get("mac"),
+            "mac": candidate["mac"],
             "name": resolved_name,
-            "ip": candidate["ip"],
             "port": candidate["port"] if candidate["port"] is not None else existing.get("port"),
             "machine_id": candidate["machine_id"] or existing.get("machine_id"),
             "fingerprint": candidate["fingerprint"] or existing.get("fingerprint"),
         }
         updated_role = [merged] + same_role[:MAX_SAVED_MACHINES_PER_ROLE - 1]
-        self._save_value("saved_machines", updated_role + other_role)
+        values = self._load_values()
+        values.pop("successful_hosts", None)
+        values["saved_machines"] = updated_role + other_role
+        self._write_values(values)
         return dict(merged)
 
     def find_saved_machine(
@@ -401,7 +391,6 @@ class UserPreferences:
         *,
         mac=None,
         name=None,
-        ip=None,
         machine_id=None,
     ):
         entries = self.load_saved_machines(role)
@@ -420,26 +409,13 @@ class UserPreferences:
             for entry in entries:
                 if (entry.get("name") or "").casefold() == target_name:
                     return entry
-        if isinstance(ip, str) and ip.strip():
-            try:
-                target_ip = ipaddress.IPv4Address(ip.strip()).compressed
-            except ipaddress.AddressValueError:
-                target_ip = None
-            if target_ip is not None:
-                for entry in entries:
-                    if entry.get("ip") == target_ip:
-                        return entry
         return None
 
-    def remove_saved_machine(self, role, *, mac=None, ip=None, machine_id=None):
+    def remove_saved_machine(self, role, *, mac=None, machine_id=None):
         if role not in VALID_ROLES:
             raise ValueError("role must be server or client")
         norm_mac = normalize_mac(mac) if mac else None
         norm_id = machine_id.strip() if isinstance(machine_id, str) and machine_id.strip() else None
-        try:
-            norm_ip = ipaddress.IPv4Address(ip.strip()).compressed if isinstance(ip, str) and ip.strip() else None
-        except ipaddress.AddressValueError:
-            norm_ip = None
 
         all_entries = self._all_saved_machines()
         kept = []
@@ -448,7 +424,6 @@ class UserPreferences:
             if entry["role"] == role and (
                 (norm_mac is not None and entry.get("mac") == norm_mac)
                 or (norm_id is not None and entry.get("machine_id") == norm_id)
-                or (norm_ip is not None and entry.get("ip") == norm_ip)
             ):
                 removed = True
                 continue
@@ -467,10 +442,8 @@ class UserPreferences:
             logger.error("Could not load Conduit preferences (%s)", error_name(error))
             return {}
 
-    def _save_value(self, key, value):
+    def _write_values(self, values):
         self.root.mkdir(parents=True, exist_ok=True)
-        values = self._load_values()
-        values[key] = value
         payload = json.dumps(values, separators=(",", ":"))
         temporary = self.path.with_name(
             f".{self.path.name}.{uuid.uuid4().hex}.tmp"
@@ -483,6 +456,11 @@ class UserPreferences:
             os.replace(temporary, self.path)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _save_value(self, key, value):
+        values = self._load_values()
+        values[key] = value
+        self._write_values(values)
 
 
 def _rect_values(rect):

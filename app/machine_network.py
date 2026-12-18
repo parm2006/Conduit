@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -95,8 +96,69 @@ def _default_local_lan_ip():
     return None
 
 
-def mac_for_ipv4(ip_str):
-    """Resolve an IPv4 address on the local LAN to its MAC via Windows SendARP."""
+def _iter_arp_table_entries():
+    """Yield ``(ip_str, mac_str, dw_type)`` from the Windows IPv4 ARP table."""
+    if os.name != "nt":
+        return
+    dll = _iphlpapi()
+    if dll is None:
+        return
+    buf = None
+    for _attempt in range(3):
+        size = wintypes.ULONG(0)
+        rc = dll.GetIpNetTable(None, ctypes.byref(size), False)
+        if size.value < 4 or rc not in (0, 122):  # 122 = ERROR_INSUFFICIENT_BUFFER
+            return
+        buf = (ctypes.c_ubyte * size.value)()
+        rc = dll.GetIpNetTable(ctypes.byref(buf), ctypes.byref(size), False)
+        if rc == 0:
+            break
+        if rc != 122:
+            return
+    else:
+        return
+
+    raw = bytes(buf)
+    if len(raw) < 4:
+        return
+    count = struct.unpack_from("<I", raw, 0)[0]
+    max_rows = (len(raw) - 4) // _MIB_IPNETROW_SIZE
+    row_count = min(count, max_rows)
+    offset = 4
+    for _ in range(row_count):
+        _idx, phys_len = struct.unpack_from("<II", raw, offset)
+        mac_bytes = raw[offset + 8:offset + 8 + min(phys_len, 8)]
+        dw_addr, dw_type = struct.unpack_from("<II", raw, offset + 16)
+        offset += _MIB_IPNETROW_SIZE
+        if phys_len != 6 or dw_type not in (_MIB_TYPE_DYNAMIC, _MIB_TYPE_STATIC):
+            continue
+        mac_str = normalize_mac(":".join(f"{b:02X}" for b in mac_bytes[:6]))
+        if mac_str is None:
+            continue
+        ip_str = socket.inet_ntoa(struct.pack("<I", dw_addr))
+        if not is_lan_ipv4(ip_str):
+            continue
+        yield ip_str, mac_str, dw_type
+
+
+def cached_mac_for_ipv4(ip_str):
+    """Return cached ARP-table MAC for a LAN IPv4 address without network I/O."""
+    if os.name != "nt" or not is_lan_ipv4(ip_str):
+        return None
+    normalized_ip = ipaddress.IPv4Address(ip_str.strip()).compressed
+    static_match = None
+    for entry_ip, entry_mac, dw_type in _iter_arp_table_entries():
+        if entry_ip != normalized_ip:
+            continue
+        if dw_type == _MIB_TYPE_DYNAMIC:
+            return entry_mac
+        if static_match is None:
+            static_match = entry_mac
+    return static_match
+
+
+def _send_arp_mac_for_ipv4(ip_str):
+    """Resolve an IPv4 address on the local LAN via Windows SendARP."""
     if os.name != "nt" or not is_lan_ipv4(ip_str):
         return None
     normalized_ip = ipaddress.IPv4Address(ip_str.strip()).compressed
@@ -121,10 +183,51 @@ def mac_for_ipv4(ip_str):
     return normalize_mac(formatted)
 
 
-def arp_ips_for_mac(mac_address):
-    """Return cached LAN IPv4 addresses matching ``mac_address`` (dynamic first)."""
-    target_mac = normalize_mac(mac_address)
-    if target_mac is None or os.name != "nt":
+def mac_for_ipv4(ip_str):
+    """Resolve an IPv4 address on the local LAN via ARP cache then Windows SendARP."""
+    if os.name != "nt" or not is_lan_ipv4(ip_str):
+        return None
+    normalized_ip = ipaddress.IPv4Address(ip_str.strip()).compressed
+    cached = cached_mac_for_ipv4(normalized_ip)
+    if cached is not None:
+        return cached
+    return _send_arp_mac_for_ipv4(normalized_ip)
+
+
+class _IP_ADDR_STRING(ctypes.Structure):
+    pass
+
+
+_IP_ADDR_STRING._fields_ = [
+    ("Next", ctypes.POINTER(_IP_ADDR_STRING)),
+    ("IpAddress", ctypes.c_char * 16),
+    ("IpMask", ctypes.c_char * 16),
+    ("Context", wintypes.DWORD),
+]
+
+
+class _IP_ADAPTER_INFO(ctypes.Structure):
+    pass
+
+
+_IP_ADAPTER_INFO._fields_ = [
+    ("Next", ctypes.POINTER(_IP_ADAPTER_INFO)),
+    ("ComboIndex", wintypes.DWORD),
+    ("AdapterName", ctypes.c_char * 260),
+    ("Description", ctypes.c_char * 132),
+    ("AddressLength", wintypes.UINT),
+    ("Address", ctypes.c_ubyte * 8),
+    ("Index", wintypes.DWORD),
+    ("Type", wintypes.UINT),
+    ("DhcpEnabled", wintypes.UINT),
+    ("CurrentIpAddress", ctypes.POINTER(_IP_ADDR_STRING)),
+    ("IpAddressList", _IP_ADDR_STRING),
+]
+
+
+def _local_ipv4_adapters():
+    """Return active non-loopback Windows IPv4 adapters with MAC, IP, mask, and broadcast."""
+    if os.name != "nt":
         return []
     dll = _iphlpapi()
     if dll is None:
@@ -132,41 +235,73 @@ def arp_ips_for_mac(mac_address):
     buf = None
     for _attempt in range(3):
         size = wintypes.ULONG(0)
-        rc = dll.GetIpNetTable(None, ctypes.byref(size), False)
-        if size.value < 4 or rc not in (0, 122):  # 122 = ERROR_INSUFFICIENT_BUFFER
+        rc = dll.GetAdaptersInfo(None, ctypes.byref(size))
+        if size.value <= 0 or rc not in (0, 111):  # 111 = ERROR_BUFFER_OVERFLOW
             return []
         buf = (ctypes.c_ubyte * size.value)()
-        rc = dll.GetIpNetTable(ctypes.byref(buf), ctypes.byref(size), False)
+        rc = dll.GetAdaptersInfo(ctypes.byref(buf), ctypes.byref(size))
         if rc == 0:
             break
-        if rc != 122:
+        if rc != 111:
             return []
     else:
         return []
 
-    raw = bytes(buf)
-    if len(raw) < 4:
-        return []
-    count = struct.unpack_from("<I", raw, 0)[0]
-    max_rows = (len(raw) - 4) // _MIB_IPNETROW_SIZE
-    row_count = min(count, max_rows)
+    adapters = []
+    ptr = ctypes.cast(ctypes.byref(buf), ctypes.POINTER(_IP_ADAPTER_INFO))
+    while ptr:
+        adapter = ptr.contents
+        addr_len = int(adapter.AddressLength)
+        mac = None
+        if addr_len == 6:
+            mac = normalize_mac(":".join(f"{adapter.Address[i]:02X}" for i in range(6)))
+        if mac is not None:
+            cur = ctypes.pointer(adapter.IpAddressList)
+            while cur:
+                ip_raw = cur.contents.IpAddress.decode("ascii", "ignore").split("\x00", 1)[0].strip()
+                mask_raw = cur.contents.IpMask.decode("ascii", "ignore").split("\x00", 1)[0].strip()
+                if is_lan_ipv4(ip_raw) and mask_raw:
+                    try:
+                        ip_norm = ipaddress.IPv4Address(ip_raw).compressed
+                        network = ipaddress.IPv4Network(f"{ip_norm}/{mask_raw}", strict=False)
+                        adapters.append({
+                            "mac": mac,
+                            "ip": ip_norm,
+                            "mask": str(network.netmask),
+                            "broadcast": str(network.broadcast_address),
+                            "network": network,
+                        })
+                    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+                        pass
+                cur = cur.contents.Next
+        ptr = adapter.Next
+    return adapters
 
+
+def local_macs():
+    """Return deduplicated canonical MAC addresses for active local IPv4 adapters."""
+    seen = []
+    for adapter in _local_ipv4_adapters():
+        mac = adapter.get("mac")
+        if mac and mac not in seen:
+            seen.append(mac)
+    if not seen:
+        fallback = local_mac_for_ip()
+        if fallback:
+            seen.append(fallback)
+    return seen
+
+
+def arp_ips_for_mac(mac_address):
+    """Return cached LAN IPv4 addresses matching ``mac_address`` (dynamic first)."""
+    target_mac = normalize_mac(mac_address)
+    if target_mac is None or os.name != "nt":
+        return []
     dynamic_ips = []
     static_ips = []
     seen = set()
-    offset = 4
-    for _ in range(row_count):
-        _idx, phys_len = struct.unpack_from("<II", raw, offset)
-        mac_bytes = raw[offset + 8:offset + 8 + min(phys_len, 8)]
-        dw_addr, dw_type = struct.unpack_from("<II", raw, offset + 16)
-        offset += _MIB_IPNETROW_SIZE
-        if phys_len != 6 or dw_type not in (_MIB_TYPE_DYNAMIC, _MIB_TYPE_STATIC):
-            continue
-        formatted = ":".join(f"{b:02X}" for b in mac_bytes[:6])
-        if normalize_mac(formatted) != target_mac:
-            continue
-        ip_str = socket.inet_ntoa(struct.pack("<I", dw_addr))
-        if not is_lan_ipv4(ip_str) or ip_str in seen:
+    for ip_str, mac_str, dw_type in _iter_arp_table_entries():
+        if mac_str != target_mac or ip_str in seen:
             continue
         seen.add(ip_str)
         if dw_type == _MIB_TYPE_DYNAMIC:
@@ -178,14 +313,27 @@ def arp_ips_for_mac(mac_address):
 
 def local_mac_for_ip(ip_str=None):
     """Return MAC address for ``ip_str`` (if LAN IPv4) or default local LAN adapter."""
+    adapters = _local_ipv4_adapters()
     if is_lan_ipv4(ip_str):
-        mac = mac_for_ipv4(ip_str)
+        normalized = ipaddress.IPv4Address(ip_str.strip()).compressed
+        for adapter in adapters:
+            if adapter.get("ip") == normalized and adapter.get("mac"):
+                return adapter["mac"]
+        mac = mac_for_ipv4(normalized)
         if mac is not None:
             return mac
     local_ip = _default_local_lan_ip()
-    if local_ip is None:
-        return None
-    return mac_for_ipv4(local_ip)
+    if local_ip is not None:
+        for adapter in adapters:
+            if adapter.get("ip") == local_ip and adapter.get("mac"):
+                return adapter["mac"]
+        mac = mac_for_ipv4(local_ip)
+        if mac is not None:
+            return mac
+    for adapter in adapters:
+        if adapter.get("mac"):
+            return adapter["mac"]
+    return None
 
 
 def _discovery_digest(value, nonce):
@@ -202,11 +350,12 @@ def _normalized_machine_id(value):
 class LanDiscoveryResponder:
     """Privacy-preserving UDP responder matching SHA-256(mac_or_id : nonce) probes."""
 
-    def __init__(self, port, *, server_port, get_mac=None, get_machine_id=None, host="0.0.0.0"):
+    def __init__(self, port, *, server_port, get_mac=None, get_macs=None, get_machine_id=None, host="0.0.0.0"):
         self.port = int(port)
         self.server_port = int(server_port)
         self.host = host
-        self._get_mac = get_mac or local_mac_for_ip
+        self._get_mac = get_mac
+        self._get_macs = get_macs
         self._get_machine_id = get_machine_id or (lambda: None)
         self._lock = threading.RLock()
         self._enabled = False
@@ -308,6 +457,27 @@ class LanDiscoveryResponder:
             except OSError:
                 pass
 
+    def _collect_macs(self):
+        raw = None
+        if self._get_macs is not None:
+            raw = self._get_macs()
+        elif self._get_mac is not None:
+            raw = self._get_mac()
+        else:
+            raw = local_macs()
+        if isinstance(raw, str):
+            items = [raw]
+        elif raw is None:
+            items = []
+        else:
+            items = list(raw)
+        macs = []
+        for item in items:
+            norm = normalize_mac(item)
+            if norm is not None and norm not in macs:
+                macs.append(norm)
+        return macs
+
     def _build_reply(self, payload):
         try:
             msg = json.loads(payload.decode("utf-8"))
@@ -319,19 +489,23 @@ class LanDiscoveryResponder:
         if not isinstance(nonce, str) or not _NONCE_PATTERN.fullmatch(nonce):
             return None
 
-        mac = normalize_mac(self._get_mac())
+        macs = self._collect_macs()
         machine_id = _normalized_machine_id(self._get_machine_id())
-        expected_mac_hash = _discovery_digest(mac, nonce) if mac else None
+        expected_mac_hashes = [_discovery_digest(mac, nonce) for mac in macs]
         expected_id_hash = _discovery_digest(machine_id, nonce) if machine_id else None
 
         req_mac_hash = msg.get("mac_hash")
         req_id_hash = msg.get("machine_id_hash")
 
-        mac_matched = (
-            expected_mac_hash is not None
-            and isinstance(req_mac_hash, str)
-            and hmac.compare_digest(req_mac_hash.casefold(), expected_mac_hash)
-        )
+        matched_mac_hash = None
+        if isinstance(req_mac_hash, str):
+            folded_req_mac = req_mac_hash.casefold()
+            for expected_hash in expected_mac_hashes:
+                if hmac.compare_digest(folded_req_mac, expected_hash):
+                    matched_mac_hash = expected_hash
+                    break
+
+        mac_matched = matched_mac_hash is not None
         id_matched = (
             expected_id_hash is not None
             and isinstance(req_id_hash, str)
@@ -345,8 +519,10 @@ class LanDiscoveryResponder:
             "nonce": nonce,
             "port": self.server_port,
         }
-        if expected_mac_hash is not None:
-            response["mac_hash"] = expected_mac_hash
+        if matched_mac_hash is not None:
+            response["mac_hash"] = matched_mac_hash
+        elif expected_mac_hashes:
+            response["mac_hash"] = expected_mac_hashes[0]
         if expected_id_hash is not None:
             response["machine_id_hash"] = expected_id_hash
         return json.dumps(response, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
@@ -358,11 +534,11 @@ def discover_server_ip(
     *,
     machine_id=None,
     discovery_port=None,
-    timeout=0.6,
+    timeout=1.5,
     target_host="255.255.255.255",
     allow_loopback=False,
 ):
-    """Broadcast hashed MAC/machine-id UDP probe and return responding Server IPv4."""
+    """Broadcast hashed MAC/machine-id UDP probes across active LAN interfaces and return Server IPv4."""
     mac = normalize_mac(mac_address)
     norm_id = _normalized_machine_id(machine_id)
     if mac is None and norm_id is None:
@@ -384,70 +560,125 @@ def discover_server_ip(
         probe["machine_id_hash"] = expected_id_hash
     encoded = json.dumps(probe, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
-    sock = None
+    socket_targets = []
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        bind_ip = (_default_local_lan_ip() or "0.0.0.0") if target_host == "255.255.255.255" else "0.0.0.0"
-        try:
-            sock.bind((bind_ip, 0))
-        except OSError:
-            sock.bind(("0.0.0.0", 0))
-        deadline = time.monotonic() + float(timeout)
-        second_probe_at = time.monotonic() + min(0.2, float(timeout) * 0.4)
-        sent_second = False
-        sock.sendto(encoded, (target_host, target_port))
+        if target_host == "255.255.255.255":
+            seen_ifaces = set()
+            for adapter in _local_ipv4_adapters():
+                iface_ip = adapter.get("ip")
+                bcast_ip = adapter.get("broadcast")
+                if not iface_ip or iface_ip in seen_ifaces:
+                    continue
+                seen_ifaces.add(iface_ip)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.setblocking(False)
+                    sock.bind((iface_ip, 0))
+                except OSError:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    continue
+                destinations = [("255.255.255.255", target_port)]
+                if bcast_ip and bcast_ip != "255.255.255.255":
+                    destinations.insert(0, (bcast_ip, target_port))
+                socket_targets.append((sock, destinations))
 
+        if not socket_targets:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.setblocking(False)
+                bind_ip = (_default_local_lan_ip() or "0.0.0.0") if target_host == "255.255.255.255" else "0.0.0.0"
+                try:
+                    sock.bind((bind_ip, 0))
+                except OSError:
+                    sock.bind(("0.0.0.0", 0))
+                socket_targets.append((sock, [(target_host, target_port)]))
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return None
+
+        timeout_sec = max(0.05, float(timeout))
+        start = time.monotonic()
+        deadline = start + timeout_sec
+        scale = timeout_sec / 1.5
+        probe_times = [start + offset * scale for offset in (0.0, 0.25, 0.60, 1.00)]
+        next_probe_idx = 0
+
+        def _send_probes():
+            for sock, destinations in socket_targets:
+                for dest in destinations:
+                    try:
+                        sock.sendto(encoded, dest)
+                    except OSError:
+                        pass
+
+        sockets = [sock for sock, _dests in socket_targets]
         while True:
             now = time.monotonic()
             if now >= deadline:
                 return None
-            if not sent_second and now >= second_probe_at:
-                sent_second = True
-                try:
-                    sock.sendto(encoded, (target_host, target_port))
-                except OSError:
-                    pass
-            wait = min(deadline - now, 0.1 if sent_second else max(0.01, second_probe_at - now))
-            sock.settimeout(wait)
+            while next_probe_idx < len(probe_times) and now >= probe_times[next_probe_idx]:
+                _send_probes()
+                next_probe_idx += 1
+
+            next_wait = deadline - now
+            if next_probe_idx < len(probe_times):
+                next_wait = min(next_wait, max(0.01, probe_times[next_probe_idx] - now))
+            wait = min(next_wait, 0.1)
+
             try:
-                data, sender = sock.recvfrom(_MAX_DISCOVERY_PACKET_BYTES + 1)
-            except socket.timeout:
-                continue
-            if not data or len(data) > _MAX_DISCOVERY_PACKET_BYTES:
-                continue
-            sender_ip = sender[0]
-            if not is_lan_ipv4(sender_ip):
-                if not (allow_loopback and sender_ip == "127.0.0.1"):
-                    continue
-            try:
-                reply = json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if type(reply) is not dict or reply.get("type") != "conduit_discover_reply":
-                continue
-            if not hmac.compare_digest(str(reply.get("nonce", "")), nonce):
-                continue
-            if reply.get("port") != server_port:
-                continue
-            reply_mac_hash = reply.get("mac_hash")
-            reply_id_hash = reply.get("machine_id_hash")
-            mac_ok = (
-                expected_mac_hash is not None
-                and isinstance(reply_mac_hash, str)
-                and hmac.compare_digest(reply_mac_hash.casefold(), expected_mac_hash)
-            )
-            id_ok = (
-                expected_id_hash is not None
-                and isinstance(reply_id_hash, str)
-                and hmac.compare_digest(reply_id_hash.casefold(), expected_id_hash)
-            )
-            if mac_ok or id_ok:
-                return sender_ip
+                readable, _, _ = select.select(sockets, [], [], wait)
+            except (OSError, ValueError):
+                return None
+            for ready_sock in readable:
+                while True:
+                    try:
+                        data, sender = ready_sock.recvfrom(_MAX_DISCOVERY_PACKET_BYTES + 1)
+                    except (BlockingIOError, socket.timeout):
+                        break
+                    except OSError:
+                        break
+                    if not data or len(data) > _MAX_DISCOVERY_PACKET_BYTES:
+                        continue
+                    sender_ip = sender[0]
+                    if not is_lan_ipv4(sender_ip):
+                        if not (allow_loopback and sender_ip == "127.0.0.1"):
+                            continue
+                    try:
+                        reply = json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if type(reply) is not dict or reply.get("type") != "conduit_discover_reply":
+                        continue
+                    if not hmac.compare_digest(str(reply.get("nonce", "")), nonce):
+                        continue
+                    if reply.get("port") != server_port:
+                        continue
+                    reply_mac_hash = reply.get("mac_hash")
+                    reply_id_hash = reply.get("machine_id_hash")
+                    mac_ok = (
+                        expected_mac_hash is not None
+                        and isinstance(reply_mac_hash, str)
+                        and hmac.compare_digest(reply_mac_hash.casefold(), expected_mac_hash)
+                    )
+                    id_ok = (
+                        expected_id_hash is not None
+                        and isinstance(reply_id_hash, str)
+                        and hmac.compare_digest(reply_id_hash.casefold(), expected_id_hash)
+                    )
+                    if mac_ok or id_ok:
+                        return sender_ip
     except OSError:
         return None
     finally:
-        if sock is not None:
+        for sock, _dests in socket_targets:
             try:
                 sock.close()
             except OSError:
@@ -458,33 +689,45 @@ def resolve_saved_machine_ip(
     record,
     *,
     arp_lookup=arp_ips_for_mac,
-    mac_lookup=mac_for_ipv4,
+    mac_lookup=_send_arp_mac_for_ipv4,
     discover=discover_server_ip,
+    local_adapters=_local_ipv4_adapters,
 ):
-    """Resolve a saved server record to ``(ip, method)`` using MAC first, then discovery."""
+    """Resolve a saved server record strictly by MAC / machine identity (never saved IPs)."""
     if not isinstance(record, dict):
         return None, "unresolved"
     mac = normalize_mac(record.get("mac"))
-    last_ip = record.get("ip")
-    if isinstance(last_ip, str):
-        last_ip = last_ip.strip() or None
-    else:
-        last_ip = None
     port = record.get("port")
     machine_id = _normalized_machine_id(record.get("machine_id"))
 
     if mac is not None:
-        for candidate in arp_lookup(mac):
+        candidates = [c for c in arp_lookup(mac) if is_lan_ipv4(c)]
+        local_networks = []
+        if callable(local_adapters):
+            try:
+                local_networks = [
+                    adapter["network"]
+                    for adapter in local_adapters()
+                    if adapter.get("network") is not None
+                ]
+            except Exception:
+                local_networks = []
+        if local_networks:
+            def _subnet_rank(ip_str):
+                try:
+                    addr = ipaddress.IPv4Address(ip_str)
+                    return 0 if any(addr in net for net in local_networks) else 1
+                except ipaddress.AddressValueError:
+                    return 1
+
+            candidates.sort(key=_subnet_rank)
+        for candidate in candidates:
             if mac_lookup(candidate) == mac:
                 return candidate, "arp"
-        if is_lan_ipv4(last_ip) and mac_lookup(last_ip) == mac:
-            return last_ip, "arp_last_ip"
 
     if (mac is not None or machine_id is not None) and type(port) is int and 1 <= port <= 65533:
         discovered = discover(mac, port, machine_id=machine_id)
         if isinstance(discovered, str) and discovered.strip():
             return discovered.strip(), "lan_discovery"
 
-    if last_ip is not None:
-        return last_ip, "last_ip_fallback"
     return None, "unresolved"

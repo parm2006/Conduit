@@ -40,7 +40,7 @@ from app.error_codes import (
     format_error_code,
 )
 from app.preferences import UserPreferences
-from app.machine_network import resolve_saved_machine_ip
+from app.machine_network import normalize_mac, resolve_saved_machine_ip
 from app.ports import DEFAULT_BASE_PORT
 from app.version import PRODUCT_NAME, PRODUCT_VERSION
 from app.global_hotkey import GlobalHotkeyMonitor
@@ -91,45 +91,42 @@ def parse_port(value):
     return port if 1 <= port <= 65533 else None
 
 
-def _build_saved_server_display_map(saved_servers, legacy_hosts):
-    if saved_servers:
-        name_counts = {}
-        for entry in saved_servers:
-            key = (entry.get("name") or entry.get("ip") or "").strip().casefold()
-            if key:
-                name_counts[key] = name_counts.get(key, 0) + 1
-        labels = []
-        mapping = {}
-        for entry in saved_servers:
-            base_name = (entry.get("name") or entry.get("ip") or "").strip()
-            key = base_name.casefold()
-            label = base_name
-            if name_counts.get(key, 0) > 1:
-                suffix = entry["mac"][-5:] if entry.get("mac") else entry.get("ip")
-                if suffix:
-                    label = f"{base_name} ({suffix})"
-            if label in mapping:
-                label = f"{base_name} ({entry.get('ip', '')})"
-            labels.append(label)
-            mapping[label] = dict(entry)
-        return labels, mapping
-
+def _build_saved_server_display_map(saved_servers, legacy_hosts=None):
+    del legacy_hosts
+    if not saved_servers:
+        return [], {}
+    name_counts = {}
+    for entry in saved_servers:
+        key = (entry.get("name") or entry.get("mac") or "").strip().casefold()
+        if key:
+            name_counts[key] = name_counts.get(key, 0) + 1
     labels = []
     mapping = {}
-    for host in legacy_hosts or ():
-        ip = host.get("ip")
-        port = host.get("port")
-        if not ip:
+    for entry in saved_servers:
+        base_name = (entry.get("name") or entry.get("mac") or "").strip()
+        if not base_name:
             continue
-        labels.append(ip)
-        mapping[ip] = {
-            "role": "server",
-            "mac": None,
-            "name": None,
-            "ip": ip,
-            "port": port,
-        }
+        key = base_name.casefold()
+        label = base_name
+        if name_counts.get(key, 0) > 1 and entry.get("mac"):
+            label = f"{base_name} ({entry['mac'][-5:]})"
+        if label in mapping and entry.get("mac"):
+            label = f"{base_name} ({entry['mac']})"
+        labels.append(label)
+        mapping[label] = dict(entry)
     return labels, mapping
+
+
+def _displays_match_layout(expected_group, actual_group):
+    expected_sig = tuple(
+        (d.display_id, d.rect, d.dpi_percent, d.orientation, d.primary, d.enabled)
+        for d in expected_group.displays
+    )
+    actual_sig = tuple(
+        (d.display_id, d.rect, d.dpi_percent, d.orientation, d.primary, d.enabled)
+        for d in actual_group.displays
+    )
+    return expected_sig == actual_sig
 
 
 def save_role_safely(preferences, role):
@@ -458,6 +455,10 @@ class ConduitGUI(ctk.CTk):
         self.server = None
         self.client = None
         self.preferences = UserPreferences()
+        try:
+            self.preferences.purge_legacy_ips()
+        except Exception as error:
+            logger.error("Could not clean legacy IP preferences (%s)", error_name(error))
         self.firewall_onboarding = FirewallOnboarding(
             scheduler=lambda callback: self.after(0, callback),
         )
@@ -465,8 +466,16 @@ class ConduitGUI(ctk.CTk):
         self._firewall_start_warning = None
         saved_role = self.preferences.load_role()
         self.legacy_layout_position = self.preferences.load_client_position()
-        self.known_hosts = self.load_known_hosts()
+        self.known_hosts = []
         self._saved_server_display_map = {}
+        self._client_auto_reconnect_target = None
+        self._client_auto_reconnect_timer = None
+        self._client_auto_reconnect_attempt = 0
+        self._client_auto_reconnecting = False
+        self._auto_restore_topology_snapshot = None
+        self._auto_restore_machine_ids = set()
+        self._auto_restore_warning_timer = None
+        self._auto_restoring_topology = False
         self.overlay_center_x = self.winfo_screenwidth() // 2
         self.overlay_center_y = self.winfo_screenheight() // 2
         self.overlay = None
@@ -607,21 +616,20 @@ class ConduitGUI(ctk.CTk):
         self.remote_mode_toggle.pack(side='bottom', pady=12)
         
         # Client UI
-        self.client_ip_label = ctk.CTkLabel(self.tab_client, text="Server (name or IP):")
+        self.client_ip_label = ctk.CTkLabel(self.tab_client, text="Server (name, MAC, or IP):")
         self.client_ip_label.pack(pady=5)
 
         saved_servers = self.load_saved_servers()
         server_labels, self._saved_server_display_map = _build_saved_server_display_map(
             saved_servers,
-            self.known_hosts,
         )
         if server_labels:
             default_ip = server_labels[0]
             ip_list = server_labels
             default_record = self._saved_server_display_map.get(default_ip)
         else:
-            default_ip = "127.0.0.1"
-            ip_list = ["127.0.0.1"]
+            default_ip = ""
+            ip_list = []
             default_record = None
 
         self.client_ip_entry = ctk.CTkComboBox(self.tab_client, values=ip_list, command=self.on_ip_select)
@@ -629,14 +637,14 @@ class ConduitGUI(ctk.CTk):
         self.client_ip_entry.pack(pady=(5, 2))
         enable_textbox_qol(self.client_ip_entry)
 
-        initial_ip_hint = (
-            f"IP: {default_record['ip']}"
-            if default_record is not None and default_record.get("name")
+        initial_mac_hint = (
+            f"MAC: {default_record['mac']}"
+            if default_record is not None and default_record.get("mac")
             else ""
         )
         self.client_resolved_ip_label = ctk.CTkLabel(
             self.tab_client,
-            text=initial_ip_hint,
+            text=initial_mac_hint,
             text_color="#a0a0a0",
             font=("Segoe UI", 11),
             height=16,
@@ -648,8 +656,6 @@ class ConduitGUI(ctk.CTk):
         self.client_port_entry = ctk.CTkEntry(self.tab_client)
         if default_record is not None and default_record.get("port") is not None:
             default_port = str(default_record["port"])
-        elif self.known_hosts:
-            default_port = str(self.known_hosts[0]['port'])
         else:
             default_port = str(DEFAULT_BASE_PORT)
         self.client_port_entry.insert(0, default_port)
@@ -714,10 +720,6 @@ class ConduitGUI(ctk.CTk):
         )
 
     def load_known_hosts(self):
-        try:
-            return self.preferences.load_successful_hosts()
-        except Exception as error:
-            logger.error("Failed to load known hosts (%s)", error_name(error))
         return []
 
     def load_saved_servers(self):
@@ -732,23 +734,27 @@ class ConduitGUI(ctk.CTk):
         if label is not None:
             label.configure(text=text)
 
-    def _refresh_saved_server_dropdown(self, *, selected_mac=None, selected_ip=None):
+    def _selected_saved_server_mac_hint(self):
+        entry = self.__dict__.get("client_ip_entry")
+        if entry is None:
+            return ""
+        choice = entry.get().strip()
+        record = (self.__dict__.get("_saved_server_display_map") or {}).get(choice)
+        if record is not None and record.get("mac"):
+            return f"MAC: {record['mac']}"
+        return ""
+
+    def _refresh_saved_server_dropdown(self, *, selected_mac=None, live_ip=None):
         saved_servers = self.load_saved_servers()
-        labels, display_map = _build_saved_server_display_map(
-            saved_servers,
-            self.__dict__.get("known_hosts", []),
-        )
+        labels, display_map = _build_saved_server_display_map(saved_servers)
         self._saved_server_display_map = display_map
         if not labels:
-            self._set_client_resolved_ip_hint("")
+            self._set_client_resolved_ip_hint(f"Connected IP: {live_ip}" if live_ip else "")
             return None
         chosen = labels[0]
         for label in labels:
             record = display_map[label]
             if selected_mac is not None and record.get("mac") == selected_mac:
-                chosen = label
-                break
-            if selected_mac is None and selected_ip is not None and record.get("ip") == selected_ip:
                 chosen = label
                 break
         chosen_record = display_map.get(chosen)
@@ -757,24 +763,14 @@ class ConduitGUI(ctk.CTk):
         if chosen_record is not None and chosen_record.get("port") is not None:
             self.client_port_entry.delete(0, 'end')
             self.client_port_entry.insert(0, str(chosen_record["port"]))
-        hint = (
-            f"IP: {chosen_record['ip']}"
-            if chosen_record is not None and chosen_record.get("name")
-            else ""
-        )
+        if live_ip:
+            hint = f"Connected IP: {live_ip}"
+        elif chosen_record is not None and chosen_record.get("mac"):
+            hint = f"MAC: {chosen_record['mac']}"
+        else:
+            hint = ""
         self._set_client_resolved_ip_hint(hint)
         return chosen
-
-    def save_known_host(self, ip, port):
-        try:
-            self.preferences.save_successful_host(ip, port)
-            self.known_hosts = self.preferences.load_successful_hosts()
-            self.client_ip_entry.configure(values=[h['ip'] for h in self.known_hosts])
-            self.client_ip_entry.set(self.known_hosts[0]['ip'])
-            self.client_port_entry.delete(0, 'end')
-            self.client_port_entry.insert(0, str(self.known_hosts[0]['port']))
-        except Exception as error:
-            logger.error("Failed to save known host (%s)", error_name(error))
 
     def on_ip_select(self, choice):
         display_map = self.__dict__.get("_saved_server_display_map") or {}
@@ -783,15 +779,10 @@ class ConduitGUI(ctk.CTk):
             if record.get("port") is not None:
                 self.client_port_entry.delete(0, 'end')
                 self.client_port_entry.insert(0, str(record["port"]))
-            hint = f"IP: {record['ip']}" if record.get("name") else ""
+            hint = f"MAC: {record['mac']}" if record.get("mac") else ""
             self._set_client_resolved_ip_hint(hint)
             return
-        for host in self.__dict__.get("known_hosts", ()):
-            if host['ip'] == choice:
-                self.client_port_entry.delete(0, 'end')
-                self.client_port_entry.insert(0, str(host['port']))
-                self._set_client_resolved_ip_hint("")
-                break
+        self._set_client_resolved_ip_hint("")
 
     def _schedule_firewall_refresh(self):
         token = self._firewall_refresh_token
@@ -1154,7 +1145,88 @@ class ConduitGUI(ctk.CTk):
                 error_code=SERVER_START_FAILED,
             )
 
+    def _cancel_client_auto_reconnect(self):
+        timer = self.__dict__.get("_client_auto_reconnect_timer")
+        self._client_auto_reconnect_timer = None
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+        self._client_auto_reconnect_target = None
+        self._client_auto_reconnect_attempt = 0
+        self._client_auto_reconnecting = False
+
+    def _schedule_client_auto_reconnect(self):
+        if self.__dict__.get("_close_started", False):
+            return
+        target = self.__dict__.get("_client_auto_reconnect_target")
+        if target is None:
+            return
+        existing = self.__dict__.get("_client_auto_reconnect_timer")
+        if existing is not None:
+            try:
+                self.after_cancel(existing)
+            except Exception:
+                pass
+            self._client_auto_reconnect_timer = None
+        attempt = self.__dict__.get("_client_auto_reconnect_attempt", 0)
+        delays_ms = (1000, 2000, 3000, 5000)
+        delay = delays_ms[min(attempt, len(delays_ms) - 1)]
+        self._client_auto_reconnect_attempt = attempt + 1
+        self._client_auto_reconnecting = True
+        self._client_auto_reconnect_timer = self.after(delay, self._attempt_client_auto_reconnect)
+
+    def _attempt_client_auto_reconnect(self):
+        self._client_auto_reconnect_timer = None
+        if (
+            self.__dict__.get("_close_started", False)
+            or not self.__dict__.get("_client_auto_reconnecting", False)
+        ):
+            return
+        target = self.__dict__.get("_client_auto_reconnect_target")
+        if target is None:
+            self._client_auto_reconnecting = False
+            return
+        saved_record = None
+        if target.get("mac") or target.get("machine_id"):
+            saved_record = {
+                "role": "server",
+                "mac": target.get("mac"),
+                "name": target.get("name"),
+                "port": target.get("port"),
+                "machine_id": target.get("machine_id"),
+            }
+            target_text = target.get("name") or target.get("mac") or ""
+        elif target.get("manual_ip"):
+            target_text = target["manual_ip"]
+        else:
+            self._cancel_client_auto_reconnect()
+            return
+        self._start_client_connection(
+            target_text=target_text,
+            port=target["port"],
+            password=target["password"],
+            saved_record=saved_record,
+            auto_reconnect=True,
+        )
+
+    def _clear_auto_restore_topology(self):
+        timer = self.__dict__.get("_auto_restore_warning_timer")
+        self._auto_restore_warning_timer = None
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+        self._auto_restore_topology_snapshot = None
+        ids = self.__dict__.get("_auto_restore_machine_ids")
+        if ids is not None:
+            ids.clear()
+        self._auto_restoring_topology = False
+
     def connect_client(self):
+        self._cancel_client_auto_reconnect()
         target_text = self.client_ip_entry.get().strip()
         port = parse_port(self.client_port_entry.get())
         if port is None:
@@ -1176,22 +1248,58 @@ class ConduitGUI(ctk.CTk):
 
         display_map = self.__dict__.get("_saved_server_display_map") or {}
         saved_record = None
-        if target_text in display_map and display_map[target_text].get("name"):
+        if target_text in display_map and display_map[target_text].get("mac"):
             saved_record = dict(display_map[target_text])
         else:
             prefs = self.__dict__.get("preferences")
             if target_text and prefs is not None and hasattr(prefs, "find_saved_machine"):
-                saved_record = prefs.find_saved_machine("server", name=target_text)
-        expected_mac = saved_record.get("mac") if saved_record else None
-        if expected_mac is None and target_text:
-            prefs = self.__dict__.get("preferences")
-            if prefs is not None and hasattr(prefs, "find_saved_machine"):
-                by_ip = prefs.find_saved_machine("server", ip=target_text)
-                if by_ip is not None:
-                    expected_mac = by_ip.get("mac")
+                saved_record = (
+                    prefs.find_saved_machine("server", name=target_text)
+                    or prefs.find_saved_machine("server", mac=target_text)
+                )
+        if saved_record is None and not target_text:
+            self._set_status(
+                "Status: Enter the Server IP address, name, or MAC address.",
+                "red",
+                error_code=CLIENT_CONNECTION_FAILED,
+            )
+            return
+        if saved_record is None:
+            direct_mac = normalize_mac(target_text)
+            if direct_mac is not None:
+                saved_record = {
+                    "role": "server",
+                    "mac": direct_mac,
+                    "name": None,
+                    "port": port,
+                    "machine_id": None,
+                }
+        self._start_client_connection(
+            target_text=target_text,
+            port=port,
+            password=password,
+            saved_record=saved_record,
+            auto_reconnect=False,
+        )
 
-        if self.client:
-            self.client.disconnect()
+    def _start_client_connection(
+        self,
+        *,
+        target_text,
+        port,
+        password,
+        saved_record=None,
+        auto_reconnect=False,
+    ):
+        expected_mac = saved_record.get("mac") if saved_record else None
+
+        previous_client = self.__dict__.get("client")
+        self.client = None
+        if previous_client is not None:
+            try:
+                previous_client.disconnect()
+            except Exception:
+                pass
             
         client = ConduitClient(
             password=password,
@@ -1236,7 +1344,11 @@ class ConduitGUI(ctk.CTk):
         screen_width = self.winfo_screenwidth()
         screen_height = self.winfo_screenheight()
         client.set_screen_size(screen_width, screen_height)
-        self.client_connect_btn.configure(state="disabled")
+        if auto_reconnect:
+            self.client_connect_btn.pack_forget()
+            self.client_disconnect_btn.pack(pady=10)
+        else:
+            self.client_connect_btn.configure(state="disabled")
 
         def start_connect(target_ip):
             def _on_connect_result(success, error_msg):
@@ -1252,41 +1364,48 @@ class ConduitGUI(ctk.CTk):
         if saved_record is not None and (saved_record.get("mac") or saved_record.get("machine_id")):
             record_for_resolve = dict(saved_record)
             record_for_resolve["port"] = port
-            label_name = record_for_resolve.get("name") or target_text
-            self._set_status(
-                f"Status: Locating {label_name}...",
-                "orange",
-                error_code=OK,
-            )
+            label_name = record_for_resolve.get("name") or record_for_resolve.get("mac") or target_text
+            mac_text = record_for_resolve.get("mac")
+            self._set_client_resolved_ip_hint(f"MAC: {mac_text}" if mac_text else "")
+            if not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
+                prefix = "Reconnecting to" if auto_reconnect else "Locating"
+                self._set_status(
+                    f"Status: {prefix} {label_name}...",
+                    "orange",
+                    error_code=OK,
+                )
 
             def resolve_and_connect():
                 resolved_ip, _method = resolve_saved_machine_ip(record_for_resolve)
 
                 def on_resolved():
-                    if self.client is not client:
+                    if self.client is not client or self.__dict__.get("_close_started", False):
                         return
                     if resolved_ip is None:
+                        self.client = None
                         try:
                             client.disconnect()
                         except Exception:
                             pass
+                        self.client = client
                         self._handle_connect_result(
                             client,
                             False,
                             (
                                 f"Could not find {label_name} on the local network. "
-                                "Enter its current IP address to reconnect."
+                                "Make sure Conduit Server is running on the same network, "
+                                "or enter its current IP once."
                             ),
                             target_text,
                             port,
                         )
                         return
-                    self._set_client_resolved_ip_hint(f"IP: {resolved_ip}")
-                    self._set_status(
-                        f"Status: Connecting to {label_name} ({resolved_ip}:{port})...",
-                        "orange",
-                        error_code=OK,
-                    )
+                    if not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
+                        self._set_status(
+                            f"Status: Connecting to {label_name}...",
+                            "orange",
+                            error_code=OK,
+                        )
                     start_connect(resolved_ip)
 
                 self.after(0, on_resolved)
@@ -1299,11 +1418,12 @@ class ConduitGUI(ctk.CTk):
             return
 
         self._set_client_resolved_ip_hint("")
-        self._set_status(
-            f"Status: Connecting to {target_text}:{port}...",
-            "orange",
-            error_code=OK,
-        )
+        if not auto_reconnect:
+            self._set_status(
+                f"Status: Connecting to {target_text}:{port}...",
+                "orange",
+                error_code=OK,
+            )
         start_connect(target_text)
 
     def _handle_connect_result(self, source, success, error_msg, ip, port):
@@ -1312,6 +1432,15 @@ class ConduitGUI(ctk.CTk):
         self.client_connect_btn.configure(state="normal")
         self._is_reloading = False
         if success:
+            self._client_auto_reconnect_attempt = 0
+            self._client_auto_reconnecting = False
+            timer = self.__dict__.get("_client_auto_reconnect_timer")
+            self._client_auto_reconnect_timer = None
+            if timer is not None:
+                try:
+                    self.after_cancel(timer)
+                except Exception:
+                    pass
             save_role_safely(self.preferences, "client")
             control = getattr(source, "control_network", None)
             info = (getattr(control, "session_info", None) or {}) if control is not None else {}
@@ -1320,16 +1449,28 @@ class ConduitGUI(ctk.CTk):
             server_mac = info.get("server_mac_address")
             server_machine_id = info.get("server_machine_id")
             server_fp = info.get("server_fingerprint")
+            saved_pw = getattr(source, "password", "")
+            if not saved_pw and "client_password_entry" in self.__dict__:
+                try:
+                    saved_pw = self.client_password_entry.get()
+                except Exception:
+                    saved_pw = ""
+            self._client_auto_reconnect_target = {
+                "mac": server_mac,
+                "name": server_name or server_mac or connected_ip,
+                "port": port,
+                "machine_id": server_machine_id,
+                "password": saved_pw,
+                "manual_ip": None if (server_mac or server_machine_id) else connected_ip,
+            }
 
-            self.save_known_host(connected_ip, port)
-            if server_name or server_mac:
+            if server_mac:
                 saved = None
                 try:
                     saved = self.preferences.save_machine(
                         "server",
                         mac=server_mac,
-                        name=server_name or connected_ip,
-                        ip=connected_ip,
+                        name=server_name or server_mac,
                         port=port,
                         machine_id=server_machine_id,
                         fingerprint=server_fp,
@@ -1338,18 +1479,21 @@ class ConduitGUI(ctk.CTk):
                     logger.error("Failed to save server machine (%s)", error_name(error))
                 self._refresh_saved_server_dropdown(
                     selected_mac=(saved or {}).get("mac") or server_mac,
-                    selected_ip=connected_ip,
+                    live_ip=connected_ip,
                 )
-                shown_name = (saved or {}).get("name") or server_name or connected_ip
-                self._set_client_resolved_ip_hint(f"IP: {connected_ip}")
+                shown_name = (saved or {}).get("name") or server_name or server_mac
+                self._set_client_resolved_ip_hint(f"Connected IP: {connected_ip}")
                 self._set_status(
                     f"Status: Connected to {shown_name} ({connected_ip}:{port})",
                     "green",
                     error_code=OK,
                 )
             else:
+                if "client_resolved_ip_label" in self.__dict__:
+                    self._set_client_resolved_ip_hint(f"Connected IP: {connected_ip}")
+                label = f"{server_name} ({connected_ip}:{port})" if server_name else f"{connected_ip}:{port}"
                 self._set_status(
-                    f"Status: Connected to {connected_ip}:{port}",
+                    f"Status: Connected to {label}",
                     "green",
                     error_code=OK,
                 )
@@ -1359,6 +1503,50 @@ class ConduitGUI(ctk.CTk):
             toast = self.__dict__.get("topology_toast")
             if toast is not None:
                 toast.hide()
+            if (
+                self.__dict__.get("_client_auto_reconnecting", False)
+                and self.__dict__.get("_client_auto_reconnect_target") is not None
+                and not self.__dict__.get("_close_started", False)
+            ):
+                from app.network import (
+                    IncorrectPassword,
+                    PairingDeclined,
+                    PairingRequired,
+                    PeerIdentityChanged,
+                    ServerAtCapacity,
+                )
+
+                control = getattr(source, "control_network", None)
+                last_error = getattr(control, "last_error", None)
+                if not isinstance(
+                    last_error,
+                    (
+                        IncorrectPassword,
+                        PairingDeclined,
+                        PairingRequired,
+                        PeerIdentityChanged,
+                        ServerAtCapacity,
+                    ),
+                ):
+                    if self.client is source:
+                        self.client = None
+                    if self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
+                        target_name = (
+                            self._client_auto_reconnect_target.get("name")
+                            or "Server"
+                        )
+                        self._set_status(
+                            f"Status: Reconnecting to {target_name}...\n{error_msg}",
+                            "orange",
+                            error_code=CLIENT_CONNECTION_FAILED,
+                        )
+                        self.ensure_visible()
+                    self._schedule_client_auto_reconnect()
+                    return
+                self._cancel_client_auto_reconnect()
+                self.client_disconnect_btn.pack_forget()
+                self.client_connect_btn.pack(pady=10)
+                self.ensure_visible()
             self._set_status(
                 f"Status: Connection failed\n{error_msg}",
                 "red",
@@ -1460,6 +1648,7 @@ class ConduitGUI(ctk.CTk):
         return session_ids
 
     def stop_server(self):
+        self._clear_auto_restore_topology()
         self._close_remote_view()
         toggle = self.__dict__.get('remote_mode_toggle')
         if toggle is not None:
@@ -1504,11 +1693,13 @@ class ConduitGUI(ctk.CTk):
         self._set_status("Status: Server stopped", "gray", error_code=OK)
         self.ensure_visible()
 
-    def disconnect_client(self, target_client=None):
+    def disconnect_client(self, target_client=None, *, _preserve_auto_reconnect=False):
         if target_client is not None and self.client is not target_client:
             return
         if target_client is None:
             self._is_reloading = False
+        if not _preserve_auto_reconnect:
+            self._cancel_client_auto_reconnect()
         self._hide_connection_toasts()
         client = self.client if target_client is None else target_client
         if self.client is client:
@@ -1522,10 +1713,11 @@ class ConduitGUI(ctk.CTk):
                 except Exception:
                     pass
             client.disconnect()
-        if self.client is None:
+        if self.client is None and not _preserve_auto_reconnect:
             self.client_disconnect_btn.pack_forget()
             self.client_connect_btn.pack(pady=10)
             self.client_connect_btn.configure(state="normal")
+            self._set_client_resolved_ip_hint(self._selected_saved_server_mac_hint())
             self._set_status("Status: Disconnected", "gray", error_code=OK)
             self.ensure_visible()
 
@@ -1547,8 +1739,8 @@ class ConduitGUI(ctk.CTk):
     def _save_connected_client_machine(self, session, *, windows_name=None):
         if session is None:
             return
-        peer_ip = getattr(session, "peer_address", None)
-        if not peer_ip:
+        peer_mac = getattr(session, "peer_mac", None)
+        if not peer_mac:
             return
         prefs = self.__dict__.get("preferences")
         if prefs is None or not hasattr(prefs, "save_machine"):
@@ -1556,9 +1748,8 @@ class ConduitGUI(ctk.CTk):
         try:
             prefs.save_machine(
                 "client",
-                mac=getattr(session, "peer_mac", None),
-                name=windows_name or getattr(session, "windows_name", None) or peer_ip,
-                ip=peer_ip,
+                mac=peer_mac,
+                name=windows_name or getattr(session, "windows_name", None) or peer_mac,
                 machine_id=getattr(session, "peer_identity", None),
             )
         except Exception as error:
@@ -1572,13 +1763,18 @@ class ConduitGUI(ctk.CTk):
             self._set_status(
                 "Status: Client Connected!", "green", error_code=OK
             )
+            auto_restoring_peer = False
             if self.server is server and server is not None and session_id is not None:
                 registry = getattr(server, "session_registry", None)
                 session = registry.get(session_id) if registry is not None else None
                 self._save_connected_client_machine(session)
+                peer_id = getattr(session, "peer_identity", None) if session is not None else None
+                if peer_id and peer_id in self.__dict__.get("_auto_restore_machine_ids", set()):
+                    auto_restoring_peer = True
+            if not auto_restoring_peer:
+                self.ensure_visible()
 
         self.after(0, on_gui)
-        self.ensure_visible()
 
     def _on_server_display_inventory(self, source, data):
         if self.server is not source:
@@ -1638,6 +1834,48 @@ class ConduitGUI(ctk.CTk):
                         placement[1],
                     )
                     self.topology_editor._render()
+            auto_ids = self.__dict__.get("_auto_restore_machine_ids")
+            auto_snapshot = self.__dict__.get("_auto_restore_topology_snapshot")
+            if (
+                not display_changed
+                and auto_ids is not None
+                and group.machine_id in auto_ids
+                and auto_snapshot is not None
+                and self.__dict__.get("_reload_restore_pending") is None
+            ):
+                saved_placed = next(
+                    (
+                        placed
+                        for placed in auto_snapshot.machines
+                        if placed.group.machine_id == group.machine_id
+                    ),
+                    None,
+                )
+                if saved_placed is not None and _displays_match_layout(saved_placed.group, group):
+                    self.topology_editor.state.move_machine(
+                        group.machine_id,
+                        saved_placed.x,
+                        saved_placed.y,
+                    )
+                    self.topology_editor._render()
+                    auto_ids.discard(group.machine_id)
+                    if not auto_ids:
+                        timer = self.__dict__.get("_auto_restore_warning_timer")
+                        self._auto_restore_warning_timer = None
+                        if timer is not None:
+                            try:
+                                self.after_cancel(timer)
+                            except Exception:
+                                pass
+                        warning_toast = self.__dict__.get("display_warning_toast")
+                        if warning_toast is not None:
+                            warning_toast.hide()
+                        self._auto_restore_topology_snapshot = None
+                        self._auto_restoring_topology = True
+                        self.topology_editor.apply_current_draft()
+                else:
+                    self._clear_auto_restore_topology()
+                    self.ensure_visible()
             if (
                 session is None
                 and self.topology_editor.state.active.version == 0
@@ -1973,7 +2211,18 @@ class ConduitGUI(ctk.CTk):
         )
 
     def _on_topology_apply(self, result, candidate):
+        if (
+            not self.__dict__.get("_auto_restoring_topology", False)
+            and not self.__dict__.get("_reload_auto_applying", False)
+        ):
+            self._clear_auto_restore_topology()
         if not result.is_valid:
+            auto_restoring = bool(
+                self.__dict__.get("_auto_restoring_topology", False)
+            )
+            self._auto_restoring_topology = False
+            if auto_restoring:
+                self.ensure_visible()
             self._reveal_reload_layout_failure()
             self._set_status(
                 "Status: Layout is not connected. Move every Client onto a full grid edge.",
@@ -2008,12 +2257,14 @@ class ConduitGUI(ctk.CTk):
             )
             return False
         try:
+            self._auto_restoring_topology = False
             self.preferences.save_active_topology(candidate)
             self._set_status(
                 "Status: Machine layout reset", "green", error_code=OK
             )
             return True
         except Exception as error:
+            self._auto_restoring_topology = False
             logger.error("Could not apply topology (%s)", error_name(error))
             self._set_status(
                 "Status: Layout could not be applied. The previous layout is still active.",
@@ -2028,7 +2279,13 @@ class ConduitGUI(ctk.CTk):
         reload_auto_applying = bool(
             self.__dict__.get("_reload_auto_applying", False)
         )
+        auto_restoring = bool(
+            self.__dict__.get("_auto_restoring_topology", False)
+        )
         if not success:
+            self._auto_restoring_topology = False
+            if auto_restoring:
+                self.ensure_visible()
             self._reveal_reload_layout_failure()
             self._set_status(
                 "Status: Client did not accept the layout. The previous layout is still active.",
@@ -2040,6 +2297,7 @@ class ConduitGUI(ctk.CTk):
         self.topology_editor.state.commit(candidate)
         self._sync_remote_primary(candidate)
         self._reload_auto_applying = False
+        self._auto_restoring_topology = False
         self._set_topology_action_mode("reset")
         applied_machine_ids = {
             placed.group.machine_id for placed in candidate.machines
@@ -2065,7 +2323,7 @@ class ConduitGUI(ctk.CTk):
         self._set_status(
             "Status: Machine layout reset", "green", error_code=OK
         )
-        if not reload_auto_applying:
+        if not reload_auto_applying and not auto_restoring:
             notice = self.__dict__.get("display_warning_toast")
             show_notice = (
                 None if notice is None else getattr(
@@ -2083,6 +2341,7 @@ class ConduitGUI(ctk.CTk):
                 toggle_background()
 
     def _on_topology_cancel(self):
+        self._clear_auto_restore_topology()
         self._pending_topology_rescan = None
         server = self.server
         if server is not None and getattr(server, "routing_suspended", False):
@@ -2194,9 +2453,12 @@ class ConduitGUI(ctk.CTk):
         )
         if session_id is not None:
             self._intentional_disconnect_ids().discard(session_id)
+        if intentional_disconnect:
+            self._clear_auto_restore_topology()
         editor = self.__dict__.get("topology_editor")
+        machine_id = data.get("peer_identity")
+        auto_restore_candidate = False
         if editor is not None:
-            machine_id = data.get("peer_identity")
             if machine_id and not windows_name:
                 windows_name = next(
                     (
@@ -2206,6 +2468,15 @@ class ConduitGUI(ctk.CTk):
                     ),
                     None,
                 )
+            active_topology = getattr(getattr(editor, "state", None), "active", None)
+            if (
+                not intentional_disconnect
+                and machine_id
+                and active_topology is not None
+                and machine_id != active_topology.server_id
+                and any(placed.group.machine_id == machine_id for placed in active_topology.machines)
+            ):
+                auto_restore_candidate = True
 
             def remove_disconnected_client():
                 if machine_id:
@@ -2219,23 +2490,51 @@ class ConduitGUI(ctk.CTk):
                     and hasattr(state, "reconcile_draft")
                 ):
                     self._reconcile_ready_topology_draft(source)
-                if windows_name and not intentional_disconnect:
+                if auto_restore_candidate and not self.__dict__.get("_close_started", False):
+                    if self.__dict__.get("_auto_restore_topology_snapshot") is None:
+                        self._auto_restore_topology_snapshot = active_topology
+                    self.__dict__.setdefault("_auto_restore_machine_ids", set()).add(machine_id)
+                    existing_timer = self.__dict__.get("_auto_restore_warning_timer")
+                    if existing_timer is not None:
+                        try:
+                            self.after_cancel(existing_timer)
+                        except Exception:
+                            pass
+
+                    def show_delayed_warning():
+                        self._auto_restore_warning_timer = None
+                        if self.server is source and machine_id in self.__dict__.get("_auto_restore_machine_ids", set()):
+                            if windows_name:
+                                self._show_client_disconnect_warning(windows_name)
+                            self.ensure_visible()
+
+                    self._auto_restore_warning_timer = self.after(8000, show_delayed_warning)
+                elif windows_name and not intentional_disconnect:
                     self._show_client_disconnect_warning(windows_name)
 
             self.after(0, remove_disconnected_client)
         if source:
             def show_reset_required_if_active():
                 if self.server is source:
-                    self._set_status(
-                        "Status: Client disconnected. Mouse routing is paused; reconnect the layout and press Reset.",
-                        "orange",
-                        error_code=CLIENT_TOPOLOGY_DISCONNECTED,
-                        client_name=windows_name,
-                        client_specific=True,
-                    )
+                    if auto_restore_candidate:
+                        label = windows_name or "Client"
+                        self._set_status(
+                            f"Status: {label} connection interrupted. Waiting for automatic reconnect...",
+                            "orange",
+                            error_code=OK,
+                        )
+                    else:
+                        self._set_status(
+                            "Status: Client disconnected. Mouse routing is paused; reconnect the layout and press Reset.",
+                            "orange",
+                            error_code=CLIENT_TOPOLOGY_DISCONNECTED,
+                            client_name=windows_name,
+                            client_specific=True,
+                        )
 
             self.after(0, show_reset_required_if_active)
-        self.ensure_visible()
+        if intentional_disconnect or not auto_restore_candidate:
+            self.ensure_visible()
 
     def _set_status(
         self,
@@ -2469,6 +2768,9 @@ class ConduitGUI(ctk.CTk):
                 self._intentional_disconnect_ids().add(session_id)
             if reason == 'server_stopping':
                 self._expected_server_stop = True
+                self.after(0, self._cancel_client_auto_reconnect)
+            elif reason == 'client_disconnecting':
+                self.after(0, self._clear_auto_restore_topology)
             logger.info(
                 "[GUI] Intentional peer shutdown notice received (%s). "
                 "Clearing connection toasts.",
@@ -2492,33 +2794,34 @@ class ConduitGUI(ctk.CTk):
                 if prefs is not None and hasattr(prefs, "find_saved_machine"):
                     record = (
                         prefs.find_saved_machine("server", name=host)
-                        or prefs.find_saved_machine("server", ip=host)
+                        or prefs.find_saved_machine("server", mac=host)
                     )
             store = self.client.trust_store if self.client else None
             if store is None:
                 from app.trust import PeerTrustStore
                 store = PeerTrustStore()
             cleared = False
-            if record is not None:
-                if record.get("mac"):
-                    try:
-                        cleared = store.clear(store.mac_peer_id(record["mac"], port)) or cleared
-                    except ValueError:
-                        pass
-                if record.get("ip"):
-                    try:
-                        cleared = store.clear(store.peer_id(record["ip"], port)) or cleared
-                    except ValueError:
-                        pass
-            if host and not (record is not None and host == record.get("name")):
+            if record is not None and record.get("mac"):
+                try:
+                    cleared = store.clear(store.mac_peer_id(record["mac"], port)) or cleared
+                except ValueError:
+                    pass
+            if host and (record is None or host != record.get("name")):
                 try:
                     cleared = store.clear(store.peer_id(host, port)) or cleared
                 except ValueError:
                     pass
                 from app.machine_network import mac_for_ipv4
-                observed_mac = mac_for_ipv4(host)
-                if observed_mac is not None:
-                    cleared = store.clear(store.mac_peer_id(observed_mac, port)) or cleared
+                direct_mac = normalize_mac(host)
+                if direct_mac is not None:
+                    try:
+                        cleared = store.clear(store.mac_peer_id(direct_mac, port)) or cleared
+                    except ValueError:
+                        pass
+                else:
+                    observed_mac = mac_for_ipv4(host)
+                    if observed_mac is not None:
+                        cleared = store.clear(store.mac_peer_id(observed_mac, port)) or cleared
             message = "Saved identity cleared. Connect again to re-pair." if cleared else "No saved identity existed for this server."
             self._set_status(message, "orange", error_code=OK)
         except Exception as error:
@@ -2549,6 +2852,25 @@ class ConduitGUI(ctk.CTk):
         self._expected_server_stop = False
         if session_id is not None:
             self._intentional_disconnect_ids().discard(session_id)
+        if (
+            not intentional_disconnect
+            and not self.__dict__.get("_is_reloading", False)
+            and not self.__dict__.get("_close_started", False)
+            and self.__dict__.get("_client_auto_reconnect_target") is not None
+        ):
+            self.disconnect_client(target_client=source, _preserve_auto_reconnect=True)
+            target = self._client_auto_reconnect_target
+            mac_text = target.get("mac")
+            self._set_client_resolved_ip_hint(f"MAC: {mac_text}" if mac_text else "")
+            self.client_connect_btn.pack_forget()
+            self.client_disconnect_btn.pack(pady=10)
+            self._set_status(
+                f"Status: Connection lost. Reconnecting to {target.get('name') or 'Server'}...",
+                "orange",
+                error_code=OK,
+            )
+            self._schedule_client_auto_reconnect()
+            return
         self.disconnect_client(target_client=source)
         if not intentional_disconnect:
             self._show_client_disconnect_warning("Server")
@@ -2595,6 +2917,8 @@ class ConduitGUI(ctk.CTk):
         if self.__dict__.get("_close_started", False):
             return
         self._close_started = True
+        self._cancel_client_auto_reconnect()
+        self._clear_auto_restore_topology()
         self._close_remote_view()
         self.pairing_approval.shutdown()
         monitor = self.__dict__.get('global_hotkey_monitor')
@@ -2848,6 +3172,9 @@ class ConduitGUI(ctk.CTk):
                             except Exception:
                                 pass
                         canvas.update_idletasks()
+                        view = self.__dict__.get('remote_view')
+                        if view is not None and getattr(view, 'receiver', None) is not None:
+                            view.receiver.resize(*view.viewport)
                         entry_x = self.overlay_center_x
                         entry_y = self.overlay_center_y
                         target_rect, proj, pos = self._get_remote_geometry_and_projection()

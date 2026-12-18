@@ -4,6 +4,7 @@ import socket
 import ssl
 import threading
 import logging
+import os
 
 from app.crypto import load_identity
 from app.listener_socket import configure_listener_socket
@@ -33,12 +34,21 @@ logger = logging.getLogger(__name__)
 def _configure_file_socket(sock):
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except OSError:
+    except (OSError, AttributeError):
         pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, AttributeError):
+        pass
+    if os.name == "nt" and hasattr(sock, "ioctl") and hasattr(sock, "SIO_KEEPALIVE_VALS"):
+        try:
+            sock.ioctl(sock.SIO_KEEPALIVE_VALS, (1, 10000, 3000))
+        except (OSError, AttributeError, ValueError):
+            pass
     for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
         try:
             sock.setsockopt(socket.SOL_SOCKET, option, _SOCKET_BUFFER_BYTES)
-        except OSError:
+        except (OSError, AttributeError):
             pass
 
 
@@ -247,7 +257,7 @@ class FileLaneClient(_FileLane):
         super().__init__()
         self.peer_identity = peer_identity or windows_machine_id()
 
-    def connect(self, host, port, expected_fingerprint, token, session_id=None, timeout=3):
+    def connect(self, host, port, expected_fingerprint, token, session_id=None, timeout=10):
         logger.info("[file-lane] Client connecting to %s:%d (session %s)...", host, port, session_id[:8] if session_id else None)
         raw_sock = socket.create_connection((host, port), timeout=timeout)
         _configure_file_socket(raw_sock)
@@ -318,8 +328,8 @@ class FileLaneServer:
         *,
         key_password=None,
         identity=None,
-        handshake_timeout=3.0,
-        auth_timeout=10.0,
+        handshake_timeout=8.0,
+        auth_timeout=15.0,
         coordinator=None,
     ):
         self.host = host

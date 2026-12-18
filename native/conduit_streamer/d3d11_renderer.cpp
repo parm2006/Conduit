@@ -164,13 +164,18 @@ bool D3D11Renderer::SetupVideoProcessor(uint32_t src_width, uint32_t src_height)
     vpDesc.OutputFrameRate.Denominator = 1;
     vpDesc.OutputWidth = m_width;
     vpDesc.OutputHeight = m_height;
-    vpDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    vpDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
 
     HRESULT hr = m_video_device->CreateVideoProcessorEnumerator(&vpDesc, &m_vp_enumerator);
+    if (FAILED(hr)) {
+        vpDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = m_video_device->CreateVideoProcessorEnumerator(&vpDesc, &m_vp_enumerator);
+    }
     if (FAILED(hr)) return false;
 
     hr = m_video_device->CreateVideoProcessor(m_vp_enumerator.Get(), 0, &m_vp);
     if (FAILED(hr)) return false;
+    m_video_context->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc = {};
     outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -192,6 +197,17 @@ bool D3D11Renderer::SetupVideoProcessor(uint32_t src_width, uint32_t src_height)
 bool D3D11Renderer::RenderFrame(ID3D11Texture2D* pTexture, uint32_t src_width, uint32_t src_height, uint32_t subresource) {
     if (!pTexture || !m_swap_chain || !m_back_buffer) return false;
     if (m_latency_handle && WaitForSingleObjectEx(m_latency_handle, 100, FALSE) == WAIT_FAILED) return false;
+
+    if (m_hwnd) {
+        RECT rc = {};
+        if (GetClientRect(m_hwnd, &rc)) {
+            const uint32_t client_w = static_cast<uint32_t>((std::max)(0L, rc.right - rc.left));
+            const uint32_t client_h = static_cast<uint32_t>((std::max)(0L, rc.bottom - rc.top));
+            if (client_w > 1 && client_h > 1 && (client_w != m_width || client_h != m_height)) {
+                Resize(client_w, client_h);
+            }
+        }
+    }
 
     if (m_last_src_width != src_width || m_last_src_height != src_height || !m_vp) {
         if (!SetupVideoProcessor(src_width, src_height)) {

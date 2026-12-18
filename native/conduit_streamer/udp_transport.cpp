@@ -3,12 +3,17 @@
 #include "latency_trace.h"
 
 namespace {
-void PaceBurst(uint64_t start_us, uint16_t sent_frags, uint16_t total_fragments) {
-    if (total_fragments <= 8 || sent_frags >= total_fragments || (sent_frags % 4) != 0) {
+void PaceBurst(uint64_t start_us, uint16_t sent_frags, uint16_t total_fragments, bool is_keyframe) {
+    if (total_fragments <= 8 || sent_frags >= total_fragments) {
         return;
     }
-    const uint64_t raw_span = static_cast<uint64_t>(total_fragments) * 50ULL;
-    const uint64_t target_span_us = raw_span < 8000ULL ? raw_span : 8000ULL;
+    const uint16_t cadence = is_keyframe ? 2 : 4;
+    if ((sent_frags % cadence) != 0) {
+        return;
+    }
+    const uint64_t raw_span = static_cast<uint64_t>(total_fragments) * (is_keyframe ? 180ULL : 80ULL);
+    const uint64_t max_span = is_keyframe ? 24000ULL : 10000ULL;
+    const uint64_t target_span_us = raw_span < max_span ? raw_span : max_span;
     const uint64_t target_us = start_us + (static_cast<uint64_t>(sent_frags) * target_span_us) / total_fragments;
     while (conduit::QpcNowUs() < target_us) {
         SwitchToThread();
@@ -144,7 +149,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
         if (sent <= 0) {
             return false;
         }
-        PaceBurst(send_start_us, static_cast<uint16_t>(frag + 1), total_fragments);
+        PaceBurst(send_start_us, static_cast<uint16_t>(frag + 1), total_fragments, packet.is_keyframe);
     }
 
     return true;

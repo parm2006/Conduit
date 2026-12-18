@@ -442,6 +442,16 @@ static bool StartReceiverPipeline(StreamerReceiverState* state) {
         if (packed) {
             if (!state->renderer.Resize(static_cast<uint32_t>(packed >> 32), static_cast<uint32_t>(packed)))
                 throw std::runtime_error("Renderer resize failed");
+        } else if (state->target_hwnd) {
+            RECT rect = {};
+            if (GetClientRect(state->target_hwnd, &rect)) {
+                const uint32_t w = static_cast<uint32_t>((std::max)(0L, rect.right - rect.left));
+                const uint32_t h = static_cast<uint32_t>((std::max)(0L, rect.bottom - rect.top));
+                if (w > 1 && h > 1 && (w != state->renderer.GetWidth() || h != state->renderer.GetHeight())) {
+                    if (!state->renderer.Resize(w, h))
+                        throw std::runtime_error("Renderer resize failed");
+                }
+            }
         }
         if (state->need_keyframe.exchange(false))
             state->Notify(STREAMER_EVENT_NEED_KEYFRAME, "Stage1 recovery requests IDR");

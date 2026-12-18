@@ -89,6 +89,55 @@ class NetworkGenerationTests(unittest.TestCase):
         self.assertIs(node.sock, second)
         self.assertFalse(second.closed)
 
+    def test_streaming_chunk_progress_prevents_heartbeat_watchdog_timeout(self):
+        import json
+        import struct
+
+        payload = json.dumps({"type": "clipboard_sync", "text": "a" * 200000}).encode("utf-8")
+        frame = struct.pack(">I", len(payload)) + payload
+
+        class ChunkedSocket:
+            def __init__(self, data, chunk_size=32768, delay=0.05):
+                self._data = data
+                self._offset = 0
+                self._chunk_size = chunk_size
+                self._delay = delay
+                self.closed = False
+
+            def recv(self, max_bytes):
+                if self.closed or self._offset >= len(self._data):
+                    return b""
+                time.sleep(self._delay)
+                end = min(len(self._data), self._offset + min(max_bytes, self._chunk_size))
+                chunk = self._data[self._offset:end]
+                self._offset = end
+                return chunk
+
+            def sendall(self, data):
+                pass
+
+            def shutdown(self, how):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        received = []
+        done = threading.Event()
+        sock = ChunkedSocket(frame)
+        # Transfer takes ~0.35s (> 0.15s heartbeat_timeout), but each 32 KiB chunk arrives in 0.05s.
+        node = NetworkNode(heartbeat_interval=0.05, heartbeat_timeout=0.15)
+        node.register_callback("clipboard_sync", lambda data: (received.append(data), done.set()))
+        generation = node._attach_socket(sock)
+        reader = threading.Thread(target=node._receive_loop, args=(sock, generation), daemon=True)
+        reader.start()
+        try:
+            self.assertTrue(done.wait(2.0), "watchdog prematurely aborted an actively streaming transfer")
+            self.assertEqual(len(received[0]["text"]), 200000)
+        finally:
+            node.disconnect()
+            reader.join(timeout=1.0)
+
     def test_pairing_approval_has_a_deadline(self):
         blocker = threading.Event()
         client = NetworkClient(
@@ -621,11 +670,11 @@ class SecureControlConnectionTests(unittest.TestCase):
             )
             self.assertTrue(second_event.wait(3))
             self.assertEqual(second_result, [(True, None)])
-            # Backfilled IP pin should also commit after lane binding.
-            self.assertTrue(second_client.commit_peer_trust())
-            self.assertEqual(
-                self.trust.load(ip_peer), second_client.peer_certificate_fingerprint()
-            )
+            # Backfill of raw IP pins is disabled: trust stays strictly keyed by MAC.
+            self.assertFalse(second_client.commit_peer_trust())
+            mac_peer = self.trust.mac_peer_id(mac_addr, self.server.port)
+            self.assertIsNone(self.trust.load(ip_peer))
+            self.assertEqual(self.trust.load(mac_peer), real_fingerprint)
             second_client.disconnect()
 
         # Impostor server presenting a different certificate for the same MAC fails closed.
@@ -674,6 +723,86 @@ class SecureControlConnectionTests(unittest.TestCase):
                 self.assertIsInstance(impostor_client.last_error, PeerIdentityChanged)
         finally:
             impostor_server.stop()
+
+    def test_legacy_ip_trust_migrates_to_mac_only_and_clears_ip_entry(self):
+        mac_addr = "AA:BB:CC:11:22:33"
+        ip_peer = self.trust.peer_id("127.0.0.1", self.server.port)
+        mac_peer = self.trust.mac_peer_id(mac_addr, self.server.port)
+
+        with patch("app.network.mac_for_ipv4", return_value=mac_addr):
+            bootstrap_client, res = self.connect()
+            self.assertEqual(res, (True, None))
+            fp = bootstrap_client.peer_certificate_fingerprint()
+            bootstrap_client.disconnect()
+
+            deadline = time.monotonic() + 2
+            while self.server.connected and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            self.trust.clear(mac_peer)
+            self.trust.commit(ip_peer, fp)
+
+            def fail_if_prompted(_fingerprint, _peer):
+                raise AssertionError("Legacy IP pin should migrate without re-prompting")
+
+            migrated_client = NetworkClient(
+                "secret",
+                trust_store=self.trust,
+                fingerprint_approval=fail_if_prompted,
+                expected_mac=mac_addr,
+                handshake_timeout=1.0,
+                auth_timeout=1.0,
+            )
+            ev = threading.Event()
+            out = []
+            migrated_client.connect(
+                "127.0.0.1",
+                self.server.port,
+                lambda ok, err: (out.append((ok, err)), ev.set()),
+            )
+            self.assertTrue(ev.wait(3))
+            self.assertEqual(out, [(True, None)])
+            self.assertTrue(migrated_client.commit_peer_trust())
+            self.assertEqual(self.trust.load(mac_peer), fp)
+            self.assertIsNone(self.trust.load(ip_peer))
+            migrated_client.disconnect()
+
+    def test_receive_loop_delivers_messages_while_peer_streams_chunks_and_heartbeats(self):
+        self.server.heartbeat_interval = 0.08
+        self.server.heartbeat_timeout = 0.4
+        client, res = self.connect()
+        self.assertEqual(res, (True, None))
+        try:
+            received = []
+            done = threading.Event()
+
+            def on_ping(msg):
+                received.append(msg.get("seq"))
+                if len(received) >= 4:
+                    done.set()
+
+            client.register_callback("test_ping", on_ping)
+
+            def server_burst():
+                for seq in range(4):
+                    self.server.send_message(
+                        {
+                            "type": "test_ping",
+                            "seq": seq,
+                            "payload": "x" * 160000,
+                        }
+                    )
+                    time.sleep(0.05)
+
+            sender_thread = threading.Thread(target=server_burst, daemon=True)
+            sender_thread.start()
+            self.assertTrue(done.wait(3.0))
+            sender_thread.join(timeout=1.0)
+            self.assertEqual(received, [0, 1, 2, 3])
+            self.assertTrue(client.connected)
+            self.assertTrue(self.server.connected)
+        finally:
+            client.disconnect()
 
 
 if __name__ == "__main__":

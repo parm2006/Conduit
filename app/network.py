@@ -17,7 +17,7 @@ from app.ports import DEFAULT_BASE_PORT
 from app.listener_socket import configure_listener_socket
 from app.safe_errors import error_name, public_error_message
 from app.machine_identity import windows_machine_id
-from app.machine_network import local_mac_for_ip, mac_for_ipv4, normalize_mac
+from app.machine_network import is_lan_ipv4, local_mac_for_ip, mac_for_ipv4, normalize_mac
 from app.session import (
     AdmissionOutcome,
     CLIENT_SLOT_COLORS,
@@ -119,22 +119,46 @@ def _tls_client_context():
     return context
 
 
-def _read_exact(conn, size):
+_READ_CHUNK_SIZE = 65536
+_WRITE_CHUNK_SIZE = 65536
+
+
+def _configure_tcp_keepalive(sock):
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, AttributeError):
+        pass
+    if os.name == "nt" and hasattr(sock, "ioctl") and hasattr(sock, "SIO_KEEPALIVE_VALS"):
+        try:
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10000, 3000))
+        except (OSError, AttributeError, ValueError):
+            pass
+
+
+def _read_exact(conn, size, on_progress=None):
     data = bytearray()
     while len(data) < size:
-        packet = conn.recv(size - len(data))
+        packet = conn.recv(min(size - len(data), _READ_CHUNK_SIZE))
         if not packet:
             raise ConnectionError("connection closed")
         data.extend(packet)
+        if on_progress is not None:
+            on_progress()
     return bytes(data)
 
 
-def _read_message(conn, max_size=MAX_MESSAGE_SIZE):
-    size = _HEADER.unpack(_read_exact(conn, _HEADER.size))[0]
+def _read_message(conn, max_size=MAX_MESSAGE_SIZE, on_progress=None):
+    size = _HEADER.unpack(_read_exact(conn, _HEADER.size, on_progress=on_progress))[0]
     if size > max_size:
         raise NetworkProtocolError("message exceeds the size limit")
     try:
-        value = json.loads(_read_exact(conn, size).decode("utf-8"))
+        value = json.loads(
+            _read_exact(conn, size, on_progress=on_progress).decode("utf-8")
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise NetworkProtocolError("message contains invalid JSON") from error
     if not isinstance(value, dict):
@@ -157,7 +181,7 @@ def _write_message(conn, value):
 
 
 class NetworkNode:
-    def __init__(self, heartbeat_interval=2.0, heartbeat_timeout=15.0):
+    def __init__(self, heartbeat_interval=2.0, heartbeat_timeout=30.0):
         self.sock = None
         self.connected = False
         self.authenticated = False
@@ -169,6 +193,8 @@ class NetworkNode:
         self._heartbeat_interval = float(heartbeat_interval)
         self._heartbeat_timeout = float(heartbeat_timeout)
         self._heartbeat_stop = threading.Event()
+        self._heartbeat_wake = threading.Event()
+        self._heartbeat_ack_pending = False
         self._last_received = 0.0
         self._heartbeat_thread = None
         self._watchdog_thread = None
@@ -210,6 +236,7 @@ class NetworkNode:
         with self._state_lock:
             previous = self.sock
             previous_stop = self._heartbeat_stop
+            previous_wake = getattr(self, "_heartbeat_wake", None)
             self._generation += 1
             generation = self._generation
             self.sock = conn
@@ -217,13 +244,18 @@ class NetworkNode:
             self.authenticated = True
             self._last_received = time.monotonic()
             self._heartbeat_stop = threading.Event()
+            self._heartbeat_wake = threading.Event()
+            self._heartbeat_ack_pending = False
             heartbeat_stop = self._heartbeat_stop
+            heartbeat_wake = self._heartbeat_wake
         previous_stop.set()
+        if previous_wake is not None:
+            previous_wake.set()
         if previous is not None and previous is not conn:
             self._close_socket(previous)
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop,
-            args=(conn, generation, heartbeat_stop),
+            args=(conn, generation, heartbeat_stop, heartbeat_wake),
             daemon=True,
         )
         self._heartbeat_thread.start()
@@ -255,23 +287,54 @@ class NetworkNode:
             with self._send_lock:
                 if not self._is_current(conn, generation):
                     return False
-                conn.sendall(frame)
+                if len(frame) <= _WRITE_CHUNK_SIZE:
+                    conn.sendall(frame)
+                else:
+                    view = memoryview(frame)
+                    for offset in range(0, len(frame), _WRITE_CHUNK_SIZE):
+                        if not self._is_current(conn, generation):
+                            return False
+                        conn.sendall(view[offset:offset + _WRITE_CHUNK_SIZE])
             return True
         except Exception as error:
             logger.error("Network send failed (%s)", error_name(error))
             self._disconnect_socket(conn, generation)
             return False
 
+    def _touch_received(self, conn, generation):
+        with self._state_lock:
+            if self.sock is conn and self._generation == generation:
+                self._last_received = time.monotonic()
+
+    def _request_heartbeat_ack(self, conn, generation):
+        if self._send_lock.acquire(blocking=False):
+            try:
+                if not self._is_current(conn, generation):
+                    return
+                conn.sendall(_encode_message({"type": "__conduit_heartbeat_ack__"}))
+                return
+            except Exception as error:
+                logger.error("Network send failed (%s)", error_name(error))
+                self._disconnect_socket(conn, generation)
+                return
+            finally:
+                self._send_lock.release()
+        with self._state_lock:
+            if self.sock is not conn or self._generation != generation or not self.connected:
+                return
+            self._heartbeat_ack_pending = True
+            wake = self._heartbeat_wake
+        wake.set()
+
     def _receive_loop(self, conn, generation):
         try:
+            touch = lambda: self._touch_received(conn, generation)
             while self._is_current(conn, generation):
-                message = _read_message(conn)
-                with self._state_lock:
-                    if self.sock is conn and self._generation == generation:
-                        self._last_received = time.monotonic()
+                message = _read_message(conn, on_progress=touch)
+                self._touch_received(conn, generation)
                 event_type = message.get("type")
                 if event_type == "__conduit_heartbeat__":
-                    self.send_message({"type": "__conduit_heartbeat_ack__"})
+                    self._request_heartbeat_ack(conn, generation)
                     continue
                 if event_type == "__conduit_heartbeat_ack__":
                     continue
@@ -279,17 +342,36 @@ class NetworkNode:
                     self.trigger_callbacks(event_type, message)
                 else:
                     raise NetworkProtocolError("message type is missing")
-        except (ConnectionError, OSError, ssl.SSLError, NetworkProtocolError):
-            pass
+        except (ConnectionError, OSError, ssl.SSLError, NetworkProtocolError) as error:
+            if self._is_current(conn, generation):
+                logger.info("Network receive closed (%s)", error_name(error))
         finally:
             self._disconnect_socket(conn, generation)
 
-    def _heartbeat_loop(self, conn, generation, stop_event):
-        while not stop_event.wait(self._heartbeat_interval):
-            if not self._is_current(conn, generation):
+    def _heartbeat_loop(self, conn, generation, stop_event, wake_event=None):
+        next_hb = time.monotonic() + self._heartbeat_interval
+        while not stop_event.is_set():
+            now = time.monotonic()
+            wait_for = max(0.0, next_hb - now)
+            if wake_event is not None:
+                wake_event.wait(wait_for)
+            elif stop_event.wait(wait_for):
                 return
-            if not self.send_message({"type": "__conduit_heartbeat__"}):
+            if stop_event.is_set() or not self._is_current(conn, generation):
                 return
+            with self._state_lock:
+                if wake_event is not None:
+                    wake_event.clear()
+                send_ack = self._heartbeat_ack_pending
+                self._heartbeat_ack_pending = False
+            if send_ack:
+                if not self.send_message({"type": "__conduit_heartbeat_ack__"}):
+                    return
+            now = time.monotonic()
+            if now >= next_hb:
+                if not self.send_message({"type": "__conduit_heartbeat__"}):
+                    return
+                next_hb = time.monotonic() + self._heartbeat_interval
 
     def _watchdog_loop(self, conn, generation, stop_event):
         # Never send or acquire _send_lock here: a stalled TLS write must not
@@ -317,7 +399,11 @@ class NetworkNode:
             self.sock = None
             self.connected = False
             self.authenticated = False
+            self._heartbeat_ack_pending = False
             self._heartbeat_stop.set()
+            wake = getattr(self, "_heartbeat_wake", None)
+        if wake is not None:
+            wake.set()
         self._close_socket(conn)
         if was_connected:
             self.trigger_callbacks("disconnected", {})
@@ -411,7 +497,7 @@ class NetworkServer:
         role="control",
         coordinator=None,
         identity=None,
-        handshake_timeout=3.0,
+        handshake_timeout=8.0,
         auth_timeout=120.0,
         windows_name=None,
         machine_id=None,
@@ -430,7 +516,7 @@ class NetworkServer:
         self.handshake_timeout = float(handshake_timeout)
         self.auth_timeout = float(auth_timeout)
         self.heartbeat_interval = 2.0
-        self.heartbeat_timeout = 15.0
+        self.heartbeat_timeout = 30.0
         self.server_sock = None
         self.accept_thread = None
         self._running = False
@@ -573,7 +659,7 @@ class NetworkServer:
                 address[0],
                 address[1],
             )
-            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _configure_tcp_keepalive(raw)
             if not self._candidate_slots.acquire(blocking=False):
                 self._close_socket(raw)
                 continue
@@ -709,7 +795,7 @@ class NetworkServer:
                         local_ip = secure.getsockname()[0]
                     except OSError:
                         local_ip = None
-                    server_mac = local_mac_for_ip(local_ip)
+                    server_mac = local_mac_for_ip(local_ip) if is_lan_ipv4(local_ip) else None
                     if server_mac is not None:
                         response["server_mac_address"] = server_mac
                     if getattr(offer, "slot", None) is not None:
@@ -811,9 +897,9 @@ class NetworkClient(NetworkNode):
         expected_fingerprint=None,
         lane_token=None,
         session_id=None,
-        connect_timeout=3.0,
-        handshake_timeout=3.0,
-        auth_timeout=3.0,
+        connect_timeout=5.0,
+        handshake_timeout=5.0,
+        auth_timeout=8.0,
         approval_timeout=120.0,
         peer_identity=None,
         windows_name=None,
@@ -841,6 +927,7 @@ class NetworkClient(NetworkNode):
         self.port = None
         self.session_info = None
         self._pending_trust = None
+        self._legacy_ip_peer_to_clear = None
         self.phase = ConnectionPhase.DISCONNECTED
         self.last_error = None
 
@@ -863,7 +950,7 @@ class NetworkClient(NetworkNode):
                     callback(success, error)
 
             try:
-                max_attempts = 2 if self.role == "control" else 1
+                max_attempts = 3 if self.role == "control" else 1
                 for attempt in range(max_attempts):
                     try:
                         self.last_error = None
@@ -877,7 +964,7 @@ class NetworkClient(NetworkNode):
                             self.port,
                         )
                         raw = socket.create_connection((host, port), timeout=self.connect_timeout)
-                        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        _configure_tcp_keepalive(raw)
                         raw.settimeout(self.handshake_timeout)
                         try:
                             local_ip = raw.getsockname()[0]
@@ -892,6 +979,7 @@ class NetworkClient(NetworkNode):
                         fingerprint = hashlib.sha256(certificate).hexdigest()
                         logger.info("[%s-lane] TLS wrap successful; peer fingerprint %s", self.role, fingerprint[:12])
                         self._pending_trust = None
+                        self._legacy_ip_peer_to_clear = None
                         if self.role == "control":
                             observed_mac = mac_for_ipv4(remote_ip or host) or self.expected_mac
                             ip_peer = self.trust_store.peer_id(host, port)
@@ -909,10 +997,8 @@ class NetworkClient(NetworkNode):
                             if pinned_mac is not None:
                                 if not hmac.compare_digest(pinned_mac, fingerprint):
                                     raise PeerIdentityChanged("server identity changed; re-pair is required")
-                                if pinned_ip != fingerprint:
-                                    pending = PendingPeerTrust(self.trust_store, ip_peer, fingerprint)
-                                    pending.approve()
-                                    self._pending_trust = pending
+                                if pinned_ip is not None:
+                                    self._legacy_ip_peer_to_clear = ip_peer
                             elif pinned_ip is not None:
                                 if not hmac.compare_digest(pinned_ip, fingerprint):
                                     raise PeerIdentityChanged("server identity changed; re-pair is required")
@@ -920,11 +1006,12 @@ class NetworkClient(NetworkNode):
                                     pending = PendingPeerTrust(self.trust_store, mac_peer, fingerprint)
                                     pending.approve()
                                     self._pending_trust = pending
+                                    self._legacy_ip_peer_to_clear = ip_peer
                             else:
                                 self._set_phase(ConnectionPhase.AWAITING_APPROVAL)
-                                extra = (mac_peer,) if mac_peer is not None else ()
+                                target_peer = mac_peer or ip_peer
                                 pending = PendingPeerTrust(
-                                    self.trust_store, ip_peer, fingerprint, extra_peers=extra
+                                    self.trust_store, target_peer, fingerprint
                                 )
                                 if self.fingerprint_approval is None:
                                     raise PairingRequired("first connection requires pairing approval")
@@ -939,7 +1026,7 @@ class NetworkClient(NetworkNode):
                                 "peer_identity": self.peer_identity,
                                 "windows_name": self.windows_name,
                             }
-                            client_mac = local_mac_for_ip(local_ip)
+                            client_mac = local_mac_for_ip(local_ip) if is_lan_ipv4(local_ip) else None
                             if client_mac is not None:
                                 request["mac_address"] = client_mac
                         else:
@@ -994,8 +1081,15 @@ class NetworkClient(NetworkNode):
                             and self.role == "control"
                             and not candidate_pending_seen
                         ):
-                            logger.warning("[%s-lane] Connection attempt %d failed (%s); retrying in 0.4s...", self.role, attempt + 1, err)
-                            time.sleep(0.4)
+                            retry_delay = 0.5 if attempt == 0 else 1.0
+                            logger.warning(
+                                "[%s-lane] Connection attempt %d failed (%s); retrying in %.1fs...",
+                                self.role,
+                                attempt + 1,
+                                err,
+                                retry_delay,
+                            )
+                            time.sleep(retry_delay)
                             continue
                         raise
 
@@ -1023,19 +1117,22 @@ class NetworkClient(NetworkNode):
                     server_machine_id = response.get("server_machine_id")
                     if isinstance(server_machine_id, str) and server_machine_id.strip():
                         self.session_info["server_machine_id"] = server_machine_id.strip()
-                    server_mac = (
-                        mac_for_ipv4(server_ip)
-                        or normalize_mac(response.get("server_mac_address"))
-                        or self.expected_mac
-                    )
+                    if is_lan_ipv4(server_ip):
+                        server_mac = (
+                            mac_for_ipv4(server_ip)
+                            or normalize_mac(response.get("server_mac_address"))
+                            or self.expected_mac
+                        )
+                    else:
+                        server_mac = mac_for_ipv4(server_ip) or self.expected_mac
                     if server_mac is not None:
                         self.session_info["server_mac_address"] = server_mac
 
                     if self._pending_trust is not None:
                         if server_mac is not None:
-                            self._pending_trust.add_extra_peer(
-                                self.trust_store.mac_peer_id(server_mac, port)
-                            )
+                            mac_peer = self.trust_store.mac_peer_id(server_mac, port)
+                            self._pending_trust.peer = mac_peer
+                            self._pending_trust.extra_peers = []
                         self._pending_trust.authenticated()
                     elif server_mac is not None:
                         mac_peer = self.trust_store.mac_peer_id(server_mac, port)
@@ -1045,8 +1142,11 @@ class NetworkClient(NetworkNode):
                             pending.approve()
                             pending.authenticated()
                             self._pending_trust = pending
+                            self._legacy_ip_peer_to_clear = self.trust_store.peer_id(host, port)
                         elif not hmac.compare_digest(existing_mac_fp, fingerprint):
                             raise PeerIdentityChanged("server identity changed; re-pair is required")
+                        else:
+                            self._legacy_ip_peer_to_clear = self.trust_store.peer_id(host, port)
                     self._set_phase(ConnectionPhase.BINDING_LANES)
                 else:
                     self._set_phase(ConnectionPhase.CONNECTED)
@@ -1111,13 +1211,20 @@ class NetworkClient(NetworkNode):
             ):
                 return False
             pending = self._pending_trust
+            legacy_ip_peer = getattr(self, "_legacy_ip_peer_to_clear", None)
             if pending is None:
+                self._legacy_ip_peer_to_clear = None
+                if legacy_ip_peer is not None:
+                    self.trust_store.clear(legacy_ip_peer)
                 self.phase = ConnectionPhase.CONNECTED
                 return False
             pending.lanes_bound()
             committed = pending.commit_if_ready()
             if committed:
                 self._pending_trust = None
+                self._legacy_ip_peer_to_clear = None
+                if legacy_ip_peer is not None:
+                    self.trust_store.clear(legacy_ip_peer)
                 self.phase = ConnectionPhase.CONNECTED
             return committed
 
@@ -1125,6 +1232,7 @@ class NetworkClient(NetworkNode):
         disconnected = super().disconnect()
         with self._state_lock:
             self._pending_trust = None
+            self._legacy_ip_peer_to_clear = None
             if preserve_failure:
                 if error is not None:
                     self.last_error = error
@@ -1138,6 +1246,7 @@ class NetworkClient(NetworkNode):
         if disconnected:
             with self._state_lock:
                 self._pending_trust = None
+                self._legacy_ip_peer_to_clear = None
                 if self.phase is not ConnectionPhase.FAILED:
                     self.phase = ConnectionPhase.DISCONNECTED
         return disconnected

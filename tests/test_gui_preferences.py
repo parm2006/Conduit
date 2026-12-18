@@ -86,70 +86,70 @@ class PreferencesTests(unittest.TestCase):
             ),
         )
 
-    def test_only_latest_server_round_trips_and_preserves_settings(self):
+    def test_legacy_successful_hosts_and_saved_ips_are_never_loaded_or_kept(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            seed = UserPreferences(root)
+            seed.save_role("server")
+            payload = json.loads((root / "preferences.json").read_text(encoding="utf-8"))
+            payload["successful_hosts"] = [{"ip": "192.168.86.87", "port": 28903}]
+            payload["saved_machines"] = [
+                {
+                    "role": "server",
+                    "mac": "b8-9a-2a-12-ad-9f",
+                    "name": "ParthPC",
+                    "ip": "192.168.86.208",
+                    "port": 28903,
+                    "machine_id": "windows:srv-1",
+                    "fingerprint": "aa" * 32,
+                }
+            ]
+            (root / "preferences.json").write_text(
+                json.dumps(payload),
+                encoding="utf-8",
+            )
             store = UserPreferences(root)
-            store.save_role("server")
-            store.save_successful_host("192.168.86.87", 28903)
-            store.save_successful_host("192.168.86.208", 28903)
-            store.save_successful_host("192.168.86.87", 28903)
+            self.assertFalse(hasattr(store, "save_successful_host"))
+            self.assertEqual(store.load_successful_hosts(), [])
+            servers = store.load_saved_machines("server")
+            self.assertEqual(len(servers), 1)
+            self.assertNotIn("ip", servers[0])
+            self.assertEqual(servers[0]["mac"], "B8:9A:2A:12:AD:9F")
+            self.assertEqual(servers[0]["name"], "ParthPC")
+            self.assertEqual(servers[0]["port"], 28903)
+            self.assertEqual(servers[0]["machine_id"], "windows:srv-1")
+            self.assertEqual(servers[0]["fingerprint"], "aa" * 32)
 
+            store.purge_legacy_ips()
+            reloaded_text = (root / "preferences.json").read_text(encoding="utf-8")
+            self.assertNotIn("successful_hosts", reloaded_text)
+            self.assertNotIn("192.168.", reloaded_text)
+            self.assertNotIn('"ip"', reloaded_text)
             reloaded = UserPreferences(root)
-            self.assertEqual(
-                reloaded.load_successful_hosts(),
-                [
-                    {"ip": "192.168.86.87", "port": 28903},
-                ],
-            )
             self.assertEqual(reloaded.load_role(), "server")
+            self.assertEqual(reloaded.load_saved_machines("server")[0]["mac"], "B8:9A:2A:12:AD:9F")
 
-    def test_successful_hosts_reject_invalid_values_and_limit_history(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = UserPreferences(Path(directory))
-            for final_octet in range(1, 13):
-                store.save_successful_host(
-                    f"192.168.86.{final_octet}",
-                    28903,
-                )
-
-            hosts = store.load_successful_hosts()
-            self.assertEqual(len(hosts), 1)
-            self.assertEqual(hosts[0]["ip"], "192.168.86.12")
-            self.assertEqual(store._load_values()["successful_hosts"], hosts)
-
-            with self.assertRaises(ValueError):
-                store.save_successful_host("not-an-ip", 28903)
-            with self.assertRaises(ValueError):
-                store.save_successful_host("192.168.86.87", 65534)
-
-    def test_saving_an_ip_again_replaces_its_old_port(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = UserPreferences(Path(directory))
-            store.save_successful_host("192.168.86.87", 28903)
-            store.save_successful_host("192.168.86.87", 30000)
-
-            self.assertEqual(
-                store.load_successful_hosts(),
-                [{"ip": "192.168.86.87", "port": 30000}],
-            )
-
-    def test_invalid_saved_hosts_are_ignored(self):
+    def test_invalid_saved_machines_are_ignored(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "preferences.json").write_text(
-                '{"successful_hosts":['
-                '{"ip":"192.168.86.87","port":28903},'
-                '{"ip":"invalid","port":28903},'
-                '{"ip":"192.168.86.208","port":65534},'
-                '{"ip":"192.168.86.209","port":28903},"wrong-shape"]}',
+                json.dumps(
+                    {
+                        "saved_machines": [
+                            {"role": "server", "mac": "B8:9A:2A:12:AD:9F", "name": "ParthPC", "port": 28903},
+                            {"role": "server", "mac": "00:00:00:00:00:00", "name": "BadMac", "port": 28903},
+                            {"role": "server", "mac": "CC:F4:11:5F:82:FB", "name": "BadPort", "port": 65534},
+                            {"role": "server", "mac": "DD:11:22:33:44:55", "name": "DupPort", "port": None},
+                            "wrong-shape",
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
-
-            self.assertEqual(
-                UserPreferences(root).load_successful_hosts(),
-                [{"ip": "192.168.86.87", "port": 28903}],
-            )
+            loaded = UserPreferences(root).load_saved_machines("server")
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["mac"], "B8:9A:2A:12:AD:9F")
+            self.assertNotIn("ip", loaded[0])
 
     def test_client_position_round_trips_and_preserves_saved_role(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -297,15 +297,17 @@ class PreferencesTests(unittest.TestCase):
 
 
 class SuccessfulRoleTimingTests(unittest.TestCase):
-    def test_successful_connection_refreshes_saved_host_dropdown_and_default(self):
+    def test_successful_connection_never_saves_raw_ip_and_updates_live_ip_label(self):
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
             source = object()
             gui = ConduitGUI.__new__(ConduitGUI)
             gui.client = source
-            gui.preferences = UserPreferences(Path(directory))
+            gui.preferences = UserPreferences(root)
             gui.known_hosts = []
-            gui.client_ip_entry = ValueWidget("192.168.86.87")
+            gui.client_ip_entry = ValueWidget("192.168.86.208")
             gui.client_port_entry = ValueWidget("28903")
+            gui.client_resolved_ip_label = ConfigWidget()
             gui.client_connect_btn = Button()
             gui.client_disconnect_btn = Button()
             gui._set_status = lambda *args, **kwargs: None
@@ -318,16 +320,15 @@ class SuccessfulRoleTimingTests(unittest.TestCase):
                 28903,
             )
 
+            self.assertEqual(gui.preferences.load_successful_hosts(), [])
+            self.assertEqual(gui.preferences.load_saved_machines("server"), [])
+            prefs_file = root / "preferences.json"
+            if prefs_file.exists():
+                self.assertNotIn("192.168.86.208", prefs_file.read_text(encoding="utf-8"))
             self.assertEqual(
-                gui.preferences.load_successful_hosts(),
-                [{"ip": "192.168.86.208", "port": 28903}],
+                gui.client_resolved_ip_label.values["text"],
+                "Connected IP: 192.168.86.208",
             )
-            self.assertEqual(
-                gui.client_ip_entry.values["values"],
-                ["192.168.86.208"],
-            )
-            self.assertEqual(gui.client_ip_entry.get(), "192.168.86.208")
-            self.assertEqual(gui.client_port_entry.get(), "28903")
 
     def test_failed_connection_does_not_save_attempted_host(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -351,6 +352,224 @@ class SuccessfulRoleTimingTests(unittest.TestCase):
             )
 
             self.assertEqual(gui.preferences.load_successful_hosts(), [])
+            self.assertEqual(gui.preferences.load_saved_machines("server"), [])
+
+    def test_client_unexpected_disconnect_auto_reconnects_via_mac_silently(self):
+        from types import SimpleNamespace
+        from app.network import IncorrectPassword
+
+        with tempfile.TemporaryDirectory() as directory:
+            scheduled = []
+            next_token = [0]
+            gui = ConduitGUI.__new__(ConduitGUI)
+            gui.preferences = UserPreferences(Path(directory))
+            gui._saved_server_display_map = {}
+            gui.client_ip_entry = ValueWidget("192.168.4.25")
+            gui.client_port_entry = ValueWidget("28903")
+            gui.client_password_entry = ValueWidget("secret")
+            gui.client_resolved_ip_label = ConfigWidget()
+            gui.client_connect_btn = Button()
+            gui.client_disconnect_btn = Button()
+            gui._set_status = lambda *args, **kwargs: None
+            visible_calls = []
+            gui.ensure_visible = lambda: visible_calls.append(True)
+            gui._hide_connection_toasts = lambda: None
+            warnings = []
+            gui._show_client_disconnect_warning = lambda who: warnings.append(who)
+
+            def fake_after(delay, fn):
+                next_token[0] += 1
+                token = f"after-{next_token[0]}"
+                scheduled.append((token, delay, fn))
+                return token
+
+            gui.after = fake_after
+            gui.after_cancel = lambda token: None
+
+            source = SimpleNamespace(
+                password="secret",
+                control_connected=False,
+                disconnect=lambda: None,
+                control_network=SimpleNamespace(
+                    session_info={
+                        "server_ip": "192.168.4.25",
+                        "server_windows_name": "ParthPC",
+                        "server_mac_address": "B8:9A:2A:12:AD:9F",
+                        "server_machine_id": "windows:srv-1",
+                        "server_fingerprint": "bb" * 32,
+                    }
+                ),
+            )
+            gui.client = source
+            gui._handle_connect_result(source, True, None, "192.168.4.25", 28903)
+
+            # Unexpected drop schedules silent MAC-only reconnect without popping GUI.
+            gui._finish_client_disconnect(source, {"session_id": "s1"})
+            self.assertEqual(visible_calls, [])
+            self.assertEqual(warnings, [])
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "MAC: B8:9A:2A:12:AD:9F")
+            self.assertTrue(gui._client_auto_reconnecting)
+            self.assertEqual(scheduled[-1][1], 1000)
+
+            started_calls = []
+            gui._start_client_connection = lambda **kw: started_calls.append(kw)
+            scheduled.pop()[2]()
+            self.assertEqual(len(started_calls), 1)
+            self.assertTrue(started_calls[0]["auto_reconnect"])
+            self.assertEqual(started_calls[0]["saved_record"]["mac"], "B8:9A:2A:12:AD:9F")
+            self.assertNotIn("ip", started_calls[0]["saved_record"])
+
+            # Transient failure stays silent on first retries and re-schedules.
+            retry_source = SimpleNamespace(
+                password="secret",
+                control_network=SimpleNamespace(last_error=TimeoutError("wifi blip")),
+            )
+            gui.client = retry_source
+            gui._handle_connect_result(retry_source, False, "timed out", "ParthPC", 28903)
+            self.assertTrue(gui._client_auto_reconnecting)
+            self.assertEqual(visible_calls, [])
+            self.assertEqual(scheduled[-1][1], 2000)
+
+            # Auth error aborts auto-reconnect and reveals GUI.
+            bad_pw_source = SimpleNamespace(
+                password="secret",
+                control_network=SimpleNamespace(last_error=IncorrectPassword("bad password")),
+            )
+            gui.client = bad_pw_source
+            gui._handle_connect_result(bad_pw_source, False, "Incorrect password", "ParthPC", 28903)
+            self.assertFalse(gui._client_auto_reconnecting)
+            self.assertEqual(visible_calls, [True])
+
+    def test_server_unexpected_disconnect_auto_restores_matching_topology(self):
+        from types import SimpleNamespace
+        from app.topology_editor import TopologyEditorState
+        from app.windows_displays import display_group_to_message
+
+        server_group = MachineDisplayGroup(
+            "windows:srv-1",
+            "ParthPC",
+            (Display("d1", NativeRect(0, 0, 1920, 1080), 100, 0, True),),
+        )
+        client_group = MachineDisplayGroup(
+            "windows:cli-1",
+            "ParthSurface",
+            (Display("c1", NativeRect(0, 0, 2496, 1664), 150, 0, True),),
+        )
+        initial_active = DraftTopology(
+            server_group.machine_id,
+            (PlacedMachine(server_group, 0, 0),),
+        ).validate().validated.activate(0)
+        state = TopologyEditorState(initial_active)
+        self.assertTrue(state.add_client(client_group))
+        self.assertTrue(state.move_machine("windows:cli-1", 1, 0))
+        validated = state.draft.validate().validated
+        active = validated.activate(1)
+        state.commit(active)
+
+        with tempfile.TemporaryDirectory() as directory:
+            delayed = {}
+            cancelled = []
+            visible_calls = []
+            warnings = []
+            restore_flags = []
+            counter = [0]
+
+            gui = ConduitGUI.__new__(ConduitGUI)
+            gui.preferences = UserPreferences(Path(directory))
+            gui._auto_restoring_topology = False
+            gui._auto_restore_machine_ids = set()
+            gui._auto_restore_topology_snapshot = None
+            gui._auto_restore_warning_timer = None
+            gui._server_stopping = False
+            gui.remote_view = None
+            gui._set_status = lambda *args, **kwargs: None
+            gui._set_topology_action_mode = lambda _mode: True
+            gui._notify_ready_clients = lambda *_a, **_kw: None
+            gui._reconcile_ready_topology_draft = lambda _src: None
+            gui._record_topology_rescan_inventory = lambda *_a, **_kw: False
+            gui._show_client_disconnect_warning = lambda name: warnings.append(name)
+            gui.ensure_visible = lambda: visible_calls.append(True)
+            gui.toggle_daemon_mode = lambda: restore_flags.append("toggled_daemon")
+
+            def fake_after(delay, fn):
+                if delay == 0:
+                    fn()
+                    return "after-0"
+                counter[0] += 1
+                tok = f"timer-{counter[0]}"
+                delayed[tok] = (delay, fn)
+                return tok
+
+            gui.after = fake_after
+            gui.after_cancel = lambda tok: (delayed.pop(tok, None), cancelled.append(tok))
+
+            session_obj = SimpleNamespace(
+                session_id="s1",
+                peer_identity="windows:cli-1",
+                windows_name="ParthSurface",
+                peer_mac="C4:CB:76:9D:F4:9D",
+                color="#3b82f6",
+                draft_placement=None,
+                replacement_color=None,
+                display_inventory=None,
+            )
+            server = SimpleNamespace(
+                control_connected=True,
+                routing_suspended=False,
+                control_network=SimpleNamespace(send_message=lambda *a, **kw: True),
+                session_registry=SimpleNamespace(
+                    get=lambda sid: session_obj if sid == "s1" else None,
+                    active_sessions=lambda: [session_obj],
+                ),
+            )
+            gui.server = server
+
+            def apply_draft():
+                restore_flags.append(bool(gui.__dict__.get("_auto_restoring_topology")))
+                cand = state.draft.validate().validated.activate(state.active.version + 1)
+                gui._finish_topology_apply(server, cand, True)
+
+            gui.topology_editor = SimpleNamespace(
+                state=state,
+                remove_client=lambda mid: state.remove_client(mid),
+                add_client=lambda grp: state.add_client(grp),
+                set_client_color=lambda mid, col: state.set_client_color(mid, col),
+                _render=lambda: None,
+                apply_current_draft=apply_draft,
+            )
+
+            gui._on_server_client_disconnected(
+                {"session_id": "s1", "peer_identity": "windows:cli-1", "windows_name": "ParthSurface"}
+            )
+            self.assertEqual(gui._auto_restore_machine_ids, {"windows:cli-1"})
+            self.assertEqual(warnings, [])
+            self.assertEqual(len(delayed), 1)
+            warn_token, (warn_delay, _) = next(iter(delayed.items()))
+            self.assertEqual(warn_delay, 8000)
+
+            gui._on_server_client_connected({"session_id": "s1"})
+            self.assertEqual(visible_calls, [])
+
+            gui._on_server_display_inventory(
+                server,
+                {"session_id": "s1", "inventory": display_group_to_message(client_group)},
+            )
+            self.assertIn(warn_token, cancelled)
+            self.assertEqual(restore_flags, [True])
+            self.assertEqual(visible_calls, [])
+            self.assertEqual(state.active.version, 2)
+            placed_client = next(p for p in state.active.machines if p.group.machine_id == "windows:cli-1")
+            self.assertEqual((placed_client.x, placed_client.y), (1, 0))
+            self.assertFalse(gui._auto_restoring_topology)
+
+            # Intentional client disconnect clears pending auto-restore state.
+            gui._on_server_client_disconnected(
+                {"session_id": "s1", "peer_identity": "windows:cli-1", "windows_name": "ParthSurface"}
+            )
+            self.assertTrue(gui._auto_restore_machine_ids)
+            gui._on_disconnect_notice({"session_id": "s1", "reason": "client_disconnecting"})
+            self.assertEqual(gui._auto_restore_machine_ids, set())
+            self.assertIsNone(gui._auto_restore_topology_snapshot)
 
     def test_every_server_start_reinspects_firewall(self):
         class Onboarding:
@@ -916,7 +1135,7 @@ class FixedWindowConfigurationTests(unittest.TestCase):
 
         configure_main_window(window)
 
-        self.assertEqual(window.title_value, "Conduit 7.3.3")
+        self.assertEqual(window.title_value, "Conduit 7.3.4")
         self.assertEqual(window.geometry_value, "400x650")
         self.assertEqual(window.resizable_value, (False, False))
 
@@ -943,75 +1162,77 @@ class FixedWindowConfigurationTests(unittest.TestCase):
 
         self.assertEqual(tabs.selected, ["Client", "Server (Host)"])
 
-    def test_saved_machines_keyed_by_mac_update_name_and_ip(self):
+    def test_saved_machines_keyed_by_mac_persist_without_ip(self):
         with tempfile.TemporaryDirectory() as directory:
             store = UserPreferences(Path(directory))
             saved = store.save_machine(
                 "server",
                 mac="b8-9a-2a-12-ad-9f",
                 name="OldPC",
-                ip="192.168.4.10",
                 port=28903,
                 machine_id="windows:srv-1",
                 fingerprint="aa" * 32,
             )
             self.assertEqual(saved["mac"], "B8:9A:2A:12:AD:9F")
             self.assertEqual(saved["name"], "OldPC")
+            self.assertNotIn("ip", saved)
 
-            # Same MAC with a renamed PC and new DHCP IP updates name and IP in place.
+            # Same MAC with a renamed PC updates name in place without storing any IP.
             updated = store.save_machine(
                 "server",
                 mac="B8:9A:2A:12:AD:9F",
                 name="ParthPC",
-                ip="192.168.4.25",
                 port=28903,
             )
             servers = store.load_saved_machines("server")
             self.assertEqual(len(servers), 1)
             self.assertEqual(updated["name"], "ParthPC")
-            self.assertEqual(updated["ip"], "192.168.4.25")
+            self.assertNotIn("ip", updated)
             self.assertEqual(updated["machine_id"], "windows:srv-1")
             self.assertEqual(updated["fingerprint"], "aa" * 32)
-            self.assertEqual(store.find_saved_machine("server", name="parthpc")["ip"], "192.168.4.25")
+            found = store.find_saved_machine("server", name="parthpc")
+            self.assertEqual(found["mac"], "B8:9A:2A:12:AD:9F")
+            self.assertNotIn("ip", found)
 
             # Switching adapters (new MAC) matches by machine_id instead of duplicating.
             store.save_machine(
                 "server",
                 mac="CC:F4:11:5F:82:FB",
                 name="ParthPC",
-                ip="192.168.4.26",
                 port=28903,
                 machine_id="windows:srv-1",
             )
             servers = store.load_saved_machines("server")
             self.assertEqual(len(servers), 1)
             self.assertEqual(servers[0]["mac"], "CC:F4:11:5F:82:FB")
+            self.assertNotIn("ip", servers[0])
 
             # Clients save separately without requiring a listening port.
             client_rec = store.save_machine(
                 "client",
                 mac="02:11:22:33:44:55",
                 name="ParthSurface",
-                ip="192.168.4.30",
                 machine_id="windows:cli-1",
             )
             self.assertIsNone(client_rec["port"])
+            self.assertNotIn("ip", client_rec)
             self.assertEqual(len(store.load_saved_machines("client")), 1)
             self.assertTrue(store.remove_saved_machine("client", mac="02:11:22:33:44:55"))
             self.assertEqual(store.load_saved_machines("client"), [])
 
             with self.assertRaises(ValueError):
-                store.save_machine("server", mac="00:00:00:00:00:00", name="X", ip="192.168.4.1", port=28903)
+                store.save_machine("server", mac="00:00:00:00:00:00", name="X", port=28903)
             with self.assertRaises(ValueError):
-                store.save_machine("server", mac="B8:9A:2A:12:AD:9F", name="X", ip="192.168.4.1", port=None)
+                store.save_machine("server", mac="B8:9A:2A:12:AD:9F", name="X", port=None)
 
-    def test_client_gui_saves_and_displays_machine_name_with_resolved_ip_hint(self):
+    def test_client_gui_saves_mac_only_and_shows_live_ip_only_while_connected(self):
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
             statuses = []
             gui = ConduitGUI.__new__(ConduitGUI)
-            gui.preferences = UserPreferences(Path(directory))
+            gui.preferences = UserPreferences(root)
             gui.known_hosts = []
             gui._saved_server_display_map = {}
             gui.client_ip_entry = ValueWidget("192.168.4.25")
@@ -1020,8 +1241,13 @@ class FixedWindowConfigurationTests(unittest.TestCase):
             gui.client_connect_btn = Button()
             gui.client_disconnect_btn = Button()
             gui._set_status = lambda msg, color, **kwargs: statuses.append((msg, color))
+            gui._hide_connection_toasts = lambda: None
+            gui.ensure_visible = lambda: None
+            gui.after_cancel = lambda _t: None
 
             source = SimpleNamespace(
+                control_connected=False,
+                disconnect=lambda: None,
                 control_network=SimpleNamespace(
                     session_info={
                         "server_ip": "192.168.4.25",
@@ -1030,15 +1256,18 @@ class FixedWindowConfigurationTests(unittest.TestCase):
                         "server_machine_id": "windows:srv-1",
                         "server_fingerprint": "bb" * 32,
                     }
-                )
+                ),
             )
             gui.client = source
             gui._handle_connect_result(source, True, None, "192.168.4.25", 28903)
 
             self.assertEqual(gui.client_ip_entry.get(), "ParthPC")
             self.assertEqual(gui.client_ip_entry.values["values"], ["ParthPC"])
-            self.assertEqual(gui.client_resolved_ip_label.values["text"], "IP: 192.168.4.25")
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "Connected IP: 192.168.4.25")
             self.assertIn("ParthPC (192.168.4.25:28903)", statuses[-1][0])
+            prefs_text = (root / "preferences.json").read_text(encoding="utf-8")
+            self.assertNotIn("192.168.4.25", prefs_text)
+            self.assertNotIn("ip", gui.preferences.load_saved_machines("server")[0])
 
             # Renaming the machine updates the front-facing name automatically.
             source.control_network.session_info["server_windows_name"] = "ParthWorkstation"
@@ -1047,7 +1276,12 @@ class FixedWindowConfigurationTests(unittest.TestCase):
 
             self.assertEqual(gui.client_ip_entry.get(), "ParthWorkstation")
             self.assertEqual(gui.client_ip_entry.values["values"], ["ParthWorkstation"])
-            self.assertEqual(gui.client_resolved_ip_label.values["text"], "IP: 192.168.4.88")
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "Connected IP: 192.168.4.88")
+            self.assertNotIn("192.168.4.88", (root / "preferences.json").read_text(encoding="utf-8"))
+
+            # Disconnecting hides the transient live IP and reverts to the saved MAC hint.
+            gui.disconnect_client()
+            self.assertEqual(gui.client_resolved_ip_label.values["text"], "MAC: B8:9A:2A:12:AD:9F")
 
 
 if __name__ == "__main__":

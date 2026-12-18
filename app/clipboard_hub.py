@@ -224,6 +224,13 @@ class ClipboardHub:
                 endpoint.resume()
             return True
 
+    def clear_state(self):
+        """Forget any retained clipboard item and per-source sequence numbers."""
+        with self._lock:
+            self._latest_item = None
+            self._source_sequences.clear()
+        return True
+
     def stop(self):
         with self._lock:
             endpoints = tuple(self._endpoints.values())

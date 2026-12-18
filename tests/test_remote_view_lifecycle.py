@@ -318,3 +318,48 @@ class RemoteViewLifecycleTests(unittest.TestCase):
         gui._init_overlay.assert_called_once()
         self.assertEqual(gui._set_status.call_args.kwargs['error_code'], REMOTE_VIEW_START_FAILED)
         self.assertEqual(gui._set_status.call_args.args[1], 'orange')
+
+    def test_remote_view_native_surface_configure_and_show_overlay_resize(self):
+        from app.gui import ConduitGUI
+        from app.input_router import RemoteClient
+        from app.remote_view import RemoteView
+
+        bound = {}
+        frame_inst = Mock(winfo_id=lambda: 99)
+        frame_inst.bind.side_effect = lambda event, fn: bound.setdefault(event, fn)
+        receiver_inst = Mock()
+        primary = NativeRect(0, 0, 1920, 1080)
+        overlay = Mock(winfo_exists=lambda: True)
+        gui = ConduitGUI.__new__(ConduitGUI)
+        gui.overlay = overlay
+        gui.after = Mock()
+        gui.overlay_center_x = 0
+        gui.overlay_center_y = 0
+
+        with patch('app.remote_view.WindowsMapOverlay'), patch(
+                'app.remote_view.tk.Canvas', return_value=Mock()), patch(
+                'app.remote_view.tk.Frame', return_value=frame_inst), patch(
+                'app.input_geometry.set_physical_toplevel_rect'), patch(
+                'app.remote_view.ServerVideoReceiver', return_value=receiver_inst):
+            view = RemoteView(gui, SimpleNamespace(active_topology=None), primary)
+
+        self.assertIn('<Configure>', bound)
+        bound['<Configure>'](SimpleNamespace(width=1, height=1))
+        receiver_inst.resize.assert_not_called()
+        bound['<Configure>'](SimpleNamespace(width=1920, height=1080))
+        receiver_inst.resize.assert_called_once_with(1920, 1080)
+
+        receiver_inst.resize.reset_mock()
+        state = RemoteClient('session', 'client', 'screen', (10, 20), 'h1')
+        gui.server = SimpleNamespace(input_router=SimpleNamespace(state=state, topology=None))
+        gui.remote_view = view
+        gui.overlay_active = False
+        gui.transfer_toast = Mock()
+        gui._get_remote_geometry_and_projection = lambda: (None, None, None)
+        gui._warp_remote_entry_cursor = Mock()
+        gui.after = lambda _delay, fn: fn()
+
+        with patch('app.input_geometry.set_physical_toplevel_rect'):
+            gui.show_overlay()
+
+        receiver_inst.resize.assert_called_once_with(1920, 1080)

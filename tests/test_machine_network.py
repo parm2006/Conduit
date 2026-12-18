@@ -1,10 +1,13 @@
 import socket
 import unittest
 
+from unittest.mock import patch
+
 from app.machine_network import (
     LanDiscoveryResponder,
     discover_server_ip,
     is_lan_ipv4,
+    mac_for_ipv4,
     normalize_mac,
     resolve_saved_machine_ip,
 )
@@ -68,7 +71,7 @@ class SavedMachineIpResolutionTests(unittest.TestCase):
         self.assertEqual((ip, method), ("192.168.4.25", "arp"))
         self.assertFalse(discovered_called)
 
-    def test_falls_back_through_last_ip_arp_then_lan_discovery_then_last_ip(self):
+    def test_ignores_legacy_ip_and_resolves_only_via_mac_arp_or_lan_discovery(self):
         record = {"mac": "B8:9A:2A:12:AD:9F", "ip": "192.168.4.10", "port": 28903}
 
         self.assertEqual(
@@ -78,7 +81,7 @@ class SavedMachineIpResolutionTests(unittest.TestCase):
                 mac_lookup=lambda candidate: "B8:9A:2A:12:AD:9F" if candidate == "192.168.4.10" else None,
                 discover=lambda *a, **kw: None,
             ),
-            ("192.168.4.10", "arp_last_ip"),
+            (None, "unresolved"),
         )
         self.assertEqual(
             resolve_saved_machine_ip(
@@ -89,16 +92,36 @@ class SavedMachineIpResolutionTests(unittest.TestCase):
             ),
             ("192.168.4.77", "lan_discovery"),
         )
-        self.assertEqual(
-            resolve_saved_machine_ip(
-                record,
-                arp_lookup=lambda mac: [],
-                mac_lookup=lambda candidate: None,
-                discover=lambda *a, **kw: None,
-            ),
-            ("192.168.4.10", "last_ip_fallback"),
-        )
         self.assertEqual(resolve_saved_machine_ip({"mac": "B8:9A:2A:12:AD:9F"}), (None, "unresolved"))
+
+    def test_prefers_active_local_subnet_arp_candidate_first(self):
+        checked = []
+
+        def fake_mac(candidate):
+            checked.append(candidate)
+            return "B8:9A:2A:12:AD:9F" if candidate == "192.168.86.44" else None
+
+        record = {"mac": "B8:9A:2A:12:AD:9F", "port": 28903}
+        with patch(
+            "app.machine_network._local_ipv4_adapters",
+            return_value=[("192.168.86.208", "255.255.255.0", "00:11:22:33:44:55")],
+        ):
+            ip, method = resolve_saved_machine_ip(
+                record,
+                arp_lookup=lambda mac: ["192.168.4.40", "192.168.86.44"],
+                mac_lookup=fake_mac,
+                discover=lambda *a, **kw: None,
+            )
+        self.assertEqual((ip, method), ("192.168.86.44", "arp"))
+        self.assertEqual(checked, ["192.168.86.44"])
+
+    def test_mac_for_ipv4_prefers_arp_cache_without_blocking_sendarp(self):
+        with (
+            patch("app.machine_network.os.name", "nt"),
+            patch("app.machine_network.cached_mac_for_ipv4", return_value="C4:CB:76:9D:F4:9D"),
+            patch("app.machine_network._iphlpapi", side_effect=AssertionError("SendARP should not run on cache hit")),
+        ):
+            self.assertEqual(mac_for_ipv4("192.168.4.40"), "C4:CB:76:9D:F4:9D")
 
 
 class LanDiscoveryRoundtripTests(unittest.TestCase):
@@ -171,6 +194,42 @@ class LanDiscoveryRoundtripTests(unittest.TestCase):
             responder.stop()
             # Late resume after stop() must stay a no-op.
             self.assertFalse(responder.resume())
+
+    def test_responder_matches_any_local_adapter_mac(self):
+        udp_port = _free_udp_port()
+        responder = LanDiscoveryResponder(
+            udp_port,
+            server_port=28903,
+            get_macs=lambda: ["AA:BB:CC:DD:EE:01", "B8:9A:2A:12:AD:9F"],
+            get_machine_id=lambda: "windows:server-123",
+            host="127.0.0.1",
+        )
+        self.assertTrue(responder.start())
+        try:
+            self.assertEqual(
+                discover_server_ip(
+                    "AA:BB:CC:DD:EE:01",
+                    28903,
+                    discovery_port=udp_port,
+                    timeout=0.35,
+                    target_host="127.0.0.1",
+                    allow_loopback=True,
+                ),
+                "127.0.0.1",
+            )
+            self.assertEqual(
+                discover_server_ip(
+                    "B8:9A:2A:12:AD:9F",
+                    28903,
+                    discovery_port=udp_port,
+                    timeout=0.35,
+                    target_host="127.0.0.1",
+                    allow_loopback=True,
+                ),
+                "127.0.0.1",
+            )
+        finally:
+            responder.stop()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Conduit 7.3.3
+# Conduit 7.3.4
 
 A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard item, on-paste file relay, low-latency native hardware video streaming, and cross-machine browser window handoff across one Server and up to two Clients on the same local network.
 
@@ -29,7 +29,7 @@ Connection reload waits three seconds for Clients, restores accepted positions b
 
 1. **Install**: Run [`ConduitSetup.exe`](https://github.com/parm2006/Conduit/releases/latest/download/ConduitSetup.exe) on each Windows 10/11 PC. This small web installer downloads the latest `Conduit-v<version>-Setup.exe` from [Releases](https://github.com/parm2006/Conduit/releases/latest), checks it against the release's SHA-256 checksum, and runs it. The full installer is also attached to every release.
 2. **Start Server**: On your host PC, select **Server (Host)**, enter a shared password, and click **Start Server**.
-3. **Connect Clients**: On client PCs, enter the Server IP on first connect (along with port and password), then click **Connect**. Conduit saves each peer's machine name, current IP, and MAC address so subsequent connections display the server's name, resolve its current IP across DHCP changes via ARP and LAN discovery, and update the display name automatically if the PC is renamed (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
+3. **Connect Clients**: On client PCs, enter the Server IP once on first connect (along with port and password), then click **Connect**. Conduit saves each peer's machine name and MAC address without saving any IP address on disk; it displays the live connected IP only while connected, resolves future connections dynamically by MAC address via live ARP verification and LAN discovery, and updates the display name automatically if the PC is renamed (a third Client may replace one of the two connected Clients; unanswered requests close after 15 seconds).
 4. **Pair & Arrange**: Approve the pairing code on first connect, arrange the screens so edges touch, and select **Apply**.
 
 Approve administrator access once during installation. The installed desktop and Start menu shortcuts launch Conduit through an approved per-user Windows scheduled task, without repeated UAC prompts. Choose **Open on startup** in Setup or under **⚙ Settings → Startup** on each PC. It starts unchecked. **Always** opens Conduit at Windows sign-in, even offline. **Specific networks only** checks connected Wi-Fi at sign-in and after a successful Wi-Fi connection. Add up to 10 names with **+** or **Add current Wi-Fi**, then save (in Setup, **+ Current Wi-Fi** saves whichever network you are connected to when installation finishes; with no Wi-Fi connected, startup falls back to manual). Names are case-sensitive and encrypted for the current Windows user. If Windows blocks Wi-Fi access, automatic matching is skipped.

@@ -144,7 +144,7 @@ try {
             Remove-Item -LiteralPath $Output -Force
         }
     }
-    foreach ($Pattern in @("Conduit-v*-source.zip", "ConduitBrowserHandoff-v*.zip")) {
+    foreach ($Pattern in @("Conduit-v*.exe", "Conduit-v*-source.zip", "ConduitBrowserHandoff-v*.zip")) {
         Get-ChildItem -LiteralPath $DistDirectory -Filter $Pattern -File -ErrorAction SilentlyContinue |
             Remove-Item -Force
     }

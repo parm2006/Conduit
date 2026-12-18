@@ -82,6 +82,12 @@ class VideoTransportTests(unittest.TestCase):
                         native.return_value.get_frame_count.side_effect = lambda: len(attempts)
                     self.enterContext(patch('app.native_streamer.is_native_streaming_supported', return_value=True))
                     self.enterContext(patch('app.preferences.UserPreferences.video_compatibility', return_value=False))
+                    self.enterContext(patch('app.remote_video.FIRST_NATIVE_FRAME_TIMEOUT', 0.25))
+                    self.enterContext(patch('app.remote_video.NATIVE_FALLBACK_TIMEOUT', 0.35))
+                    self.enterContext(patch('app.remote_video.KEYFRAME_RETRY_AFTER', 0.12))
+                    self.enterContext(patch('app.remote_video.KEYFRAME_RETRY_INTERVAL', 0.15))
+                    self.enterContext(patch('app.remote_video.FRAME_TIMEOUT', 0.45))
+                    self.enterContext(patch('app.remote_video.JPEG_INITIAL_TIMEOUT', 0.55))
                 receiver = ServerVideoReceiver(server, (128, 96), viewport_hwnd=1 if silent_native else None)
                 frame = None
                 deadline = time.monotonic() + 3

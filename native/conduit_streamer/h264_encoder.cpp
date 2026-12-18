@@ -131,6 +131,7 @@ bool H264Encoder::SetupColorConverter() {
 
     hr = m_video_device->CreateVideoProcessor(m_vp_enumerator.Get(), 0, &m_vp);
     if (FAILED(hr)) return false;
+    m_video_context->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
 
     // Setup Output View
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc = {};
@@ -184,6 +185,10 @@ bool H264Encoder::SetupEncoder(uint32_t fps, uint32_t bitrate_kbps) {
         var.vt = VT_UI4;
         var.ulVal = 0; // 0 B-frames for zero latency
         codecApi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var);
+
+        var.vt = VT_UI4;
+        var.ulVal = (bitrate_kbps * 1000) / 4; // 250ms VBV window keeps IDR frames compact over Wi-Fi
+        codecApi->SetValue(&CODECAPI_AVEncCommonBufferSize, &var);
     }
 
     // Set Output Media Type (H.264)
@@ -198,10 +203,21 @@ bool H264Encoder::SetupEncoder(uint32_t fps, uint32_t bitrate_kbps) {
     MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
 
-    hr = m_encoder->SetOutputType(0, outType.Get(), 0);
-    if (FAILED(hr)) return false;
+    HRESULT setOutHr = E_FAIL;
+    const UINT32 profiles[] = {
+        eAVEncH264VProfile_High,
+        eAVEncH264VProfile_Main,
+        eAVEncH264VProfile_Base,
+    };
+    for (UINT32 profile : profiles) {
+        outType->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
+        setOutHr = m_encoder->SetOutputType(0, outType.Get(), 0);
+        if (SUCCEEDED(setOutHr)) {
+            break;
+        }
+    }
+    if (FAILED(setOutHr)) return false;
 
     // Set Input Media Type (NV12)
     ComPtr<IMFMediaType> inType;

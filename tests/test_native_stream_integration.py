@@ -207,7 +207,11 @@ class NativeStreamIntegrationTests(unittest.TestCase):
 
     def test_one_frame_then_stall_requests_recovery_before_fallback(self):
         with patch('app.native_streamer.is_native_streaming_supported', return_value=True), patch(
-                'app.native_streamer.NativeStreamerReceiver') as native:
+                'app.native_streamer.NativeStreamerReceiver') as native, patch(
+                'app.remote_video.FIRST_NATIVE_FRAME_TIMEOUT', 0.25), patch(
+                'app.remote_video.NATIVE_FALLBACK_TIMEOUT', 0.35), patch(
+                'app.remote_video.KEYFRAME_RETRY_AFTER', 0.12), patch(
+                'app.remote_video.KEYFRAME_RETRY_INTERVAL', 0.15):
             native.return_value.get_frame_count.return_value = 1
             receiver = ServerVideoReceiver(self.mock_server, (1920, 1080), viewport_hwnd=1)
             try:
@@ -224,7 +228,7 @@ class NativeStreamIntegrationTests(unittest.TestCase):
                 self.assertLess(types.index('stream_keyframe_request'), types.index('stream_stop'))
                 self.assertLess(types.index('stream_stop'), types.index('remote_video_request'))
                 self.assertFalse(receiver.native_picture_ready(self.selection))
-                self.assertEqual(self.server_sent_messages[-1]['max_width'], 800)
+                self.assertEqual(self.server_sent_messages[-1]['max_width'], 1440)
             finally:
                 receiver.stop()
                 receiver._thread.join(1)
@@ -234,48 +238,52 @@ class NativeStreamIntegrationTests(unittest.TestCase):
         if not is_native_streaming_supported() or not self.test_hwnd:
             self.skipTest("Hardware streaming DLL not available in environment")
 
-        receiver = ServerVideoReceiver(self.mock_server, (640, 480), viewport_hwnd=self.test_hwnd, stream_port=54914)
-        try:
-            # Wait for stream_start
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                if any(m.get("type") == "stream_start" for m in self.server_sent_messages):
-                    break
-                time.sleep(0.02)
+        with patch('app.remote_video.FIRST_NATIVE_FRAME_TIMEOUT', 0.25), patch(
+                'app.remote_video.NATIVE_FALLBACK_TIMEOUT', 0.35), patch(
+                'app.remote_video.KEYFRAME_RETRY_AFTER', 0.12), patch(
+                'app.remote_video.KEYFRAME_RETRY_INTERVAL', 0.15):
+            receiver = ServerVideoReceiver(self.mock_server, (640, 480), viewport_hwnd=self.test_hwnd, stream_port=54914)
+            try:
+                # Wait for stream_start
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if any(m.get("type") == "stream_start" for m in self.server_sent_messages):
+                        break
+                    time.sleep(0.02)
 
-            stream_start_msgs = [m for m in self.server_sent_messages if m.get("type") == "stream_start"]
-            self.assertEqual(len(stream_start_msgs), 1)
-            stream_id = stream_start_msgs[0]["stream_id"]
+                stream_start_msgs = [m for m in self.server_sent_messages if m.get("type") == "stream_start"]
+                self.assertEqual(len(stream_start_msgs), 1)
+                stream_id = stream_start_msgs[0]["stream_id"]
 
-            for cb in self.server_control_callbacks.get("stream_started", []):
-                cb({"stream_id": stream_id, "success": True})
+                for cb in self.server_control_callbacks.get("stream_started", []):
+                    cb({"stream_id": stream_id, "success": True})
 
-            # Acknowledgment wakes a separate worker. Wait for it to commit
-            # the active state before simulating a stall or stopping it.
-            deadline = time.monotonic() + 1
-            while not receiver.is_native_active() and time.monotonic() < deadline:
-                time.sleep(.005)
-            self.assertTrue(receiver.is_native_active())
+                # Acknowledgment wakes a separate worker. Wait for it to commit
+                # the active state before simulating a stall or stopping it.
+                deadline = time.monotonic() + 1
+                while not receiver.is_native_active() and time.monotonic() < deadline:
+                    time.sleep(.005)
+                self.assertTrue(receiver.is_native_active())
 
-            # Native recovery starts before the GUI watchdog returns control.
-            receiver.last_frame_at = time.monotonic() - .85
-            self.assertFalse(receiver.stalled())
+                # Native recovery starts before the GUI watchdog returns control.
+                receiver.last_frame_at = time.monotonic() - .85
+                self.assertFalse(receiver.stalled())
 
-            # Wait for receiver loop to detect stall and fall back
-            deadline = time.monotonic() + 1.0
-            gdi_requests = []
-            while time.monotonic() < deadline:
-                gdi_requests = [m for m in self.server_sent_messages if m.get("type") == "remote_video_request"]
-                if gdi_requests:
-                    break
-                time.sleep(0.02)
+                # Wait for receiver loop to detect stall and fall back
+                deadline = time.monotonic() + 1.0
+                gdi_requests = []
+                while time.monotonic() < deadline:
+                    gdi_requests = [m for m in self.server_sent_messages if m.get("type") == "remote_video_request"]
+                    if gdi_requests:
+                        break
+                    time.sleep(0.02)
 
-            self.assertFalse(receiver.is_native_active())
-            self.assertGreater(receiver._fallback_sessions[self.selection.session_id], time.monotonic())
-            self.assertEqual(len([m for m in self.server_sent_messages if m.get("type") == "stream_start"]), 1)
-            self.assertGreaterEqual(len(gdi_requests), 1)
-        finally:
-            receiver.stop()
+                self.assertFalse(receiver.is_native_active())
+                self.assertGreater(receiver._fallback_sessions[self.selection.session_id], time.monotonic())
+                self.assertEqual(len([m for m in self.server_sent_messages if m.get("type") == "stream_start"]), 1)
+                self.assertGreaterEqual(len(gdi_requests), 1)
+            finally:
+                receiver.stop()
 
     def test_keyframe_request_flow_on_packet_corruption(self):
         """7 & 11: Decoder packet loss signals STREAMER_EVENT_NEED_KEYFRAME and sends control message."""

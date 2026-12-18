@@ -22,6 +22,8 @@ public:
     bool RenderFrame(ID3D11Texture2D* pTexture, uint32_t src_width, uint32_t src_height, uint32_t subresource = 0);
 
     ID3D11Device* GetDevice() const { return m_device.Get(); }
+    uint32_t GetWidth() const { return m_width; }
+    uint32_t GetHeight() const { return m_height; }
 
 private:
     bool SetupVideoProcessor(uint32_t src_width, uint32_t src_height);

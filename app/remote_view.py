@@ -37,6 +37,14 @@ class RemoteView:
         self.native_surface.place(x=0, y=0, relwidth=1, relheight=1)
         self.native_surface.lower(self.canvas)
         self._native_visible = False
+
+        def _on_native_configure(event):
+            if event.width > 1 and event.height > 1:
+                receiver = getattr(self, 'receiver', None)
+                if receiver is not None:
+                    receiver.resize(event.width, event.height)
+
+        self.native_surface.bind('<Configure>', _on_native_configure)
         # Default Tk bindtags propagate Canvas input to the existing Toplevel
         # handlers. Binding twice would duplicate clicks and wheel events.
         overlay.update_idletasks()
@@ -55,15 +63,15 @@ class RemoteView:
         self._shown_selection = None
         self._cursor = None
         self.canvas.delete('all')
+        from app.input_geometry import set_physical_toplevel_rect
+        set_physical_toplevel_rect(
+            self.gui.overlay,
+            (primary.left, primary.top, primary.right, primary.bottom),
+        )
         receiver = getattr(self, 'receiver', None)
         if receiver is not None:
             receiver.viewport = self.viewport
             receiver.resize(*self.viewport)
-        import win32con
-        import win32gui
-        hwnd = win32gui.GetAncestor(self.gui.overlay.winfo_id(), win32con.GA_ROOT)
-        win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, primary.left, primary.top,
-                             *self.viewport, win32con.SWP_NOACTIVATE)
         self.gui.overlay_center_x, self.gui.overlay_center_y = self.viewport[0] // 2, self.viewport[1] // 2
 
     def close(self):

@@ -1297,12 +1297,13 @@ class ServerInputRouterIntegrationTests(unittest.TestCase):
             )[-1]
         )
 
-        # First single timeout recovers cleanly without dropping the Client.
-        server._on_handoff_failed("session-1", "handoff timeout")
-        self.assertEqual(events, [])
-        self.assertEqual(server._handoff_timeouts.get("session-1"), 1)
+        # Tolerate up to 3 consecutive handoff timeouts before disconnecting.
+        for expected_count in (1, 2, 3):
+            server._on_handoff_failed("session-1", "handoff timeout")
+            self.assertEqual(events, [])
+            self.assertEqual(server._handoff_timeouts.get("session-1"), expected_count)
 
-        # Second consecutive timeout suspends and disconnects only that session.
+        # Fourth consecutive timeout suspends and disconnects only that session.
         server._on_handoff_failed("session-1", "handoff timeout")
 
         self.assertTrue(disconnected.wait(0.2))
