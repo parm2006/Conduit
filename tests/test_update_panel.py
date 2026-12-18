@@ -66,6 +66,52 @@ class UpdatePanelTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_download_refreshes_release_metadata_before_downloading(self):
+        root = ctk.CTk()
+        root.withdraw()
+        stale = Update(
+            version='7.3.4',
+            filename='Conduit-v7.3.4-Setup.exe',
+            url='https://github.com/parm2006/Conduit/releases/download/v7.3.4/Conduit-v7.3.4-Setup.exe',
+            checksum_url='https://github.com/parm2006/Conduit/releases/download/v7.3.4/SHA256SUMS.txt',
+            size=1000,
+        )
+        refreshed = Update(
+            version='7.3.4',
+            filename='Conduit-v7.3.4-Setup.exe',
+            url='https://github.com/parm2006/Conduit/releases/download/v7.3.4/Conduit-v7.3.4-Setup.exe',
+            checksum_url='https://github.com/parm2006/Conduit/releases/download/v7.3.4/SHA256SUMS.txt',
+            size=2048,
+        )
+        downloaded = Download(Path('C:/tmp/Conduit-v7.3.4-Setup.exe'), '1' * 64, 2048)
+        try:
+            with (
+                patch('app.update_panel.check_for_updates', side_effect=[stale, refreshed]) as mock_check,
+                patch('app.update_panel.download_update', return_value=downloaded) as mock_download,
+                patch('app.update_panel.can_install', return_value=True),
+            ):
+                panel = UpdatePanel(root, on_close=lambda: None)
+                deadline = time.monotonic() + 3
+                while (panel.busy or panel.timer is not None) and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+                self.assertEqual(panel.update, stale)
+                self.assertIsNone(panel.download)
+                mock_download.assert_not_called()
+
+                panel._download()
+                deadline = time.monotonic() + 3
+                while panel.busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+
+            self.assertEqual(mock_check.call_count, 2)
+            mock_download.assert_called_once_with(refreshed)
+            self.assertEqual(panel.update, refreshed)
+            self.assertEqual(panel.download, downloaded)
+        finally:
+            root.destroy()
+
 
 if __name__ == '__main__':
     unittest.main()

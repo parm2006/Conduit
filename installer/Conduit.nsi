@@ -176,11 +176,14 @@ ${PREFIX}_bh_ok:
   System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_ARCHIVE_FILE", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_PARENT_PROCESS_LEVEL", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "_PYI_SPLASH_IPC", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "_MEIPASS", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "_MEIPASS2", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "OPENSSL_MODULES", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "PYTHONHOME", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "PYTHONPATH", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "TCL_LIBRARY", p 0)'
   System::Call 'kernel32::SetEnvironmentVariableW(w "TK_LIBRARY", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "PYINSTALLER_RESET_ENVIRONMENT", w "1")'
 !macroend
 
 Function .onInit
@@ -843,6 +846,7 @@ Section "Conduit" SEC_CONDUIT
 
   ${If} $ExistingInstallState == "upgrade"
     !insertmacro UnregisterBrowserHandoffHost
+    !insertmacro ClearPyInstallerEnv
     ExecWait '"$INSTDIR\Uninstall.exe" /S _?=$INSTDIR' $0
     ${If} $0 != 0
       MessageBox MB_ICONSTOP|MB_OK \

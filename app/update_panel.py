@@ -88,7 +88,13 @@ class UpdatePanel(ctk.CTkFrame):
 
     def _download(self):
         update = self.update
-        self._start('download', lambda: download_update(update))
+
+        def work():
+            same = update is not None and update.version == PRODUCT_VERSION
+            fresh = check_for_updates(allow_same_version=same) or update
+            return fresh, download_update(fresh)
+
+        self._start('download', work)
 
     def _poll(self):
         self.timer = None
@@ -137,13 +143,17 @@ class UpdatePanel(ctk.CTkFrame):
                     )
                     self.action.configure(text='Check again', command=self.check)
         else:
-            self.download = result
+            if isinstance(result, tuple):
+                self.update, download = result
+            else:
+                download = result
+            self.download = download
             self._notify_status('downloaded')
             if can_install():
                 self.status.configure(text='Download verified. Installing will close Conduit and disconnect active sessions.')
                 self.action.configure(text='Install update', command=self._install)
             else:
-                self.status.configure(text=f'Download verified: {result.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.')
+                self.status.configure(text=f'Download verified: {download.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.')
                 self.action.configure(text='Check again', command=self.check)
 
     def _install(self):

@@ -34,7 +34,9 @@ _PYINSTALLER_ENV_KEYS = frozenset({
     '_PYI_ARCHIVE_FILE',
     '_PYI_PARENT_PROCESS_LEVEL',
     '_PYI_SPLASH_IPC',
+    '_MEIPASS',
     '_MEIPASS2',
+    'OPENSSL_MODULES',
     'PYTHONHOME',
     'PYTHONPATH',
     'TCL_LIBRARY',
@@ -68,6 +70,7 @@ def _clean_installer_env(base_env=None, *, meipass=None):
             cleaned[key] = os.pathsep.join(parts)
             continue
         cleaned[key] = value
+    cleaned['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
     return cleaned
 
 

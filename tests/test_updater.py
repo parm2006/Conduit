@@ -51,7 +51,9 @@ class UpdaterTests(unittest.TestCase):
             '_PYI_ARCHIVE_FILE': 'C:/Program Files/Conduit/Conduit.exe',
             '_PYI_PARENT_PROCESS_LEVEL': '1',
             '_PYI_SPLASH_IPC': '1234',
+            '_MEIPASS': 'C:/Temp/_MEI12345',
             '_MEIPASS2': 'C:/Temp/_MEI12345',
+            'OPENSSL_MODULES': 'C:/Temp/_MEI12345/ossl-modules',
             'PYTHONHOME': 'C:/Temp/_MEI12345',
             'PYTHONPATH': 'C:/Temp/_MEI12345',
             'TCL_LIBRARY': 'C:/Temp/_MEI12345/_tcl_data',
@@ -75,13 +77,16 @@ class UpdaterTests(unittest.TestCase):
             '_PYI_ARCHIVE_FILE',
             '_PYI_PARENT_PROCESS_LEVEL',
             '_PYI_SPLASH_IPC',
+            '_MEIPASS',
             '_MEIPASS2',
+            'OPENSSL_MODULES',
             'PYTHONHOME',
             'PYTHONPATH',
             'TCL_LIBRARY',
             'TK_LIBRARY',
         ):
             self.assertNotIn(banned, passed_env)
+        self.assertEqual(passed_env['PYINSTALLER_RESET_ENVIRONMENT'], '1')
         self.assertEqual(passed_env['SYSTEMROOT'], 'C:/Windows')
         self.assertNotIn('_MEI12345', passed_env['PATH'])
         self.assertIn('C:/Windows/System32', passed_env['PATH'])
@@ -98,7 +103,9 @@ class UpdaterTests(unittest.TestCase):
                 '_PYI_ARCHIVE_FILE': r'C:\Program Files\Conduit\Conduit.exe',
                 '_PYI_PARENT_PROCESS_LEVEL': '1',
                 '_PYI_SPLASH_IPC': '999',
+                '_meipass': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
                 '_meipass2': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
+                'openssl_modules': r'C:\Users\parth\AppData\Local\Temp\_MEI999\ossl-modules',
                 'pythonhome': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
                 'PYTHONPATH': r'C:\Users\parth\AppData\Local\Temp\_MEI999',
                 'tcl_library': r'C:\Users\parth\AppData\Local\Temp\_MEI999\tcl',
@@ -112,6 +119,7 @@ class UpdaterTests(unittest.TestCase):
                 'SystemRoot': r'C:\Windows',
                 'LocalAppData': r'C:\Users\parth\AppData\Local',
                 'Path': r'C:\Windows\System32',
+                'PYINSTALLER_RESET_ENVIRONMENT': '1',
             },
         )
 

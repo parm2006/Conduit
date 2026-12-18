@@ -659,6 +659,10 @@ class NsisInstallerContractTests(unittest.TestCase):
             uninstall.index("!insertmacro UnregisterBrowserHandoffHost"),
             uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
         )
+        self.assertLess(
+            uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
+            uninstall.index('RMDir "$INSTDIR"'),
+        )
 
     def test_installer_clears_pyinstaller_env_retries_lock_and_suppresses_silent_uninstall_popups(self):
         self.assertNotIn("System::Alloc", self.script)
@@ -672,19 +676,32 @@ class NsisInstallerContractTests(unittest.TestCase):
             "_PYI_ARCHIVE_FILE",
             "_PYI_PARENT_PROCESS_LEVEL",
             "_PYI_SPLASH_IPC",
+            "_MEIPASS",
             "_MEIPASS2",
+            "OPENSSL_MODULES",
             "PYTHONHOME",
             "PYTHONPATH",
             "TCL_LIBRARY",
             "TK_LIBRARY",
         ):
             self.assertIn(f'SetEnvironmentVariableW(w "{env_name}", p 0)', clear_macro)
+        self.assertIn(
+            'SetEnvironmentVariableW(w "PYINSTALLER_RESET_ENVIRONMENT", w "1")',
+            clear_macro,
+        )
 
         on_init = self.script[
             self.script.index("Function .onInit"):
             self.script.index("FunctionEnd", self.script.index("Function .onInit"))
         ]
         self.assertIn("!insertmacro ClearPyInstallerEnv", on_init)
+
+        section = self.script.split('Section "Conduit"', 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn("!insertmacro ClearPyInstallerEnv", section)
+        self.assertLess(
+            section.index("!insertmacro ClearPyInstallerEnv"),
+            section.index('ExecWait \'"$INSTDIR\\Uninstall.exe" /S _?=$INSTDIR\''),
+        )
 
         uninstall = self.script[
             self.script.index('Section "Uninstall"'):
@@ -702,10 +719,75 @@ class NsisInstallerContractTests(unittest.TestCase):
             self.script.index("FunctionEnd", self.script.index("Function PreflightUpgrade"))
         ]
         self.assertIn("upgrade_lock_retry_loop:", preflight)
-        self.assertLess(
-            uninstall.index("!insertmacro DeleteBrowserHandoffFiles"),
-            uninstall.index('RMDir "$INSTDIR"'),
-        )
+
+    def test_clear_pyinstaller_env_macro_actually_clears_child_environment(self):
+        import json
+        import os
+        import shutil
+
+        makensis = shutil.which("makensis")
+        if not makensis:
+            for candidate in (
+                Path(os.environ.get("ProgramFiles(x86)", "")) / "NSIS" / "makensis.exe",
+                Path(os.environ.get("ProgramFiles", "")) / "NSIS" / "makensis.exe",
+            ):
+                if candidate.is_file():
+                    makensis = str(candidate)
+                    break
+        if not makensis:
+            self.skipTest("makensis.exe is not installed")
+
+        clear_macro = self.script[
+            self.script.index("!macro ClearPyInstallerEnv"):
+            self.script.index("!macroend", self.script.index("!macro ClearPyInstallerEnv")) + len("!macroend")
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe_exe = root / "env_probe.exe"
+            probe_py = root / "probe.py"
+            out_json = root / "child_env.json"
+            nsi = root / "probe.nsi"
+            probe_py.write_text(
+                "import json, os, pathlib, sys\n"
+                "pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            nsi.write_text(
+                "\n".join([
+                    "Unicode True",
+                    "RequestExecutionLevel user",
+                    "SilentInstall silent",
+                    f'OutFile "{probe_exe}"',
+                    clear_macro,
+                    'Section "Probe"',
+                    "  !insertmacro ClearPyInstallerEnv",
+                    f"  ExecWait '\"{sys.executable}\" \"{probe_py}\" \"{out_json}\"' $0",
+                    "SectionEnd",
+                ]),
+                encoding="utf-8",
+            )
+            subprocess.run([makensis, "/V2", str(nsi)], check=True)
+            dirty_vars = {
+                "_PYI_APPLICATION_HOME_DIR": "C:\\temp\\_MEI99999",
+                "_PYI_ARCHIVE_FILE": "C:\\Program Files\\Conduit\\Conduit.exe",
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
+                "_PYI_SPLASH_IPC": "1234",
+                "_MEIPASS": "C:\\temp\\_MEI99999",
+                "_MEIPASS2": "C:\\temp\\_MEI99999",
+                "OPENSSL_MODULES": "C:\\temp\\_MEI99999\\ossl-modules",
+                "PYTHONHOME": "C:\\temp\\_MEI99999",
+                "PYTHONPATH": "C:\\temp\\_MEI99999",
+                "TCL_LIBRARY": "C:\\temp\\_MEI99999\\_tcl_data",
+                "TK_LIBRARY": "C:\\temp\\_MEI99999\\_tk_data",
+            }
+            env = dict(os.environ, **dirty_vars)
+            subprocess.run([str(probe_exe)], env=env, check=True)
+            observed = json.loads(out_json.read_text(encoding="utf-8"))
+
+        upper_observed = {k.upper(): v for k, v in observed.items()}
+        for key in dirty_vars:
+            self.assertNotIn(key.upper(), upper_observed)
+        self.assertEqual(upper_observed.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
 
 
 class ReleaseBuildScriptTests(unittest.TestCase):
