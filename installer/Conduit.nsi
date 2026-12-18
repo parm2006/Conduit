@@ -14,9 +14,9 @@ SetCompressor /SOLID lzma
 !define MUI_CUSTOMFUNCTION_ABORT OnUserAbort
 
 !define PRODUCT_NAME "Conduit"
-!define PRODUCT_VERSION "7.3.5"
-!define FILE_VERSION "7.3.5.0"
-!define SOURCE_URL "https://github.com/parm2006/Conduit/tree/v7.3.5"
+!define PRODUCT_VERSION "7.3.4"
+!define FILE_VERSION "7.3.4.0"
+!define SOURCE_URL "https://github.com/parm2006/Conduit/tree/v7.3.4"
 !define UNINSTALL_KEY \
   "Software\Microsoft\Windows\CurrentVersion\Uninstall\Conduit"
 !define NATIVE_HOST_NAME "com.conduit.browser_handoff"

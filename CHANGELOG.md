@@ -1,12 +1,5 @@
 # Changelog
 
-## [7.3.5] - 2026-12-17
-
-### Fixed
-
-- **Fixed in-app updates failing with missing Python modules & cascading popups**: Stripped inherited PyInstaller bootloader variables (`_PYI_APPLICATION_HOME_DIR`, `_PYI_ARCHIVE_FILE`, `_PYI_PARENT_PROCESS_LEVEL`, `_PYI_SPLASH_IPC`, `_MEIPASS2`, `PYTHONHOME`, `PYTHONPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and temporary `_MEI` `PATH` entries) in `app/updater.py` and inside `installer/Conduit.nsi` (`.onInit` and `Section "Uninstall"`) so child helpers spawned during `Uninstall.exe /S` no longer look for modules inside an already-exited app's temporary folder (fixing upgrades from `7.3.3` too).
-- **Consolidated installer failures into one clear dialog**: Suppressed duplicate error dialogs during silent upgrades (`/S`), included the exact failing reason and exit code in Setup failure dialogs, added a 5-second exit-wait retry loop in `PreflightUpgrade` for a just-exiting `Conduit.exe`, and caught unhandled helper exceptions cleanly in `run.py` so headless installer helpers never stack PyInstaller error dialogs.
-
 ## [7.3.4] - 2026-12-17
 
 ### Changed
@@ -15,6 +8,11 @@
 - **High-res crisp Remote Mode video & resilient Wi-Fi transport**: Kept DXVA/Direct3D11 video processors free of hardware auto-processing blur filters, auto-resized the D3D11 swap chain to the real viewport client size (including `<Configure>` and `show_overlay`), added explicit H.264 250ms VBV + profile fallback + burst packet pacing, raised fallback JPEG limits to `1920x1200` (`1440x900` compact) using `LANCZOS` resampling and `4:4:4` chroma subsampling, and tuned Wi-Fi stall/fallback timeouts to tolerate jitter without false drops.
 - **Bulletproof Remote Mode / Wi-Fi resilience**: Enabled OS-level TCP keepalives (`10s` idle, `3s` probe interval) across control, data, and file lanes, decoupled heartbeat acknowledgments from blocking send locks with 64 KiB chunked TLS writes, raised transient handshake/heartbeat/handoff tolerances, added silent MAC-only Client auto-reconnect, and added automatic Server topology restore when a Client reconnects with matching displays after a temporary drop.
 - **Single-EXE dist cleanup**: Updated `scripts/build_release.ps1` to purge stale `Conduit-v*.exe` outputs before building.
+
+### Fixed
+
+- **Fixed in-app updates failing with missing Python modules & cascading popups**: Stripped inherited PyInstaller bootloader variables (`_PYI_APPLICATION_HOME_DIR`, `_PYI_ARCHIVE_FILE`, `_PYI_PARENT_PROCESS_LEVEL`, `_PYI_SPLASH_IPC`, `_MEIPASS2`, `PYTHONHOME`, `PYTHONPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and temporary `_MEI` `PATH` entries) in `app/updater.py` and inside `installer/Conduit.nsi` (`.onInit` and `Section "Uninstall"`) so child helpers spawned during `Uninstall.exe /S` no longer look for modules inside an already-exited app's temporary folder (fixing upgrades from `7.3.3` too).
+- **Consolidated installer failures into one clear dialog**: Suppressed duplicate error popups during silent upgrades (`/S`), included the exact failing reason and exit code in Setup failure dialogs, added a 5-second exit-wait retry loop in `PreflightUpgrade` for a just-exiting `Conduit.exe`, and caught unhandled helper exceptions cleanly in `run.py` so headless installer helpers never stack PyInstaller error dialogs.
 
 ## [7.3.3] - 2026-12-13
 

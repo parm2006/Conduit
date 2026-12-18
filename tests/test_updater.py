@@ -42,7 +42,7 @@ class UpdaterTests(unittest.TestCase):
             stage.assert_not_called()
 
     def test_install_launches_protected_copy_and_schedules_cleanup(self):
-        path = Path('C:/Program Files/Conduit-Update-test/Conduit-v7.3.5-Setup.exe')
+        path = Path('C:/Program Files/Conduit-Update-test/Conduit-v7.3.4-Setup.exe')
         dirty_env = {
             'SystemRoot': 'C:/Windows',
             'LOCALAPPDATA': 'C:/Users/test/AppData/Local',
