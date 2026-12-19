@@ -64,7 +64,6 @@ STREAMER_API int streamer_receiver_get_stats(StreamerReceiverHandle handle, char
 STREAMER_API int streamer_get_version(void);
 STREAMER_API int streamer_check_hardware_support(int* out_dxgi, int* out_encoder, int* out_decoder);
 STREAMER_API int streamer_diagnose_adapters(char* buffer, int buffer_size);
-STREAMER_API int streamer_test_capture_and_encode(int display_index, uint32_t* out_bytes, double* out_capture_ms, double* out_encode_ms);
 
 #ifdef __cplusplus
 }

@@ -85,21 +85,10 @@ public:
         }
         if (f.keyframe) {
             have_last_ = true; last_id_ = f.frame_id;
+            Flush(stats_.dropped_superseded);
             if (cfg_.skip_missing_frames) {
-                // Supersede only frames strictly older than this keyframe.
-                auto it = q_.begin();
-                while (it != q_.end() && static_cast<int32_t>(it->first - f.frame_id) <= 0) {
-                    bytes_ -= it->second.data.size();
-                    ++stats_.dropped_superseded;
-                    it = q_.erase(it);
-                }
-                // Keep strict keyframe behavior: flush newer P-frames too so IDR starts clean.
-                Flush(stats_.dropped_superseded);
                 have_released_ = true;
                 last_released_id_ = f.frame_id - 1;
-                gap_wait_since_us_ = 0;
-            } else {
-                Flush(stats_.dropped_superseded);
             }
             awaiting_key_ = false;
             bytes_ += f.data.size();

@@ -93,7 +93,14 @@ class SavedMachineIpResolutionTests(unittest.TestCase):
             ),
             ("192.168.4.77", "lan_discovery"),
         )
-        self.assertEqual(resolve_saved_machine_ip({"mac": "B8:9A:2A:12:AD:9F"}), (None, "unresolved"))
+        self.assertEqual(
+            resolve_saved_machine_ip(
+                {"mac": "B8:9A:2A:12:AD:9F"},
+                arp_lookup=lambda mac: [],
+                discover=lambda *a, **kw: None,
+            ),
+            (None, "unresolved"),
+        )
 
     def test_prefers_active_local_subnet_arp_candidate_first(self):
         checked = []

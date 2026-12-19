@@ -323,7 +323,7 @@ class ServerVideoReceiver:
                         self.server.control_network.send_message({
                             'type': 'stream_keyframe_request',
                             'session_id': selection.session_id,
-                            'stream_id': self._native_stream_id,
+                            'stream_id': stream_id,
                         }, session_id=selection.session_id)
                     except Exception:
                         pass

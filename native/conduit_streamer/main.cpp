@@ -50,7 +50,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             break;
         }
         case DLL_PROCESS_DETACH:
-            WSACleanup();
+            if (lpvReserved == nullptr) {
+                WSACleanup();
+            }
             break;
     }
     return TRUE;
@@ -225,8 +227,6 @@ static void ComputeTargetSize(uint32_t src_w, uint32_t src_h, int max_w, int max
 }
 
 static void StreamerSendWorker(StreamerSenderState* state) {
-    constexpr size_t kMaxSendQueueDepth = 4;
-    (void)kMaxSendQueueDepth;
     while (true) {
         EncodedPacket packet;
         {

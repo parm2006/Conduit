@@ -2,6 +2,7 @@
 #include "fec.h"
 #include "video_cursor_policy.h"
 #include "latency_trace.h"
+#include <algorithm>
 
 namespace {
 void PaceBurst(uint64_t start_us, uint16_t sent_pkts, uint16_t total_packets, bool is_keyframe) {
@@ -151,7 +152,7 @@ bool UdpSender::SendFrame(const EncodedPacket& packet) {
 
     for (uint16_t frag = 0; frag < total_fragments; ++frag) {
         const size_t offset = frag * chunk_size;
-        const size_t current_chunk = min(chunk_size, total_size - offset);
+        const size_t current_chunk = (std::min)(chunk_size, total_size - offset);
         uint8_t extra_flags = 0;
         if (frag == 0) extra_flags |= STREAMER_FLAG_START_OF_FRAME;
         if (frag == total_fragments - 1) extra_flags |= STREAMER_FLAG_END_OF_FRAME;

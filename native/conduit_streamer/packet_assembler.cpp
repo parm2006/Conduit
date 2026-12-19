@@ -9,7 +9,6 @@ constexpr size_t kMaxPendingFrames = 32;
 constexpr size_t kMaxFragments = (kMaxPendingBytes + STREAMER_MAX_PAYLOAD_SIZE - 1) / STREAMER_MAX_PAYLOAD_SIZE;
 constexpr int32_t kReorderGraceFrames = 4;
 constexpr uint64_t kReorderGraceUs = 20000;
-constexpr uint64_t kHardEvictAgeUs = 25000;
 } // namespace
 
 PacketAssembler::PacketAssembler()
@@ -277,7 +276,7 @@ void PacketAssembler::IngestFragment(const PacketHeader& header, const uint8_t* 
             const uint64_t age_us = (now_us >= it->second.first_rx_us) ? (now_us - it->second.first_rx_us) : 0;
             const bool keep_for_reorder = !frame.is_keyframe &&
                 behind <= kReorderGraceFrames && age_us < kReorderGraceUs;
-            if (!keep_for_reorder || age_us >= kHardEvictAgeUs) {
+            if (!keep_for_reorder) {
                 record_incomplete_eviction(it->second);
                 m_pending_bytes -= it->second.bytes;
                 it = m_pending_frames.erase(it);
