@@ -1,4 +1,4 @@
-# Conduit 7.3.4
+# Conduit 7.3.5
 
 A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard item, on-paste file relay, low-latency native hardware video streaming, and cross-machine browser window handoff across one Server and up to two Clients on the same local network.
 
@@ -18,6 +18,7 @@ A fast Windows wireless KVM for sharing your mouse, keyboard, newest clipboard i
 - **Visual Display Arrangement**: Displays each Windows machine name in the layout; drag and snap screen edges, then click **Apply**.
 - **Secure by Default**: Authenticated pairing, TLS identity, AES-GCM authenticated media encryption, and private network firewall rules.
 - **Remote Mode**: Toggle the bottom Remote Mode switch before starting the Server or live while the Server is running. Only the Client monitor you control is shown fullscreen on the Server primary display, with its aspect ratio preserved. Choose the pointer and quality under **Settings → Remote video**. It defaults off on a fresh launch.
+- **One-to-One Role Swap**: When exactly one Server and one Client are connected, a **Swap** button appears on both machines to cleanly pause, swap Server/Client roles without changing physical display layout, and reconnect automatically (automatically hiding whenever a second Client connects).
 
 The live monitor map stays at the Server primary screen's upper-left corner, including while the GUI is hidden. It is 70% opaque, click-through, unlabeled, and grouped by computer color. Its active squircle tile grows 15% with a white outline. Moving the cursor into the surrounding hide region temporarily hides the map. Server monitors are never streamed.
 

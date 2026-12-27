@@ -1,5 +1,15 @@
 # Changelog
 
+## [7.3.5] - 2026-12-26
+
+### Added
+
+- **One-to-one Server/Client role swap (`#31`)**: Added a **Swap** button on both the Server and Client tabs that appears strictly while a 1-to-1 connection is active (exactly one Server and one ready Client, zero partial/pending sessions) and hides automatically whenever a second Client connects or awaits replacement approval. Clicking **Swap** from either machine pauses active routing, swaps Server and Client roles, inverts the display topology by `(-dx, -dy)` so both machines keep identical relative physical positions and touching edges, and automatically reconnects using a pre-approved TLS fingerprint handoff (preserving existing trust pins and MAC-only persistence). Also added `ROLE_SWAP_UNAVAILABLE` (`23`) and `ROLE_SWAP_FAILED` (`24`) error codes and guarded swap commits and replacement resolution against mid-prepare multi-client joins.
+
+### Fixed
+
+- **Fixed concurrent-disconnect `AttributeError` in `WinEventDragObserver.stop()`**: Captured `_thread_id` and `_thread` into local variables before `join()` / `is_alive()` so simultaneous disconnect callbacks during role swaps clean up reliably.
+
 ## [7.3.4] - 2026-12-18
 
 ### Changed

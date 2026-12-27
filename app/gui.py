@@ -2464,6 +2464,9 @@ class ConduitGUI(ctk.CTk):
                 promoted.draft_placement = placement
             if replaced_machine_id is not None:
                 self.topology_editor.remove_client(replaced_machine_id)
+        broadcast = getattr(source, "_broadcast_role_swap_availability", None)
+        if callable(broadcast):
+            broadcast()
         return resolution
 
     def _hide_topology_toast(self, source):

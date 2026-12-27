@@ -803,6 +803,130 @@ class RoleSwapLoopbackGuiTests(unittest.TestCase):
                         except Exception:
                             pass
 
+    def test_second_client_joining_hides_swap_button_on_server_and_clients_and_reappears_on_leave(self):
+        gc.collect()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prot = _MemoryProtector()
+            id_a = IdentityStore(root / "id_a", legacy_root=False, protector=prot).load_or_create()
+            id_b = IdentityStore(root / "id_b", legacy_root=False, protector=prot).load_or_create()
+            id_c = IdentityStore(root / "id_c", legacy_root=False, protector=prot).load_or_create()
+            port = _free_port_block()
+            gui_a = _HeadlessSwapGuiHarness(root, id_a, "machine-a", "PC-A", port)
+            gui_b = _HeadlessSwapGuiHarness(root, id_b, "machine-b", "PC-B", port)
+            gui_c = _HeadlessSwapGuiHarness(root, id_c, "machine-c", "PC-C", port)
+
+            def pump_until(pred, timeout=10.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    gui_a.pump()
+                    gui_b.pump()
+                    gui_c.pump()
+                    if pred():
+                        return True
+                    time.sleep(0.01)
+                return bool(pred())
+
+            def make_server_start(gui):
+                def _start(p, pw, **kw):
+                    with (
+                        patch("app.server.load_identity", return_value=gui.identity),
+                        patch("app.server.windows_machine_id", return_value=gui.machine_id),
+                        patch("app.network.windows_machine_id", return_value=gui.machine_id),
+                        patch("app.server.socket.gethostname", return_value=gui.windows_name),
+                        patch("app.gui.socket.gethostname", return_value=gui.windows_name),
+                        patch("app.gui.WindowsDisplayDiscovery") as disc,
+                        patch("app.server.BrowserHandoffDesktop.start", return_value=None),
+                        patch("app.server.GlobalHotkeyMonitor.start", return_value=None),
+                        patch("app.server.ClipboardHandler.start", return_value=None),
+                        patch("app.server.WindowsPasteHotkeyMonitor.start", return_value=None),
+                        patch("app.gui.certificate_fingerprint", return_value=gui.identity.fingerprint),
+                    ):
+                        disc.return_value.discover.return_value = gui.local_group
+                        ConduitGUI._start_server_after_firewall(gui, p, pw, **kw)
+                    if gui.server is not None:
+                        gui.server.input_handler.start_edge_detection = lambda: None
+                        gui.server.input_handler.start_keyboard_capture = lambda: None
+                        gui.server.input_handler.stop_keyboard_capture = lambda: None
+                        gui.server.input_handler.stop = lambda: None
+                return _start
+
+            def make_client_start(gui):
+                def _start(**kw):
+                    with (
+                        patch("app.client.windows_machine_id", return_value=gui.machine_id),
+                        patch("app.network.windows_machine_id", return_value=gui.machine_id),
+                        patch("app.client.socket.gethostname", return_value=gui.windows_name),
+                        patch("app.client.PeerTrustStore", return_value=gui.trust_store),
+                        patch("app.client.BrowserHandoffDesktop.start", return_value=None),
+                        patch("app.client.GlobalHotkeyMonitor.start", return_value=None),
+                        patch("app.client.ClipboardHandler.start", return_value=None),
+                        patch("app.client.WindowsPasteHotkeyMonitor.start", return_value=None),
+                        patch("app.client.WindowsDisplayDiscovery") as disc,
+                        patch("app.client.DisplayChangeMonitor.start", return_value=True),
+                    ):
+                        disc.return_value.discover.return_value = gui.local_group
+                        ConduitGUI._start_client_connection(gui, **kw)
+                    if gui.client is not None:
+                        gui.client.input_handler.inject_position = lambda x, y: (x, y)
+                        gui.client.input_handler.release_all_injected_input = lambda: True
+                return _start
+
+            gui_a._start_server_after_firewall = make_server_start(gui_a)
+            gui_b._start_client_connection = make_client_start(gui_b)
+            gui_c._start_client_connection = make_client_start(gui_c)
+
+            try:
+                gui_a.start_server()
+                gui_b._start_client_connection(target_text="127.0.0.1", port=port, password="secret")
+                self.assertTrue(
+                    pump_until(lambda: gui_a.server_swap_btn.packed and gui_b.client_swap_btn.packed),
+                    msg=f"1-to-1 failed: A={gui_a.statuses[-4:]} B={gui_b.statuses[-4:]}",
+                )
+
+                # Connecting a second client hides Swap on Server and both Clients.
+                gui_c._start_client_connection(target_text="127.0.0.1", port=port, password="secret")
+                self.assertTrue(
+                    pump_until(
+                        lambda: gui_c.client is not None
+                        and gui_c.client.control_connected
+                        and not gui_a.server_swap_btn.packed
+                        and not gui_b.client_swap_btn.packed
+                        and not gui_c.client_swap_btn.packed
+                        and len(gui_a.server.session_registry.ready_sessions()) == 2
+                    ),
+                    msg=f"2-client hide failed: A={gui_a.statuses[-4:]} B={gui_b.statuses[-4:]} C={gui_c.statuses[-4:]}",
+                )
+
+                self.assertFalse(gui_a.swap_roles())
+                self.assertEqual(gui_a.statuses[-1][2], ROLE_SWAP_UNAVAILABLE)
+                self.assertFalse(gui_b.swap_roles())
+                self.assertEqual(gui_b.statuses[-1][2], ROLE_SWAP_UNAVAILABLE)
+
+                # Disconnecting the second client restores 1-to-1 Swap visibility.
+                gui_c.client.disconnect()
+                gui_c.client = None
+                self.assertTrue(
+                    pump_until(
+                        lambda: gui_a.server_swap_btn.packed
+                        and gui_b.client_swap_btn.packed
+                        and len(gui_a.server.session_registry.ready_sessions()) == 1
+                    ),
+                    msg=f"restore 1-to-1 failed: A={gui_a.statuses[-4:]} B={gui_b.statuses[-4:]}",
+                )
+            finally:
+                for g in (gui_a, gui_b, gui_c):
+                    if g.server is not None:
+                        try:
+                            g.server.stop()
+                        except Exception:
+                            pass
+                    if g.client is not None:
+                        try:
+                            g.client.disconnect()
+                        except Exception:
+                            pass
+
 
 if __name__ == "__main__":
     unittest.main()

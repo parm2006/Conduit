@@ -2555,7 +2555,20 @@ class ConduitServer:
                     self.resume_after_role_swap(True)
                     complete(RoleSwapOutcome(committed=False, reason="disconnected", swap_id=swap_id))
                     return
-                transaction["commit_sent"] = True
+                sole = is_one_to_one_server(self)
+                not_one_to_one = sole is None or sole.session_id != session_id
+                if not not_one_to_one:
+                    transaction["commit_sent"] = True
+
+            if not_one_to_one:
+                self.control_network.send_message(
+                    {"type": "role_swap_abort", "swap_id": swap_id, "reason": "not_one_to_one"},
+                    session_id=session_id,
+                )
+                clear_tx()
+                self.resume_after_role_swap(was_suspended)
+                complete(RoleSwapOutcome(committed=False, reason="not_one_to_one", swap_id=swap_id))
+                return
 
             if not self.control_network.send_message(
                 {"type": "role_swap_commit", "swap_id": swap_id},
