@@ -13,7 +13,7 @@ class ErrorCodeCatalogTests(unittest.TestCase):
             if name.isupper() and value not in {"OK", "XX"}
         ]
 
-        self.assertEqual(sorted(map(int, values)), list(range(1, 23)))
+        self.assertEqual(sorted(map(int, values)), list(range(1, 25)))
         self.assertEqual(len(values), len(set(values)))
 
     def test_same_message_causes_have_distinct_codes(self):

@@ -5,13 +5,16 @@ import queue
 import socket
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 from tkinter import messagebox
 
 from app.server import ConduitServer
 from app.client import ConduitClient
 from app.file_transfer.toast import TransferToast
-from app.crypto import certificate_fingerprint, pairing_code_from_fingerprint
+from app.crypto import certificate_fingerprint, load_identity, pairing_code_from_fingerprint
+from app.trust import PeerTrustStore
 from app.pairing_dialog import PairingApprovalController
 from app.safe_errors import error_name, public_error_message
 from app.error_codes import (
@@ -31,6 +34,8 @@ from app.error_codes import (
     OK,
     PAIRING_IDENTITY_CLEAR_FAILED,
     REMOTE_VIEW_START_FAILED,
+    ROLE_SWAP_FAILED,
+    ROLE_SWAP_UNAVAILABLE,
     SERVER_DISPLAY_RESCAN_FAILED,
     SERVER_INVALID_PORT,
     SERVER_PASSWORD_REQUIRED,
@@ -40,7 +45,17 @@ from app.error_codes import (
     format_error_code,
 )
 from app.preferences import UserPreferences
-from app.machine_network import normalize_mac, resolve_saved_machine_ip
+from app.machine_network import (
+    is_lan_ipv4,
+    local_mac_for_ip,
+    normalize_mac,
+    resolve_saved_machine_ip,
+)
+from app.role_swap import (
+    build_swap_layout_plan,
+    swap_layout_plan_to_message,
+    verify_swap_peer_trust,
+)
 from app.ports import DEFAULT_BASE_PORT
 from app.version import PRODUCT_NAME, PRODUCT_VERSION
 from app.global_hotkey import GlobalHotkeyMonitor
@@ -476,6 +491,16 @@ class ConduitGUI(ctk.CTk):
         self._auto_restore_machine_ids = set()
         self._auto_restore_warning_timer = None
         self._auto_restoring_topology = False
+        self._configured_server_port = self.preferences.load_server_port()
+        self._role_swap_in_progress = False
+        self._awaiting_client_swap_prepare = False
+        self._role_swap_token = None
+        self._pending_role_swap_layout = None
+        self._pending_role_swap_wait_timer = None
+        self._pending_role_swap_client_retry_timer = None
+        self._pending_client_swap_request_timer = None
+        self._swap_auto_applying = False
+        self._active_swap_client_target = None
         self.overlay_center_x = self.winfo_screenwidth() // 2
         self.overlay_center_y = self.winfo_screenheight() // 2
         self.overlay = None
@@ -532,7 +557,7 @@ class ConduitGUI(ctk.CTk):
         enable_textbox_qol(self.server_port_entry)
         self.server_port_entry.bind(
             "<KeyRelease>",
-            lambda event: self._schedule_firewall_refresh(),
+            lambda event: self._on_server_port_edited(),
             add="+",
         )
 
@@ -605,9 +630,19 @@ class ConduitGUI(ctk.CTk):
         )
         self.topology_editor.pack(pady=8)
         
-        self.server_start_btn = ctk.CTkButton(self.tab_server, text="Start Server", command=self.start_server)
-        self.server_start_btn.pack(pady=10)
-        self.server_stop_btn = ctk.CTkButton(self.tab_server, text="Stop Server", fg_color="red", hover_color="darkred", command=self.stop_server)
+        self.server_action_row = ctk.CTkFrame(self.tab_server, fg_color="transparent")
+        self.server_action_row.pack(pady=10)
+        self.server_start_btn = ctk.CTkButton(self.server_action_row, text="Start Server", command=self.start_server)
+        self.server_start_btn.pack(side="left", padx=4)
+        self.server_stop_btn = ctk.CTkButton(self.server_action_row, text="Stop Server", fg_color="red", hover_color="darkred", command=self.stop_server)
+        self.server_swap_btn = ctk.CTkButton(
+            self.server_action_row,
+            text="Swap",
+            width=96,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self.swap_roles,
+        )
         self.remote_mode_var = tkinter.BooleanVar(value=False)
         self.remote_mode_toggle = ctk.CTkSwitch(
             self.tab_server, text='Remote Mode', variable=self.remote_mode_var,
@@ -672,9 +707,19 @@ class ConduitGUI(ctk.CTk):
         self.client_password_entry.pack(pady=5)
         enable_textbox_qol(self.client_password_entry)
         
-        self.client_connect_btn = ctk.CTkButton(self.tab_client, text="Connect", command=self.connect_client)
-        self.client_connect_btn.pack(pady=10)
-        self.client_disconnect_btn = ctk.CTkButton(self.tab_client, text="Disconnect", fg_color="red", hover_color="darkred", command=self.disconnect_client)
+        self.client_action_row = ctk.CTkFrame(self.tab_client, fg_color="transparent")
+        self.client_action_row.pack(pady=10)
+        self.client_connect_btn = ctk.CTkButton(self.client_action_row, text="Connect", command=self.connect_client)
+        self.client_connect_btn.pack(side="left", padx=4)
+        self.client_disconnect_btn = ctk.CTkButton(self.client_action_row, text="Disconnect", fg_color="red", hover_color="darkred", command=self.disconnect_client)
+        self.client_swap_btn = ctk.CTkButton(
+            self.client_action_row,
+            text="Swap",
+            width=96,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self.swap_roles,
+        )
 
         self.repair_btn = ctk.CTkButton(
             self.tab_client, text="Forget saved identity and re-pair",
@@ -783,6 +828,12 @@ class ConduitGUI(ctk.CTk):
             self._set_client_resolved_ip_hint(hint)
             return
         self._set_client_resolved_ip_hint("")
+
+    def _on_server_port_edited(self):
+        parsed = parse_port(self.server_port_entry.get())
+        if parsed is not None:
+            self._configured_server_port = parsed
+        self._schedule_firewall_refresh()
 
     def _schedule_firewall_refresh(self):
         token = self._firewall_refresh_token
@@ -912,6 +963,7 @@ class ConduitGUI(ctk.CTk):
                 error_code=SERVER_PASSWORD_REQUIRED,
             )
             return
+        self._configured_server_port = port
 
         onboarding = self.__dict__.get("firewall_onboarding")
         if onboarding is None:
@@ -1002,7 +1054,20 @@ class ConduitGUI(ctk.CTk):
             )
             self._start_server_after_firewall(port, password)
 
-    def _start_server_after_firewall(self, port, password):
+    def _start_server_after_firewall(
+        self,
+        port,
+        password,
+        *,
+        role_swap_token=None,
+        bind_retry_deadline=None,
+    ):
+        if (
+            role_swap_token is not None
+            and self.__dict__.get("_role_swap_token") != role_swap_token
+        ):
+            return
+        self._configured_server_port = port
         self._close_remote_view()
         if self.server:
             self._stop_server_display_monitor()
@@ -1044,6 +1109,18 @@ class ConduitGUI(ctk.CTk):
                 0,
                 self.topology_editor.cancel_edits,
             ),
+        )
+        self.server.on_role_swap_availability_changed = (
+            lambda _avail, source=self.server: self.after(
+                0,
+                lambda: self._on_server_swap_availability_changed(source),
+            )
+        )
+        self.server.on_role_swap_requested = (
+            lambda session_id, source=self.server: self.after(
+                0,
+                lambda: self._on_server_role_swap_requested(source, session_id),
+            )
         )
         self.server.control_network.register_callback('connected', self._on_server_client_connected)
         self.server.on_reload_started = lambda source=self.server: self.after(
@@ -1104,25 +1181,43 @@ class ConduitGUI(ctk.CTk):
                 "\nA damaged identity was replaced; existing clients must re-pair."
                 if self.server.identity.recovered else ""
             )
-            self._set_status(
-                f"Status: Server listening on port {port}\n"
-                f"Pairing code: {code}{recovery}"
-                + (
-                    f"\nWarning: {self._firewall_start_warning}"
-                    if self.__dict__.get("_firewall_start_warning")
-                    else ""
-                ),
-                (
-                    "orange"
-                    if self.server.identity.recovered
-                    or self.__dict__.get("_firewall_start_warning")
-                    else "green"
-                ),
-                white_text=code,
-                error_code=OK,
-            )
+            if (
+                role_swap_token is not None
+                and self.__dict__.get("_role_swap_token") == role_swap_token
+            ):
+                pending_swap = self.__dict__.get("_pending_role_swap_layout") or {}
+                peer_label = pending_swap.get("expected_client_name") or "peer"
+                self._set_status(
+                    f"Status: Swapped to Server on port {port}. Waiting for {peer_label} to reconnect...",
+                    "orange",
+                    error_code=OK,
+                )
+                self._cancel_after_timer("_pending_role_swap_wait_timer")
+                self._pending_role_swap_wait_timer = self.after(
+                    15000,
+                    lambda t=role_swap_token: self._expire_server_swap_wait(t),
+                )
+            else:
+                self._set_status(
+                    f"Status: Server listening on port {port}\n"
+                    f"Pairing code: {code}{recovery}"
+                    + (
+                        f"\nWarning: {self._firewall_start_warning}"
+                        if self.__dict__.get("_firewall_start_warning")
+                        else ""
+                    ),
+                    (
+                        "orange"
+                        if self.server.identity.recovered
+                        or self.__dict__.get("_firewall_start_warning")
+                        else "green"
+                    ),
+                    white_text=code,
+                    error_code=OK,
+                )
             self.server_start_btn.pack_forget()
-            self.server_stop_btn.pack(pady=10)
+            self.server_stop_btn.pack(side="left", padx=4)
+            self._update_swap_buttons()
             self._start_server_display_monitor(self.server)
             if remote_enabled:
                 try:
@@ -1137,6 +1232,31 @@ class ConduitGUI(ctk.CTk):
                         error_code=REMOTE_VIEW_START_FAILED,
                     )
         else:
+            if (
+                role_swap_token is not None
+                and self.__dict__.get("_role_swap_token") == role_swap_token
+            ):
+                if bind_retry_deadline is not None and time.monotonic() < bind_retry_deadline:
+                    self._cancel_after_timer("_pending_role_swap_wait_timer")
+                    self._pending_role_swap_wait_timer = self.after(
+                        100,
+                        lambda: self._start_server_after_firewall(
+                            port,
+                            password,
+                            role_swap_token=role_swap_token,
+                            bind_retry_deadline=bind_retry_deadline,
+                        ),
+                    )
+                    return
+                self.server = None
+                self._cancel_role_swap()
+                self._set_status(
+                    f"Status: Role swap failed — could not start Server on port {port}.",
+                    "red",
+                    error_code=ROLE_SWAP_FAILED,
+                )
+                self.ensure_visible()
+                return
             self._set_status(
                 "Status: Could not start server\n"
                 "Close any other Conduit server (including the installed app), "
@@ -1290,6 +1410,9 @@ class ConduitGUI(ctk.CTk):
         password,
         saved_record=None,
         auto_reconnect=False,
+        direct_ip=None,
+        preapproved_fingerprint=None,
+        role_swap_connect=False,
     ):
         expected_mac = saved_record.get("mac") if saved_record else None
 
@@ -1307,9 +1430,39 @@ class ConduitGUI(ctk.CTk):
             fingerprint_approval=self._approve_fingerprint,
             on_app_shutdown=self._on_emergency_exit_global,
             expected_mac=expected_mac,
+            preapproved_fingerprint=preapproved_fingerprint,
         )
         self.client = client
         client.on_reload_callback = lambda: self.after(0, self.reconnect_client)
+        client.on_role_swap_availability_changed = (
+            lambda _avail, source=client: self.after(
+                0,
+                lambda: self._on_client_swap_availability_changed(source),
+            )
+        )
+        client.on_role_swap_prepare = (
+            lambda prepared, source=client: self._handle_client_role_swap_prepare(
+                source, prepared
+            )
+        )
+        client.on_role_swap_commit = (
+            lambda pending, source=client: self.after(
+                0,
+                lambda: self._execute_client_to_server_swap(source, pending),
+            )
+        )
+        client.on_role_swap_aborted = (
+            lambda reason, source=client: self.after(
+                0,
+                lambda: self._on_client_role_swap_aborted(source, reason),
+            )
+        )
+        client.on_role_swap_rejected = (
+            lambda reason, source=client: self.after(
+                0,
+                lambda: self._on_client_role_swap_rejected(source, reason),
+            )
+        )
         client.control_network.register_callback(
             'disconnected',
             lambda data, source=client: self._on_client_disconnected_event(source, data),
@@ -1344,9 +1497,10 @@ class ConduitGUI(ctk.CTk):
         screen_width = self.winfo_screenwidth()
         screen_height = self.winfo_screenheight()
         client.set_screen_size(screen_width, screen_height)
-        if auto_reconnect:
+        if auto_reconnect or role_swap_connect:
             self.client_connect_btn.pack_forget()
-            self.client_disconnect_btn.pack(pady=10)
+            self.client_disconnect_btn.pack(side="left", padx=4)
+            self._update_swap_buttons()
         else:
             self.client_connect_btn.configure(state="disabled")
 
@@ -1361,13 +1515,23 @@ class ConduitGUI(ctk.CTk):
                 )
             client.connect(target_ip, port, _on_connect_result)
 
+        if direct_ip:
+            if not role_swap_connect:
+                self._set_status(
+                    f"Status: Connecting to {target_text or direct_ip}...",
+                    "orange",
+                    error_code=OK,
+                )
+            start_connect(direct_ip)
+            return
+
         if saved_record is not None and (saved_record.get("mac") or saved_record.get("machine_id")):
             record_for_resolve = dict(saved_record)
             record_for_resolve["port"] = port
             label_name = record_for_resolve.get("name") or record_for_resolve.get("mac") or target_text
             mac_text = record_for_resolve.get("mac")
             self._set_client_resolved_ip_hint(f"MAC: {mac_text}" if mac_text else "")
-            if not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
+            if not role_swap_connect and (not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3):
                 prefix = "Reconnecting to" if auto_reconnect else "Locating"
                 self._set_status(
                     f"Status: {prefix} {label_name}...",
@@ -1400,7 +1564,7 @@ class ConduitGUI(ctk.CTk):
                             port,
                         )
                         return
-                    if not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
+                    if not role_swap_connect and (not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3):
                         self._set_status(
                             f"Status: Connecting to {label_name}...",
                             "orange",
@@ -1418,7 +1582,7 @@ class ConduitGUI(ctk.CTk):
             return
 
         self._set_client_resolved_ip_hint("")
-        if not auto_reconnect:
+        if not auto_reconnect and not role_swap_connect:
             self._set_status(
                 f"Status: Connecting to {target_text}:{port}...",
                 "orange",
@@ -1432,6 +1596,7 @@ class ConduitGUI(ctk.CTk):
         self.client_connect_btn.configure(state="normal")
         self._is_reloading = False
         if success:
+            swap_target = self.__dict__.get("_active_swap_client_target")
             self._client_auto_reconnect_attempt = 0
             self._client_auto_reconnecting = False
             timer = self.__dict__.get("_client_auto_reconnect_timer")
@@ -1483,8 +1648,9 @@ class ConduitGUI(ctk.CTk):
                 )
                 shown_name = (saved or {}).get("name") or server_name or server_mac
                 self._set_client_resolved_ip_hint(f"Connected IP: {connected_ip}")
+                status_prefix = "Status: Roles swapped — connected to" if swap_target is not None else "Status: Connected to"
                 self._set_status(
-                    f"Status: Connected to {shown_name} ({connected_ip}:{port})",
+                    f"{status_prefix} {shown_name} ({connected_ip}:{port})",
                     "green",
                     error_code=OK,
                 )
@@ -1492,17 +1658,70 @@ class ConduitGUI(ctk.CTk):
                 if "client_resolved_ip_label" in self.__dict__:
                     self._set_client_resolved_ip_hint(f"Connected IP: {connected_ip}")
                 label = f"{server_name} ({connected_ip}:{port})" if server_name else f"{connected_ip}:{port}"
+                status_prefix = "Status: Roles swapped — connected to" if swap_target is not None else "Status: Connected to"
                 self._set_status(
-                    f"Status: Connected to {label}",
+                    f"{status_prefix} {label}",
                     "green",
                     error_code=OK,
                 )
             self.client_connect_btn.pack_forget()
-            self.client_disconnect_btn.pack(pady=10)
+            self.client_disconnect_btn.pack(side="left", padx=4)
+            if swap_target is not None:
+                self._cancel_role_swap()
+            else:
+                self._update_swap_buttons()
         else:
             toast = self.__dict__.get("topology_toast")
             if toast is not None:
                 toast.hide()
+            swap_target = self.__dict__.get("_active_swap_client_target")
+            if (
+                swap_target is not None
+                and not self.__dict__.get("_close_started", False)
+            ):
+                from app.network import (
+                    IncorrectPassword,
+                    PairingDeclined,
+                    PairingRequired,
+                    PeerIdentityChanged,
+                    ServerAtCapacity,
+                )
+
+                control = getattr(source, "control_network", None)
+                last_error = getattr(control, "last_error", None)
+                is_fatal = isinstance(
+                    last_error,
+                    (
+                        IncorrectPassword,
+                        PairingDeclined,
+                        PairingRequired,
+                        PeerIdentityChanged,
+                        ServerAtCapacity,
+                    ),
+                )
+                if not is_fatal and time.monotonic() < swap_target["deadline"]:
+                    if self.client is source:
+                        self.client = None
+                    delays_ms = (150, 300, 500, 750, 1000, 1500)
+                    delay = delays_ms[min(max(0, swap_target["attempt"] - 1), len(delays_ms) - 1)]
+                    self._cancel_after_timer("_pending_role_swap_client_retry_timer")
+                    self._pending_role_swap_client_retry_timer = self.after(
+                        delay,
+                        lambda t=swap_target["token"]: self._attempt_swap_client_connect(t),
+                    )
+                    return
+                self._cancel_role_swap()
+                self.client_disconnect_btn.pack_forget()
+                self.client_connect_btn.pack(side="left", padx=4)
+                self.ensure_visible()
+                self._set_status(
+                    f"Status: Role swap failed\n{error_msg}",
+                    "red",
+                    error_code=ROLE_SWAP_FAILED,
+                    client_name=getattr(source, "windows_name", None),
+                    client_specific=True,
+                )
+                return
             if (
                 self.__dict__.get("_client_auto_reconnecting", False)
                 and self.__dict__.get("_client_auto_reconnect_target") is not None
@@ -1545,8 +1764,9 @@ class ConduitGUI(ctk.CTk):
                     return
                 self._cancel_client_auto_reconnect()
                 self.client_disconnect_btn.pack_forget()
-                self.client_connect_btn.pack(pady=10)
+                self.client_connect_btn.pack(side="left", padx=4)
                 self.ensure_visible()
+            self._update_swap_buttons()
             self._set_status(
                 f"Status: Connection failed\n{error_msg}",
                 "red",
@@ -1648,6 +1868,7 @@ class ConduitGUI(ctk.CTk):
         return session_ids
 
     def stop_server(self):
+        self._cancel_role_swap()
         self._clear_auto_restore_topology()
         self._close_remote_view()
         toggle = self.__dict__.get('remote_mode_toggle')
@@ -1677,7 +1898,6 @@ class ConduitGUI(ctk.CTk):
                                 'reason': 'server_stopping',
                             },
                         )
-                        import time
                         time.sleep(0.05)
                     except Exception:
                         pass
@@ -1686,18 +1906,68 @@ class ConduitGUI(ctk.CTk):
             finally:
                 self._server_stopping = False
         self.server_stop_btn.pack_forget()
-        self.server_start_btn.pack(pady=10)
+        self.server_start_btn.pack(side="left", padx=4)
+        self._update_swap_buttons()
         editor = self.__dict__.get("topology_editor")
         if editor is not None:
             self._set_topology_action_mode("apply")
         self._set_status("Status: Server stopped", "gray", error_code=OK)
         self.ensure_visible()
 
+    def _stop_server_for_role_swap(self, server):
+        self._clear_auto_restore_topology()
+        self._close_remote_view()
+        toggle = self.__dict__.get('remote_mode_toggle')
+        if toggle is not None:
+            toggle.configure(state='normal')
+        self._is_reloading = False
+        self._reload_restore_pending = None
+        self._reload_layout_snapshot = None
+        self._stop_server_display_monitor()
+        self._hide_connection_toasts()
+        if server is not None:
+            registry = getattr(server, "session_registry", None)
+            if registry is not None:
+                self._intentional_disconnect_ids().update(
+                    session.session_id
+                    for session in registry.active_sessions()
+                )
+            self._server_stopping = True
+            try:
+                server.stop()
+                if self.server is server:
+                    self.server = None
+            finally:
+                self._server_stopping = False
+        self.server_stop_btn.pack_forget()
+        self.server_start_btn.pack(side="left", padx=4)
+        editor = self.__dict__.get("topology_editor")
+        if editor is not None:
+            self._set_topology_action_mode("apply")
+        self._update_swap_buttons()
+
+    def _disconnect_client_for_role_swap(self, client):
+        self._cancel_client_auto_reconnect()
+        self._hide_connection_toasts()
+        if self.client is client:
+            self.client = None
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+        self.client_disconnect_btn.pack_forget()
+        self.client_connect_btn.pack(side="left", padx=4)
+        self.client_connect_btn.configure(state="normal")
+        self._set_client_resolved_ip_hint(self._selected_saved_server_mac_hint())
+        self._update_swap_buttons()
+
     def disconnect_client(self, target_client=None, *, _preserve_auto_reconnect=False):
         if target_client is not None and self.client is not target_client:
             return
         if target_client is None:
             self._is_reloading = False
+            self._cancel_role_swap()
         if not _preserve_auto_reconnect:
             self._cancel_client_auto_reconnect()
         self._hide_connection_toasts()
@@ -1708,16 +1978,16 @@ class ConduitGUI(ctk.CTk):
             if getattr(client, 'control_connected', False) and getattr(client, 'control_network', None):
                 try:
                     client.control_network.send_message({'type': 'disconnect_notice', 'reason': 'client_disconnecting'})
-                    import time
                     time.sleep(0.05)
                 except Exception:
                     pass
             client.disconnect()
         if self.client is None and not _preserve_auto_reconnect:
             self.client_disconnect_btn.pack_forget()
-            self.client_connect_btn.pack(pady=10)
+            self.client_connect_btn.pack(side="left", padx=4)
             self.client_connect_btn.configure(state="normal")
             self._set_client_resolved_ip_hint(self._selected_saved_server_mac_hint())
+            self._update_swap_buttons()
             self._set_status("Status: Disconnected", "gray", error_code=OK)
             self.ensure_visible()
 
@@ -1771,7 +2041,8 @@ class ConduitGUI(ctk.CTk):
                 peer_id = getattr(session, "peer_identity", None) if session is not None else None
                 if peer_id and peer_id in self.__dict__.get("_auto_restore_machine_ids", set()):
                     auto_restoring_peer = True
-            if not auto_restoring_peer:
+            self._update_swap_buttons()
+            if not auto_restoring_peer and not self.__dict__.get("_role_swap_in_progress", False):
                 self.ensure_visible()
 
         self.after(0, on_gui)
@@ -1807,6 +2078,103 @@ class ConduitGUI(ctk.CTk):
                 session_id,
                 group,
             ):
+                return
+            pending_swap = self.__dict__.get("_pending_role_swap_layout")
+            if (
+                pending_swap is not None
+                and not display_changed
+                and (
+                    not pending_swap.get("expected_client_id")
+                    or pending_swap["expected_client_id"] == group.machine_id
+                )
+            ):
+                self._cancel_after_timer("_pending_role_swap_wait_timer")
+                self._pending_role_swap_layout = None
+                plan = pending_swap.get("layout_plan")
+                server_id = getattr(source, "server_machine_id", self.topology_editor.state.active.server_id)
+                try:
+                    server_group = WindowsDisplayDiscovery().discover(
+                        server_id,
+                        socket.gethostname(),
+                    )
+                except Exception as error:
+                    logger.error("Could not discover swapped Server displays (%s)", error_name(error))
+                    server_group = next(
+                        (
+                            placed.group
+                            for placed in self.topology_editor.state.draft.machines
+                            if placed.group.machine_id == self.topology_editor.state.draft.server_id
+                        ),
+                        None,
+                    )
+                if server_group is not None and self.topology_editor.state.active.server_id != server_id:
+                    reanchored = DraftTopology(
+                        server_id=server_id,
+                        machines=(PlacedMachine(server_group, 0, 0),),
+                    ).validate()
+                    if reanchored.is_valid:
+                        self.topology_editor.state.active = reanchored.validated.activate(
+                            version=self.topology_editor.state.active.version
+                        )
+                placements = {group.machine_id: plan.new_client_placement} if plan is not None else None
+                if server_group is not None:
+                    self.topology_editor.state.reconcile_draft(
+                        server_group,
+                        (group,),
+                        placements=placements,
+                    )
+                else:
+                    self.topology_editor.add_client(group)
+                if session is not None:
+                    self.topology_editor.set_client_color(
+                        group.machine_id,
+                        session.color,
+                    )
+                self.topology_editor._render()
+                displays_match = (
+                    plan is not None
+                    and (
+                        plan.expected_server_group is None
+                        or (
+                            server_group is not None
+                            and _displays_match_layout(plan.expected_server_group, server_group)
+                        )
+                    )
+                    and (
+                        plan.expected_client_group is None
+                        or _displays_match_layout(plan.expected_client_group, group)
+                    )
+                )
+                if (
+                    plan is not None
+                    and plan.auto_apply
+                    and displays_match
+                    and self.topology_editor.state.draft.validate().is_valid
+                ):
+                    self._swap_auto_applying = True
+                    self.topology_editor.apply_current_draft()
+                    return
+                self._cancel_role_swap()
+                if source.control_connected:
+                    color = (
+                        session.color
+                        if session is not None
+                        else self.topology_editor.state.client_color(group.machine_id)
+                    )
+                    message = {
+                        "type": "topology_identify",
+                        "color": color,
+                        "connection_state": "connected",
+                    }
+                    if session_id is None:
+                        source.control_network.send_message(message)
+                    else:
+                        source.control_network.send_message(message, session_id=session_id)
+                self._set_status(
+                    "Status: Roles swapped — Client connected. Press Apply to start routing.",
+                    "green",
+                    error_code=OK,
+                )
                 return
             if not self.topology_editor.add_client(group):
                 self._set_status(
@@ -1891,8 +2259,26 @@ class ConduitGUI(ctk.CTk):
                 self.topology_editor.state.move_machine(group.machine_id, x, y)
                 self.topology_editor._render()
             server = self.server
+            active_topology = self.topology_editor.state.active
+            active_machines = getattr(active_topology, "machines", ())
+            active_placed = next(
+                (
+                    placed
+                    for placed in active_machines
+                    if getattr(getattr(placed, "group", None), "machine_id", None) == group.machine_id
+                ),
+                None,
+            )
+            already_active_same_layout = (
+                getattr(active_topology, "version", 0) > 0
+                and active_placed is not None
+                and server is not None
+                and not getattr(server, "routing_suspended", False)
+                and _displays_match_layout(active_placed.group, group)
+            )
             if (
                 not display_changed
+                and not already_active_same_layout
                 and server is not None
                 and server.control_connected
             ):
@@ -2214,13 +2600,20 @@ class ConduitGUI(ctk.CTk):
         if (
             not self.__dict__.get("_auto_restoring_topology", False)
             and not self.__dict__.get("_reload_auto_applying", False)
+            and not self.__dict__.get("_swap_auto_applying", False)
         ):
             self._clear_auto_restore_topology()
         if not result.is_valid:
             auto_restoring = bool(
                 self.__dict__.get("_auto_restoring_topology", False)
             )
+            swap_auto_applying = bool(
+                self.__dict__.get("_swap_auto_applying", False)
+            )
             self._auto_restoring_topology = False
+            if swap_auto_applying:
+                self._cancel_role_swap()
+                self.ensure_visible()
             if auto_restoring:
                 self.ensure_visible()
             self._reveal_reload_layout_failure()
@@ -2282,8 +2675,22 @@ class ConduitGUI(ctk.CTk):
         auto_restoring = bool(
             self.__dict__.get("_auto_restoring_topology", False)
         )
+        swap_auto_applying = bool(
+            self.__dict__.get("_swap_auto_applying", False)
+        )
         if not success:
             self._auto_restoring_topology = False
+            if swap_auto_applying:
+                self._cancel_role_swap()
+                self.ensure_visible()
+                self._reveal_reload_layout_failure()
+                self._set_status(
+                    "Status: Role swap failed — Client did not accept the layout.",
+                    "red",
+                    error_code=ROLE_SWAP_FAILED,
+                    client_specific=True,
+                )
+                return
             if auto_restoring:
                 self.ensure_visible()
             self._reveal_reload_layout_failure()
@@ -2298,6 +2705,7 @@ class ConduitGUI(ctk.CTk):
         self._sync_remote_primary(candidate)
         self._reload_auto_applying = False
         self._auto_restoring_topology = False
+        self._swap_auto_applying = False
         self._set_topology_action_mode("reset")
         applied_machine_ids = {
             placed.group.machine_id for placed in candidate.machines
@@ -2320,10 +2728,21 @@ class ConduitGUI(ctk.CTk):
                 self.server,
                 {'type': 'topology_applied'},
             )
-        self._set_status(
-            "Status: Machine layout reset", "green", error_code=OK
-        )
-        if not reload_auto_applying and not auto_restoring:
+        if swap_auto_applying:
+            self._cancel_role_swap()
+            self._set_status(
+                "Status: Roles swapped — active as Server",
+                "green",
+                error_code=OK,
+            )
+            broadcaster = getattr(source, "_broadcast_role_swap_availability", None)
+            if callable(broadcaster):
+                broadcaster()
+        else:
+            self._set_status(
+                "Status: Machine layout reset", "green", error_code=OK
+            )
+        if not reload_auto_applying and not auto_restoring and not swap_auto_applying:
             notice = self.__dict__.get("display_warning_toast")
             show_notice = (
                 None if notice is None else getattr(
@@ -2533,6 +2952,7 @@ class ConduitGUI(ctk.CTk):
                         )
 
             self.after(0, show_reset_required_if_active)
+        self.after(0, self._update_swap_buttons)
         if intentional_disconnect or not auto_restore_candidate:
             self.ensure_visible()
 
@@ -2863,7 +3283,8 @@ class ConduitGUI(ctk.CTk):
             mac_text = target.get("mac")
             self._set_client_resolved_ip_hint(f"MAC: {mac_text}" if mac_text else "")
             self.client_connect_btn.pack_forget()
-            self.client_disconnect_btn.pack(pady=10)
+            self.client_disconnect_btn.pack(side="left", padx=4)
+            self._update_swap_buttons()
             self._set_status(
                 f"Status: Connection lost. Reconnecting to {target.get('name') or 'Server'}...",
                 "orange",
@@ -2913,10 +3334,509 @@ class ConduitGUI(ctk.CTk):
                 return True
         return False
 
+    def _cancel_after_timer(self, attr_name):
+        timer = self.__dict__.get(attr_name)
+        setattr(self, attr_name, None)
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+
+    def _update_swap_buttons(self):
+        swapping = bool(self.__dict__.get("_role_swap_in_progress", False))
+        server = self.__dict__.get("server")
+        server_swap = self.__dict__.get("server_swap_btn")
+        if server_swap is not None:
+            show_server_swap = False
+            if not swapping and server is not None:
+                one_to_one = getattr(server, "one_to_one_session", None)
+                show_server_swap = callable(one_to_one) and one_to_one() is not None
+            if show_server_swap:
+                server_swap.configure(state="normal")
+                server_swap.pack(side="left", padx=4)
+            else:
+                server_swap.pack_forget()
+        client = self.__dict__.get("client")
+        client_swap = self.__dict__.get("client_swap_btn")
+        if client_swap is not None:
+            show_client_swap = (
+                not swapping
+                and client is not None
+                and bool(getattr(client, "control_connected", False))
+                and bool(getattr(client, "role_swap_available", False))
+            )
+            if show_client_swap:
+                client_swap.configure(state="normal")
+                client_swap.pack(side="left", padx=4)
+            else:
+                client_swap.pack_forget()
+
+    def _cancel_role_swap(self):
+        self._cancel_after_timer("_pending_role_swap_wait_timer")
+        self._cancel_after_timer("_pending_role_swap_client_retry_timer")
+        self._cancel_after_timer("_pending_client_swap_request_timer")
+        self._role_swap_in_progress = False
+        self._awaiting_client_swap_prepare = False
+        self._role_swap_token = None
+        self._pending_role_swap_layout = None
+        self._swap_auto_applying = False
+        self._active_swap_client_target = None
+        self._update_swap_buttons()
+
+    def _build_role_swap_layout_payload(self, session):
+        editor = self.__dict__.get("topology_editor")
+        if editor is None:
+            return None
+        state = getattr(editor, "state", None)
+        if state is None:
+            return None
+        server = self.__dict__.get("server")
+        peer_id = session.peer_identity
+        active = getattr(state, "active", None)
+        if (
+            active is not None
+            and not getattr(server, "routing_suspended", False)
+            and len(active.machines) == 2
+            and {m.group.machine_id for m in active.machines} == {active.server_id, peer_id}
+        ):
+            try:
+                plan = build_swap_layout_plan(active, new_server_id=peer_id, auto_apply=True)
+                return swap_layout_plan_to_message(plan)
+            except ValueError:
+                pass
+        draft = getattr(state, "draft", None)
+        if (
+            draft is not None
+            and len(draft.machines) == 2
+            and {m.group.machine_id for m in draft.machines} == {draft.server_id, peer_id}
+        ):
+            try:
+                plan = build_swap_layout_plan(draft, new_server_id=peer_id, auto_apply=False)
+                return swap_layout_plan_to_message(plan)
+            except ValueError:
+                pass
+        return None
+
+    def swap_roles(self):
+        if self.__dict__.get("_role_swap_in_progress", False):
+            return False
+        server = self.__dict__.get("server")
+        if server is not None:
+            one_to_one = getattr(server, "one_to_one_session", None)
+            sole = one_to_one() if callable(one_to_one) else None
+            if sole is None:
+                self._set_status(
+                    "Status: Swap requires exactly one connected Client.",
+                    "orange",
+                    error_code=ROLE_SWAP_UNAVAILABLE,
+                )
+                return False
+            return self._begin_server_role_swap(server, sole)
+        client = self.__dict__.get("client")
+        if client is not None:
+            if (
+                not getattr(client, "control_connected", False)
+                or not bool(getattr(client, "role_swap_available", False))
+            ):
+                self._set_status(
+                    "Status: Swap is only available in a 1-to-1 connection.",
+                    "orange",
+                    error_code=ROLE_SWAP_UNAVAILABLE,
+                )
+                return False
+            token = uuid.uuid4().hex
+            self._role_swap_in_progress = True
+            self._awaiting_client_swap_prepare = True
+            self._role_swap_token = token
+            self._update_swap_buttons()
+            self._set_status(
+                "Status: Requesting role swap...",
+                "orange",
+                error_code=OK,
+            )
+            if not client.request_role_swap():
+                self._cancel_role_swap()
+                self._set_status(
+                    "Status: Could not request role swap.",
+                    "orange",
+                    error_code=ROLE_SWAP_FAILED,
+                )
+                return False
+            self._cancel_after_timer("_pending_client_swap_request_timer")
+            self._pending_client_swap_request_timer = self.after(
+                5000,
+                lambda s=client, t=token: self._expire_client_swap_request(s, t),
+            )
+            return True
+        self._set_status(
+            "Status: Connect to one machine before swapping roles.",
+            "orange",
+            error_code=ROLE_SWAP_UNAVAILABLE,
+        )
+        return False
+
+    def _on_server_swap_availability_changed(self, source):
+        if self.server is source:
+            self._update_swap_buttons()
+
+    def _on_server_role_swap_requested(self, source, session_id):
+        if self.server is not source:
+            return False
+        if self.__dict__.get("_role_swap_in_progress", False):
+            source.control_network.send_message(
+                {"type": "role_swap_rejected", "reason": "busy"},
+                session_id=session_id,
+            )
+            return False
+        sole = source.one_to_one_session()
+        if sole is None or sole.session_id != session_id:
+            source.control_network.send_message(
+                {"type": "role_swap_rejected", "reason": "not_one_to_one"},
+                session_id=session_id,
+            )
+            return False
+        return self._begin_server_role_swap(source, sole)
+
+    def _on_client_swap_availability_changed(self, source):
+        if self.client is source:
+            self._update_swap_buttons()
+
+    def _load_local_identity(self):
+        return load_identity()
+
+    def _peer_trust_store(self):
+        return PeerTrustStore()
+
+    def _handle_client_role_swap_prepare(self, source, _prepared):
+        if self.client is not source or self.__dict__.get("_close_started", False):
+            return {"accepted": False, "reason": "cancelled"}
+        if (
+            self.__dict__.get("_role_swap_in_progress", False)
+            and not self.__dict__.get("_awaiting_client_swap_prepare", False)
+        ):
+            return {"accepted": False, "reason": "busy"}
+        port = self.__dict__.get("_configured_server_port")
+        if type(port) is not int or not (1 <= port <= 65533):
+            port = getattr(source, "port", None)
+        if type(port) is not int or not (1 <= port <= 65533):
+            return {"accepted": False, "reason": "invalid_port"}
+        password = getattr(source, "password", "")
+        if not password:
+            return {"accepted": False, "reason": "no_password"}
+        try:
+            fingerprint = self._load_local_identity().fingerprint
+        except Exception as error:
+            logger.error("Could not load identity for role swap (%s)", error_name(error))
+            return {"accepted": False, "reason": "cancelled"}
+        local_mac = None
+        control = getattr(source, "control_network", None)
+        sock = getattr(control, "sock", None) if control is not None else None
+        if sock is not None:
+            try:
+                local_ip = sock.getsockname()[0]
+                if is_lan_ipv4(local_ip):
+                    local_mac = local_mac_for_ip(local_ip)
+            except OSError:
+                local_mac = None
+        return {
+            "accepted": True,
+            "server_port": port,
+            "server_fingerprint": fingerprint,
+            "server_mac_address": local_mac,
+        }
+
+    def _on_client_role_swap_aborted(self, source, reason):
+        if self.client is not source:
+            return
+        self._cancel_role_swap()
+        self._set_status(
+            f"Status: Role swap cancelled ({reason}).",
+            "orange",
+            error_code=ROLE_SWAP_FAILED,
+        )
+        self.ensure_visible()
+
+    def _on_client_role_swap_rejected(self, source, reason):
+        if self.client is not source:
+            return
+        self._cancel_role_swap()
+        self._set_status(
+            f"Status: Role swap unavailable ({reason}).",
+            "orange",
+            error_code=ROLE_SWAP_UNAVAILABLE,
+        )
+        self._update_swap_buttons()
+
+    def _expire_client_swap_request(self, source, token):
+        if self.client is not source or self.__dict__.get("_role_swap_token") != token:
+            return
+        self._cancel_role_swap()
+        self._set_status(
+            "Status: Role swap request timed out.",
+            "orange",
+            error_code=ROLE_SWAP_FAILED,
+        )
+
+    def _expire_server_swap_wait(self, token):
+        if self.__dict__.get("_role_swap_token") != token:
+            return
+        self._cancel_role_swap()
+        self._set_status(
+            "Status: Swapped to Server, but peer did not reconnect in time.",
+            "orange",
+            error_code=ROLE_SWAP_FAILED,
+        )
+        self.ensure_visible()
+
+    def _begin_server_role_swap(self, source, session):
+        if self.server is not source or self.__dict__.get("_role_swap_in_progress", False):
+            return False
+        sole = source.one_to_one_session()
+        if sole is None or sole.session_id != session.session_id:
+            return False
+        self._close_remote_view(recreate_overlay=True)
+        token = uuid.uuid4().hex
+        self._role_swap_in_progress = True
+        self._role_swap_token = token
+        self._update_swap_buttons()
+        self._set_status("Status: Swapping roles...", "orange", error_code=OK)
+
+        layout_payload = self._build_role_swap_layout_payload(session)
+        peer_ip = session.peer_address
+        peer_mac = session.peer_mac
+        peer_name = session.windows_name or session.label or "peer"
+        peer_id = session.peer_identity
+        password = getattr(getattr(source, "session_registry", None), "_password", None)
+        if not password and "server_password_entry" in self.__dict__:
+            try:
+                password = self.server_password_entry.get()
+            except Exception:
+                password = ""
+
+        trust_store = self._peer_trust_store()
+
+        def validate_accept(accept):
+            try:
+                return verify_swap_peer_trust(
+                    trust_store,
+                    host=peer_ip,
+                    port=accept["server_port"],
+                    expected_fingerprint=accept["server_fingerprint"],
+                    mac=accept.get("server_mac_address") or peer_mac,
+                )
+            except Exception as error:
+                logger.warning("Role swap trust pre-check failed (%s)", error_name(error))
+                return False
+
+        started = source.initiate_role_swap(
+            session_id=session.session_id,
+            layout_payload=layout_payload,
+            validate_accept=validate_accept,
+            on_complete=lambda outcome: self.after(
+                0,
+                lambda: self._finish_server_role_swap(
+                    source,
+                    token,
+                    peer_ip,
+                    peer_mac,
+                    peer_name,
+                    peer_id,
+                    password,
+                    outcome,
+                ),
+            ),
+        )
+        if not started:
+            self._cancel_role_swap()
+            remote_choice = self.__dict__.get("remote_mode_var")
+            if (
+                remote_choice is not None
+                and bool(remote_choice.get())
+                and self.__dict__.get("remote_view") is None
+            ):
+                self._on_remote_mode_toggled()
+            self._set_status(
+                "Status: Role swap is currently unavailable.",
+                "orange",
+                error_code=ROLE_SWAP_UNAVAILABLE,
+            )
+            return False
+        return True
+
+    def _finish_server_role_swap(
+        self,
+        source,
+        token,
+        peer_ip,
+        peer_mac,
+        peer_name,
+        peer_id,
+        password,
+        outcome,
+    ):
+        if self.__dict__.get("_role_swap_token") != token:
+            return
+        if not outcome.committed:
+            self._cancel_role_swap()
+            if self.server is source:
+                remote_choice = self.__dict__.get("remote_mode_var")
+                if (
+                    remote_choice is not None
+                    and bool(remote_choice.get())
+                    and self.__dict__.get("remote_view") is None
+                ):
+                    self._on_remote_mode_toggled()
+                reason = outcome.reason or "cancelled"
+                self._set_status(
+                    f"Status: Role swap cancelled ({reason}).",
+                    "orange",
+                    error_code=ROLE_SWAP_FAILED,
+                )
+                self.ensure_visible()
+            return
+
+        accept = outcome.accept
+        target_port = accept["server_port"]
+        target_fp = accept["server_fingerprint"]
+        target_mac = accept.get("server_mac_address") or peer_mac
+        target_name = accept.get("server_windows_name") or peer_name
+        target_id = accept.get("server_machine_id") or peer_id
+
+        self._stop_server_for_role_swap(source)
+        tabview = self.__dict__.get("tabview")
+        if tabview is not None:
+            restore_saved_role(tabview, "client")
+        ip_entry = self.__dict__.get("client_ip_entry")
+        if ip_entry is not None:
+            ip_entry.set(target_name or target_mac or peer_ip or "")
+        port_entry = self.__dict__.get("client_port_entry")
+        if port_entry is not None:
+            port_entry.delete(0, "end")
+            port_entry.insert(0, str(target_port))
+        self._set_client_resolved_ip_hint(f"MAC: {target_mac}" if target_mac else "")
+
+        self._active_swap_client_target = {
+            "token": token,
+            "direct_ip": peer_ip,
+            "mac": target_mac,
+            "name": target_name,
+            "machine_id": target_id,
+            "port": target_port,
+            "password": password,
+            "fingerprint": target_fp,
+            "attempt": 0,
+            "deadline": time.monotonic() + 12.0,
+        }
+        self._set_status(
+            f"Status: Swapped to Client. Connecting to {target_name}...",
+            "orange",
+            error_code=OK,
+        )
+        self._attempt_swap_client_connect(token)
+
+    def _attempt_swap_client_connect(self, token):
+        self._pending_role_swap_client_retry_timer = None
+        if (
+            self.__dict__.get("_close_started", False)
+            or self.__dict__.get("_role_swap_token") != token
+        ):
+            return
+        target = self.__dict__.get("_active_swap_client_target")
+        if target is None:
+            return
+        attempt = target["attempt"]
+        target["attempt"] = attempt + 1
+        has_identity = bool(target.get("mac") or target.get("machine_id"))
+        saved_record = (
+            {
+                "role": "server",
+                "mac": target.get("mac"),
+                "name": target.get("name"),
+                "port": target["port"],
+                "machine_id": target.get("machine_id"),
+            }
+            if has_identity
+            else None
+        )
+        direct_ip = (
+            target.get("direct_ip")
+            if target.get("direct_ip") and (attempt < 4 or not has_identity)
+            else None
+        )
+        self._start_client_connection(
+            target_text=target.get("name") or target.get("direct_ip") or "",
+            port=target["port"],
+            password=target["password"],
+            saved_record=saved_record,
+            direct_ip=direct_ip,
+            preapproved_fingerprint=target["fingerprint"],
+            role_swap_connect=True,
+        )
+
+    def _execute_client_to_server_swap(self, source, pending):
+        if self.client is not source or self.__dict__.get("_close_started", False):
+            return
+        self._cancel_after_timer("_pending_client_swap_request_timer")
+        self._awaiting_client_swap_prepare = False
+        target_port = pending["server_port"]
+        password = pending["password"]
+        layout_plan = pending.get("layout_plan")
+        peer_id = pending.get("peer_machine_id")
+        peer_name = pending.get("peer_windows_name") or "peer"
+        self._disconnect_client_for_role_swap(source)
+
+        tabview = self.__dict__.get("tabview")
+        if tabview is not None:
+            restore_saved_role(tabview, "server")
+        port_entry = self.__dict__.get("server_port_entry")
+        if port_entry is not None:
+            port_entry.delete(0, "end")
+            port_entry.insert(0, str(target_port))
+        self._configured_server_port = target_port
+
+        token = uuid.uuid4().hex
+        self._role_swap_in_progress = True
+        self._role_swap_token = token
+        self._pending_role_swap_layout = {
+            "layout_plan": layout_plan,
+            "expected_client_id": peer_id,
+            "expected_client_name": peer_name,
+            "token": token,
+        }
+        self._update_swap_buttons()
+
+        onboarding = self.__dict__.get("firewall_onboarding")
+        self._firewall_start_warning = None
+        if onboarding is not None:
+            try:
+                onboarding.refresh(target_port)
+                if hasattr(self, "_render_firewall_inspection"):
+                    self._render_firewall_inspection(onboarding.inspection)
+                if onboarding.inspection.state is FirewallState.DEVELOPMENT:
+                    self._firewall_start_warning = "Development firewall rule targets Python."
+                elif onboarding.inspection.state is not FirewallState.READY:
+                    self._firewall_start_warning = "Firewall setup was skipped; remote connections may be blocked."
+            except Exception:
+                self._firewall_start_warning = None
+
+        self._set_status(
+            f"Status: Swapping to Server on port {target_port}...",
+            "orange",
+            error_code=OK,
+        )
+        self._start_server_after_firewall(
+            target_port,
+            password,
+            role_swap_token=token,
+            bind_retry_deadline=time.monotonic() + 4.0,
+        )
+
     def on_close(self):
         if self.__dict__.get("_close_started", False):
             return
         self._close_started = True
+        self._cancel_role_swap()
         self._cancel_client_auto_reconnect()
         self._clear_auto_restore_topology()
         self._close_remote_view()

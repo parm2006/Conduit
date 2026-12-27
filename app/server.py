@@ -3,6 +3,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
 from app.network import NetworkServer
 from app.crypto import load_identity
@@ -32,7 +33,20 @@ from app.global_hotkey import GlobalHotkeyMonitor
 from app.ports import DEFAULT_BASE_PORT
 from app.input_router import InputRouter, LocalServer
 from app.machine_identity import windows_machine_id
-from app.machine_network import LanDiscoveryResponder, local_macs
+from app.machine_network import (
+    LanDiscoveryResponder,
+    is_lan_ipv4,
+    local_mac_for_ip,
+    local_macs,
+)
+from app.role_swap import (
+    ROLE_SWAP_COMMIT_ACK_TIMEOUT,
+    ROLE_SWAP_PREPARE_TIMEOUT,
+    ROLE_SWAP_REASONS,
+    RoleSwapOutcome,
+    is_one_to_one_server,
+    validate_role_swap_accept,
+)
 from app.browser_handoff.desktop import BrowserHandoffDesktop
 from app.browser_handoff.endpoint import report_source_result
 from app.browser_handoff.cluster_router import ClusterBrowserRouter
@@ -124,11 +138,24 @@ class _ServerClusterControl:
 
 
 class ConduitServer:
-    def __init__(self, password, port=DEFAULT_BASE_PORT, on_capture_start=None, on_capture_stop=None, on_transfer_status=None, on_app_shutdown=None, on_topology_edit_cancel=None):
+    def __init__(
+        self,
+        password,
+        port=DEFAULT_BASE_PORT,
+        on_capture_start=None,
+        on_capture_stop=None,
+        on_transfer_status=None,
+        on_app_shutdown=None,
+        on_topology_edit_cancel=None,
+        on_role_swap_availability_changed=None,
+        on_role_swap_requested=None,
+    ):
         self.on_capture_start = on_capture_start
         self.on_capture_stop = on_capture_stop
         self.on_app_shutdown = on_app_shutdown
         self.on_topology_edit_cancel = on_topology_edit_cancel
+        self.on_role_swap_availability_changed = on_role_swap_availability_changed
+        self.on_role_swap_requested = on_role_swap_requested
         
         self.identity = load_identity()
         self.session_registry = SessionRegistry(password)
@@ -243,6 +270,9 @@ class ConduitServer:
         self._topology_transaction = None
         self._active_topology_session_ids = set()
         self._handoff_timeouts = {}
+        self._role_swap_lock = threading.Lock()
+        self._role_swap_transaction = None
+        self._last_role_swap_available = None
         self.routing_suspended = False
         
         # Setup control network callbacks
@@ -285,6 +315,22 @@ class ConduitServer:
         self.control_network.register_callback(
             'reload_connection_request',
             lambda data: self._reload_connection(),
+        )
+        self.control_network.register_callback(
+            'role_swap_request', self.on_role_swap_request,
+        )
+        self.control_network.register_callback(
+            'role_swap_accept', self.on_role_swap_accept,
+        )
+        self.control_network.register_callback(
+            'role_swap_rejected', self.on_role_swap_rejected,
+        )
+        self.control_network.register_callback(
+            'role_swap_commit_ack', self.on_role_swap_commit_ack,
+        )
+        self.control_network.register_callback(
+            'candidate_pending',
+            lambda _data: self._broadcast_role_swap_availability(),
         )
         
         # Setup data network callbacks
@@ -395,6 +441,7 @@ class ConduitServer:
         coordinator = getattr(self, "browser_handoff_coordinator", None)
         if coordinator is not None:
             coordinator.cancel()
+        self._abort_role_swap_transaction(shutdown=True)
         self._abort_topology_transaction(shutdown=True)
         self.global_hotkey_monitor.stop()
         self.cluster_file_router.stop()
@@ -409,6 +456,7 @@ class ConduitServer:
         self.clipboard_sender.stop()
         self.clipboard_hub.stop()
         self.hotkey_monitor.stop()
+        self._notify_role_swap_availability(False)
 
     def _on_socket_connected(self, sock_type, data=None):
         session_id = (data or {}).get('session_id')
@@ -440,6 +488,7 @@ class ConduitServer:
             self._client_ready = bool(self.session_registry.ready_sessions())
         if became_ready:
             self.on_client_connected(session_id)
+        self._broadcast_role_swap_availability()
         return became_ready
 
     def _on_socket_disconnected(self, sock_type, data=None):
@@ -1077,6 +1126,8 @@ class ConduitServer:
             with self._topology_ack_lock:
                 if self._topology_transaction is transaction:
                     self._topology_transaction = None
+            if not shutdown:
+                self._broadcast_role_swap_availability()
             on_complete(persisted)
 
         if participants:
@@ -1144,6 +1195,7 @@ class ConduitServer:
 
     def on_client_disconnected(self, session_id=None):
         logger.info("Client session %s disconnected.", str(session_id)[:8] if session_id else "legacy")
+        self._abort_role_swap_transaction(session_id=session_id)
         self._abort_topology_transaction(session_id=session_id)
         if session_id is not None:
             getattr(self, "_active_topology_session_ids", set()).discard(
@@ -1177,6 +1229,7 @@ class ConduitServer:
             clipboard_hub.disconnect_endpoint(endpoint_id)
         self.suspend_input_routing("client disconnected")
         if session_id is not None and self.session_registry.ready_sessions():
+            self._broadcast_role_swap_availability()
             return
         logger.info("No ready Clients remain; stopping edge detection and wiping clipboard.")
         self.pressed_keys.clear()
@@ -1190,6 +1243,7 @@ class ConduitServer:
             self.file_network.close()
         self.paste_coordinator.reset()
         self.hotkey_monitor.stop()
+        self._broadcast_role_swap_availability()
 
     def suspend_input_routing(self, reason="topology reset required"):
         """Idempotently stop cluster input while leaving other ready lanes alive."""
@@ -2240,3 +2294,368 @@ class ConduitServer:
         if message_type == "file_manifest_ack":
             return self.cluster_file_router.on_manifest_ack(origin_id, message)
         return False
+
+    def _get_role_swap_lock(self):
+        lock = self.__dict__.get("_role_swap_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._role_swap_lock = lock
+        return lock
+
+    def one_to_one_session(self):
+        if self.__dict__.get("_role_swap_transaction") is not None:
+            return None
+        if self.__dict__.get("_topology_transaction") is not None:
+            return None
+        return is_one_to_one_server(self)
+
+    def _notify_role_swap_availability(self, available):
+        available = bool(available)
+        with self._get_role_swap_lock():
+            previous = self.__dict__.get("_last_role_swap_available")
+            if previous is available:
+                return
+            self._last_role_swap_available = available
+        callback = self.__dict__.get("on_role_swap_availability_changed")
+        if callable(callback):
+            try:
+                callback(available)
+            except Exception as error:
+                logger.debug(
+                    "Could not notify role swap availability (%s)",
+                    error_name(error),
+                )
+
+    def _broadcast_role_swap_availability(self):
+        available = self.one_to_one_session() is not None
+        network = self.__dict__.get("control_network")
+        registry = self.__dict__.get("session_registry")
+        if (
+            self.__dict__.get("_running", False)
+            and network is not None
+            and registry is not None
+        ):
+            message = {"type": "role_swap_availability", "available": available}
+            for session in tuple(registry.ready_sessions()):
+                try:
+                    network.send_message(message, session_id=session.session_id)
+                except Exception as error:
+                    logger.debug(
+                        "Could not broadcast role swap availability (%s)",
+                        error_name(error),
+                    )
+        self._notify_role_swap_availability(available)
+        return available
+
+    def pause_for_role_swap(self):
+        was_suspended = bool(getattr(self, "routing_suspended", False))
+        self.routing_suspended = True
+        coordinator = getattr(self, "browser_handoff_coordinator", None)
+        if coordinator is not None:
+            coordinator.cancel()
+        router = getattr(self, "input_router", None)
+        if router is not None:
+            router.pause("role swap", restore_center=False)
+        else:
+            self._release_forwarded_keys()
+        input_handler = getattr(self, "input_handler", None)
+        if input_handler is not None:
+            input_handler.stop()
+        pressed = self.__dict__.get("pressed_keys")
+        if pressed is not None:
+            pressed.clear()
+        clipboard_hub = getattr(self, "clipboard_hub", None)
+        if clipboard_hub is not None:
+            clipboard_hub.pause_delivery()
+        file_router = getattr(self, "cluster_file_router", None)
+        if file_router is not None:
+            file_router.pause()
+        return was_suspended
+
+    def resume_after_role_swap(self, was_suspended):
+        self.routing_suspended = bool(was_suspended)
+        file_router = getattr(self, "cluster_file_router", None)
+        if file_router is not None:
+            file_router.resume()
+        clipboard_hub = getattr(self, "clipboard_hub", None)
+        if clipboard_hub is not None:
+            clipboard_hub.resume_delivery()
+        router = getattr(self, "input_router", None)
+        if not self.routing_suspended and router is not None:
+            router.resume()
+            input_handler = getattr(self, "input_handler", None)
+            if input_handler is not None:
+                input_handler.start_edge_detection()
+        self._broadcast_role_swap_availability()
+
+    def _local_server_mac_for_session(self, session_id):
+        network = self.__dict__.get("control_network")
+        if network is None or not hasattr(network, "connection"):
+            return None
+        conn = network.connection(session_id)
+        sock = getattr(conn, "sock", None) if conn is not None else None
+        if sock is None:
+            return None
+        try:
+            local_ip = sock.getsockname()[0]
+        except OSError:
+            return None
+        return local_mac_for_ip(local_ip) if is_lan_ipv4(local_ip) else None
+
+    def on_role_swap_request(self, data):
+        if not isinstance(data, dict):
+            return False
+        session_id = data.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        sole = self.one_to_one_session()
+        if sole is None or sole.session_id != session_id:
+            reason = "not_one_to_one" if is_one_to_one_server(self) is None else "busy"
+            self.control_network.send_message(
+                {"type": "role_swap_rejected", "reason": reason},
+                session_id=session_id,
+            )
+            return False
+        callback = self.__dict__.get("on_role_swap_requested")
+        if not callable(callback):
+            self.control_network.send_message(
+                {"type": "role_swap_rejected", "reason": "unsupported"},
+                session_id=session_id,
+            )
+            return False
+        callback(session_id)
+        return True
+
+    def initiate_role_swap(
+        self,
+        *,
+        session_id,
+        layout_payload=None,
+        validate_accept=None,
+        on_complete=None,
+        prepare_timeout=ROLE_SWAP_PREPARE_TIMEOUT,
+        commit_ack_timeout=ROLE_SWAP_COMMIT_ACK_TIMEOUT,
+    ):
+        lock = self._get_role_swap_lock()
+        with lock:
+            if self.__dict__.get("_role_swap_transaction") is not None:
+                return False
+            if self.__dict__.get("_topology_transaction") is not None:
+                return False
+            sole = is_one_to_one_server(self)
+            if sole is None or sole.session_id != session_id:
+                return False
+            swap_id = uuid.uuid4().hex
+            condition = threading.Condition(lock)
+            transaction = {
+                "swap_id": swap_id,
+                "session_id": session_id,
+                "condition": condition,
+                "accepted": False,
+                "accept_payload": None,
+                "rejected_reason": None,
+                "commit_sent": False,
+                "commit_acked": False,
+                "disconnected": False,
+                "shutdown": False,
+            }
+            self._role_swap_transaction = transaction
+
+        self._notify_role_swap_availability(False)
+        was_suspended = self.pause_for_role_swap()
+        prepare_msg = {
+            "type": "role_swap_prepare",
+            "swap_id": swap_id,
+            "server_machine_id": self.server_machine_id,
+            "server_windows_name": self.server_windows_name,
+            "server_port": self.control_network.port,
+        }
+        server_mac = self._local_server_mac_for_session(session_id)
+        if server_mac is not None:
+            prepare_msg["server_mac_address"] = server_mac
+        if layout_payload is not None:
+            prepare_msg["layout"] = layout_payload
+
+        def complete(outcome):
+            if callable(on_complete):
+                on_complete(outcome)
+
+        def clear_tx():
+            with lock:
+                if self.__dict__.get("_role_swap_transaction") is transaction:
+                    self._role_swap_transaction = None
+
+        if not self.control_network.send_message(prepare_msg, session_id=session_id):
+            clear_tx()
+            self.resume_after_role_swap(True)
+            complete(RoleSwapOutcome(committed=False, reason="disconnected", swap_id=swap_id))
+            return False
+
+        def finish():
+            with condition:
+                condition.wait_for(
+                    lambda: transaction["accepted"]
+                    or transaction["rejected_reason"] is not None
+                    or transaction["disconnected"]
+                    or transaction["shutdown"],
+                    prepare_timeout,
+                )
+                shutdown = transaction["shutdown"]
+                disconnected = transaction["disconnected"]
+                rejected_reason = transaction["rejected_reason"]
+                accepted = transaction["accepted"]
+                accept_payload = transaction["accept_payload"]
+
+            if shutdown:
+                clear_tx()
+                complete(RoleSwapOutcome(committed=False, reason="cancelled", swap_id=swap_id))
+                return
+            if disconnected:
+                clear_tx()
+                self.resume_after_role_swap(True)
+                complete(RoleSwapOutcome(committed=False, reason="disconnected", swap_id=swap_id))
+                return
+            if rejected_reason is not None:
+                clear_tx()
+                self.resume_after_role_swap(was_suspended)
+                complete(RoleSwapOutcome(committed=False, reason=rejected_reason, swap_id=swap_id))
+                return
+            if not accepted:
+                self.control_network.send_message(
+                    {"type": "role_swap_abort", "swap_id": swap_id, "reason": "timeout"},
+                    session_id=session_id,
+                )
+                clear_tx()
+                self.resume_after_role_swap(was_suspended)
+                complete(RoleSwapOutcome(committed=False, reason="timeout", swap_id=swap_id))
+                return
+
+            try:
+                validated = validate_role_swap_accept(accept_payload, expected_swap_id=swap_id)
+                if callable(validate_accept) and not validate_accept(validated):
+                    raise ValueError("identity_changed")
+            except ValueError as error:
+                reason = "identity_changed" if str(error) == "identity_changed" else "unsupported"
+                self.control_network.send_message(
+                    {"type": "role_swap_abort", "swap_id": swap_id, "reason": reason},
+                    session_id=session_id,
+                )
+                clear_tx()
+                self.resume_after_role_swap(was_suspended)
+                complete(RoleSwapOutcome(committed=False, reason=reason, swap_id=swap_id))
+                return
+
+            with condition:
+                if transaction["shutdown"]:
+                    clear_tx()
+                    complete(RoleSwapOutcome(committed=False, reason="cancelled", swap_id=swap_id))
+                    return
+                if transaction["disconnected"]:
+                    clear_tx()
+                    self.resume_after_role_swap(True)
+                    complete(RoleSwapOutcome(committed=False, reason="disconnected", swap_id=swap_id))
+                    return
+                transaction["commit_sent"] = True
+
+            if not self.control_network.send_message(
+                {"type": "role_swap_commit", "swap_id": swap_id},
+                session_id=session_id,
+            ):
+                clear_tx()
+                self.resume_after_role_swap(True)
+                complete(RoleSwapOutcome(committed=False, reason="disconnected", swap_id=swap_id))
+                return
+
+            with condition:
+                condition.wait_for(
+                    lambda: transaction["commit_acked"]
+                    or transaction["disconnected"]
+                    or transaction["shutdown"],
+                    commit_ack_timeout,
+                )
+                shutdown_after_commit = transaction["shutdown"]
+
+            clear_tx()
+            if shutdown_after_commit:
+                complete(RoleSwapOutcome(committed=False, reason="cancelled", swap_id=swap_id))
+                return
+            complete(RoleSwapOutcome(committed=True, swap_id=swap_id, accept=validated))
+
+        threading.Thread(target=finish, name="role-swap-coordinator", daemon=True).start()
+        return True
+
+    def on_role_swap_accept(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_role_swap_lock()
+        with lock:
+            transaction = self.__dict__.get("_role_swap_transaction")
+            if transaction is None:
+                return False
+            if data.get("session_id") != transaction["session_id"]:
+                return False
+            if data.get("swap_id") != transaction["swap_id"]:
+                return False
+            try:
+                validated = validate_role_swap_accept(data, expected_swap_id=transaction["swap_id"])
+            except ValueError:
+                transaction["rejected_reason"] = "unsupported"
+                transaction["condition"].notify_all()
+                return False
+            transaction["accept_payload"] = validated
+            transaction["accepted"] = True
+            transaction["condition"].notify_all()
+            return True
+
+    def on_role_swap_rejected(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_role_swap_lock()
+        with lock:
+            transaction = self.__dict__.get("_role_swap_transaction")
+            if transaction is None:
+                return False
+            if data.get("session_id") != transaction["session_id"]:
+                return False
+            swap_id = data.get("swap_id")
+            if swap_id is not None and swap_id != transaction["swap_id"]:
+                return False
+            raw_reason = data.get("reason")
+            transaction["rejected_reason"] = (
+                raw_reason if raw_reason in ROLE_SWAP_REASONS else "cancelled"
+            )
+            transaction["condition"].notify_all()
+            return True
+
+    def on_role_swap_commit_ack(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_role_swap_lock()
+        with lock:
+            transaction = self.__dict__.get("_role_swap_transaction")
+            if transaction is None:
+                return False
+            if data.get("session_id") != transaction["session_id"]:
+                return False
+            if data.get("swap_id") != transaction["swap_id"]:
+                return False
+            transaction["commit_acked"] = True
+            transaction["condition"].notify_all()
+            return True
+
+    def _abort_role_swap_transaction(self, session_id=None, shutdown=False):
+        lock = self.__dict__.get("_role_swap_lock")
+        if lock is None:
+            return False
+        with lock:
+            transaction = self.__dict__.get("_role_swap_transaction")
+            if transaction is None:
+                return False
+            if session_id is not None and session_id != transaction["session_id"]:
+                return False
+            if session_id is not None:
+                transaction["disconnected"] = True
+            if shutdown:
+                transaction["shutdown"] = True
+            transaction["condition"].notify_all()
+            return True

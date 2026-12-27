@@ -7,6 +7,13 @@ import socket
 from pathlib import Path
 from app.network import NetworkClient
 from app.trust import PeerTrustStore
+from app.crypto import load_identity
+from app.machine_network import is_lan_ipv4, local_mac_for_ip, normalize_mac
+from app.role_swap import (
+    ROLE_SWAP_REASONS,
+    normalize_fingerprint,
+    validate_role_swap_prepare,
+)
 from app.file_transfer.transport import FileLaneClient
 from app.file_transfer.paste_coordinator import ClipboardOfferState, PasteCoordinator
 from app.file_transfer.hotkey import WindowsPasteHotkeyMonitor
@@ -58,7 +65,7 @@ class ConduitClient:
     def __init__(
         self, password, on_transfer_status=None, fingerprint_approval=None,
         trust_store=None, lane_timeout=15.0, on_app_shutdown=None,
-        expected_mac=None,
+        expected_mac=None, preapproved_fingerprint=None,
     ):
         self.password = password
         self.trust_store = trust_store or PeerTrustStore()
@@ -98,9 +105,12 @@ class ConduitClient:
             password, role='control', trust_store=self.trust_store,
             fingerprint_approval=fingerprint_approval,
             expected_mac=expected_mac,
+            preapproved_fingerprint=preapproved_fingerprint,
+            peer_identity=self.machine_id,
+            windows_name=self.windows_name,
         )
         self.data_network = None
-        self.file_network = FileLaneClient()
+        self.file_network = FileLaneClient(peer_identity=self.machine_id)
         self.transfer_controller = TransferController()
         if on_transfer_status:
             self.transfer_controller.subscribe(on_transfer_status)
@@ -140,6 +150,14 @@ class ConduitClient:
         self.control_connected = False
         self.data_connected = False
         self._disconnecting = False
+        self.role_swap_available = False
+        self.on_role_swap_availability_changed = None
+        self.on_role_swap_prepare = None
+        self.on_role_swap_commit = None
+        self.on_role_swap_aborted = None
+        self.on_role_swap_rejected = None
+        self._pending_role_swap = None
+        self._role_swap_lock = threading.Lock()
         
         # Setup control network callbacks
         self.control_network.register_callback('layout_config', self.on_layout_config)
@@ -183,6 +201,21 @@ class ConduitClient:
         )
         self.control_network.register_callback(
             'browser_handoff_wake', self.browser_handoff_endpoint.on_control_message,
+        )
+        self.control_network.register_callback(
+            'role_swap_availability', self.on_role_swap_availability,
+        )
+        self.control_network.register_callback(
+            'role_swap_prepare', self.on_role_swap_prepare_message,
+        )
+        self.control_network.register_callback(
+            'role_swap_commit', self.on_role_swap_commit_message,
+        )
+        self.control_network.register_callback(
+            'role_swap_abort', self.on_role_swap_abort_message,
+        )
+        self.control_network.register_callback(
+            'role_swap_rejected', self.on_role_swap_rejected_message,
         )
         
         # Setup data network callbacks
@@ -260,6 +293,7 @@ class ConduitClient:
                     self.connect_error = "secure session disconnected during setup"
                     report_setup_failure = True
         self.is_active = False
+        self._clear_role_swap_state()
         self._stop_native_sender()
         self.clipboard.stop()
         self.clipboard_sender.stop()
@@ -362,6 +396,8 @@ class ConduitClient:
                     expected_fingerprint=self.control_network.peer_certificate_fingerprint(),
                     lane_token=session['data_token'],
                     session_id=session['session_id'],
+                    peer_identity=self.machine_id,
+                    windows_name=self.windows_name,
                 )
                 self.data_network.register_callback('clipboard_sync', self.on_remote_copy)
                 self.data_network.register_callback('disconnected', self.on_disconnected)
@@ -540,6 +576,7 @@ class ConduitClient:
         if browser_handoff is not None:
             browser_handoff.stop()
         self._stop_native_sender()
+        self._clear_role_swap_state()
         capture = getattr(self, 'video_capture', None)
         if capture is not None:
             capture.cancel()
@@ -1504,3 +1541,229 @@ class ConduitClient:
         if hasattr(sender, 'set_bitrate'):
             return bool(sender.set_bitrate(bitrate_kbps))
         return False
+
+    def _get_role_swap_lock(self):
+        lock = self.__dict__.get("_role_swap_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._role_swap_lock = lock
+        return lock
+
+    def _clear_role_swap_state(self):
+        lock = self._get_role_swap_lock()
+        with lock:
+            was_available = bool(self.__dict__.get("role_swap_available", False))
+            self.role_swap_available = False
+            self._pending_role_swap = None
+        if was_available:
+            callback = self.__dict__.get("on_role_swap_availability_changed")
+            if callable(callback):
+                try:
+                    callback(False)
+                except Exception as error:
+                    logger.debug("Could not notify role swap availability (%s)", error_name(error))
+
+    def on_role_swap_availability(self, data):
+        available = bool(isinstance(data, dict) and data.get("available") is True)
+        with self._get_role_swap_lock():
+            self.role_swap_available = available
+        callback = self.__dict__.get("on_role_swap_availability_changed")
+        if callable(callback):
+            try:
+                callback(available)
+            except Exception as error:
+                logger.debug("Could not notify role swap availability (%s)", error_name(error))
+        return available
+
+    def request_role_swap(self):
+        if not getattr(self, "control_connected", False):
+            return False
+        if not bool(self.__dict__.get("role_swap_available", False)):
+            return False
+        with self._get_role_swap_lock():
+            if self.__dict__.get("_pending_role_swap") is not None:
+                return False
+        return bool(self.control_network.send_message({"type": "role_swap_request"}))
+
+    def pause_for_role_swap(self):
+        self._release_all_injected_input()
+        self.is_active = False
+        self._stop_native_sender()
+        capture = getattr(self, "video_capture", None)
+        if capture is not None:
+            capture.cancel()
+        coordinator = getattr(self, "browser_handoff_coordinator", None)
+        if coordinator is not None:
+            coordinator.cancel()
+        input_handler = getattr(self, "input_handler", None)
+        if input_handler is not None:
+            if hasattr(input_handler, "set_client_topology_edges"):
+                input_handler.set_client_topology_edges(())
+            elif hasattr(input_handler, "set_client_topology_edge"):
+                input_handler.set_client_topology_edge(None)
+
+    def _restore_edges_after_role_swap_abort(self):
+        config = getattr(self, "active_topology_config", None)
+        if config is not None:
+            self.on_layout_config(config)
+
+    def _default_role_swap_prepare_response(self, _prepared):
+        port = getattr(self, "port", None)
+        if type(port) is not int or not (1 <= port <= 65533):
+            return {"accepted": False, "reason": "invalid_port"}
+        if not getattr(self, "password", ""):
+            return {"accepted": False, "reason": "no_password"}
+        identity = load_identity()
+        local_mac = None
+        sock = getattr(self.control_network, "sock", None)
+        if sock is not None:
+            try:
+                local_ip = sock.getsockname()[0]
+                if is_lan_ipv4(local_ip):
+                    local_mac = local_mac_for_ip(local_ip)
+            except OSError:
+                local_mac = None
+        return {
+            "accepted": True,
+            "server_port": port,
+            "server_fingerprint": identity.fingerprint,
+            "server_mac_address": local_mac,
+        }
+
+    def on_role_swap_prepare_message(self, data):
+        raw_swap_id = data.get("swap_id") if isinstance(data, dict) else None
+        try:
+            parsed = validate_role_swap_prepare(data)
+        except ValueError:
+            payload = {"type": "role_swap_rejected", "reason": "unsupported"}
+            if isinstance(raw_swap_id, str) and raw_swap_id.strip():
+                payload["swap_id"] = raw_swap_id.strip()
+            self.control_network.send_message(payload)
+            return False
+
+        swap_id = parsed["swap_id"]
+        if getattr(self, "_disconnecting", False) or not getattr(self, "control_connected", False):
+            self.control_network.send_message(
+                {"type": "role_swap_rejected", "swap_id": swap_id, "reason": "disconnected"}
+            )
+            return False
+        with self._get_role_swap_lock():
+            if self.__dict__.get("_pending_role_swap") is not None:
+                self.control_network.send_message(
+                    {"type": "role_swap_rejected", "swap_id": swap_id, "reason": "busy"}
+                )
+                return False
+
+        self.pause_for_role_swap()
+        handler = self.__dict__.get("on_role_swap_prepare")
+        try:
+            response = (
+                handler(parsed)
+                if callable(handler)
+                else self._default_role_swap_prepare_response(parsed)
+            )
+        except Exception as error:
+            logger.error("Role swap prepare handler failed (%s)", error_name(error))
+            response = {"accepted": False, "reason": "cancelled"}
+
+        if not isinstance(response, dict) or response.get("accepted") is not True:
+            raw_reason = response.get("reason") if isinstance(response, dict) else None
+            reason = raw_reason if raw_reason in ROLE_SWAP_REASONS else "cancelled"
+            self._restore_edges_after_role_swap_abort()
+            self.control_network.send_message(
+                {"type": "role_swap_rejected", "swap_id": swap_id, "reason": reason}
+            )
+            return False
+
+        server_port = response.get("server_port")
+        server_fp = normalize_fingerprint(response.get("server_fingerprint"))
+        if type(server_port) is not int or not (1 <= server_port <= 65533) or server_fp is None:
+            self._restore_edges_after_role_swap_abort()
+            self.control_network.send_message(
+                {"type": "role_swap_rejected", "swap_id": swap_id, "reason": "unsupported"}
+            )
+            return False
+
+        server_mac = (
+            normalize_mac(response["server_mac_address"])
+            if response.get("server_mac_address") is not None
+            else None
+        )
+        session_info = getattr(self.control_network, "session_info", None) or {}
+        pending = {
+            "swap_id": swap_id,
+            "server_port": server_port,
+            "server_fingerprint": server_fp,
+            "server_mac_address": server_mac,
+            "layout_plan": parsed["layout"],
+            "peer_machine_id": parsed["server_machine_id"],
+            "peer_windows_name": parsed["server_windows_name"],
+            "peer_mac": parsed["server_mac_address"] or normalize_mac(session_info.get("server_mac_address")),
+            "password": self.password,
+        }
+        with self._get_role_swap_lock():
+            self._pending_role_swap = pending
+
+        accept_msg = {
+            "type": "role_swap_accept",
+            "swap_id": swap_id,
+            "server_port": server_port,
+            "server_fingerprint": server_fp,
+            "server_machine_id": self.machine_id,
+            "server_windows_name": self.windows_name,
+        }
+        if server_mac is not None:
+            accept_msg["server_mac_address"] = server_mac
+        if not self.control_network.send_message(accept_msg):
+            with self._get_role_swap_lock():
+                if self.__dict__.get("_pending_role_swap") is pending:
+                    self._pending_role_swap = None
+            return False
+        return True
+
+    def on_role_swap_commit_message(self, data):
+        if not isinstance(data, dict):
+            return False
+        swap_id = data.get("swap_id")
+        with self._get_role_swap_lock():
+            pending = self.__dict__.get("_pending_role_swap")
+            if pending is None or pending.get("swap_id") != swap_id:
+                return False
+            self._pending_role_swap = None
+        try:
+            self.control_network.send_message(
+                {"type": "role_swap_commit_ack", "swap_id": swap_id}
+            )
+        except Exception:
+            pass
+        callback = self.__dict__.get("on_role_swap_commit")
+        if callable(callback):
+            callback(pending)
+        return True
+
+    def on_role_swap_abort_message(self, data):
+        if not isinstance(data, dict):
+            return False
+        swap_id = data.get("swap_id")
+        raw_reason = data.get("reason")
+        reason = raw_reason if raw_reason in ROLE_SWAP_REASONS else "cancelled"
+        cleared = False
+        with self._get_role_swap_lock():
+            pending = self.__dict__.get("_pending_role_swap")
+            if pending is not None and (swap_id is None or pending.get("swap_id") == swap_id):
+                self._pending_role_swap = None
+                cleared = True
+        if cleared:
+            self._restore_edges_after_role_swap_abort()
+        callback = self.__dict__.get("on_role_swap_aborted")
+        if callable(callback):
+            callback(reason)
+        return True
+
+    def on_role_swap_rejected_message(self, data):
+        raw_reason = data.get("reason") if isinstance(data, dict) else None
+        reason = raw_reason if raw_reason in ROLE_SWAP_REASONS else "cancelled"
+        callback = self.__dict__.get("on_role_swap_rejected")
+        if callable(callback):
+            callback(reason)
+        return True

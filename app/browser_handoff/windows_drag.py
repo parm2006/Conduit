@@ -376,11 +376,13 @@ class WinEventMoveObserver:
 
     def stop(self):
         self._stop.set()
-        if os.name == "nt" and self._thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
-        if self._thread is not None:
-            self._thread.join(2)
-            if not self._thread.is_alive():
+        thread_id = self._thread_id
+        if os.name == "nt" and thread_id:
+            ctypes.windll.user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
+        thread = self._thread
+        if thread is not None:
+            thread.join(2)
+            if not thread.is_alive():
                 self._thread = None
                 self._thread_id = None
         self.tracker.invalidate_all()

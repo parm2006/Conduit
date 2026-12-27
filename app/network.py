@@ -904,6 +904,7 @@ class NetworkClient(NetworkNode):
         peer_identity=None,
         windows_name=None,
         expected_mac=None,
+        preapproved_fingerprint=None,
     ):
         super().__init__()
         if role not in {"control", "data"}:
@@ -923,6 +924,15 @@ class NetworkClient(NetworkNode):
         self.peer_identity = peer_identity or windows_machine_id()
         self.windows_name = windows_name or socket.gethostname()
         self.expected_mac = normalize_mac(expected_mac) if expected_mac else None
+        if preapproved_fingerprint is not None:
+            from app.role_swap import normalize_fingerprint
+
+            normalized_fp = normalize_fingerprint(preapproved_fingerprint)
+            if normalized_fp is None:
+                raise ValueError("preapproved_fingerprint must contain 64 hexadecimal characters")
+            self.preapproved_fingerprint = normalized_fp
+        else:
+            self.preapproved_fingerprint = None
         self.host = None
         self.port = None
         self.session_info = None
@@ -1008,18 +1018,28 @@ class NetworkClient(NetworkNode):
                                     self._pending_trust = pending
                                     self._legacy_ip_peer_to_clear = ip_peer
                             else:
-                                self._set_phase(ConnectionPhase.AWAITING_APPROVAL)
                                 target_peer = mac_peer or ip_peer
                                 pending = PendingPeerTrust(
                                     self.trust_store, target_peer, fingerprint
                                 )
-                                if self.fingerprint_approval is None:
-                                    raise PairingRequired("first connection requires pairing approval")
-                                if not self._request_pairing_approval(fingerprint, ip_peer):
-                                    pending.decline()
-                                    raise PairingDeclined("Pairing was declined.")
-                                pending.approve()
-                                self._pending_trust = pending
+                                if self.preapproved_fingerprint is not None:
+                                    if not hmac.compare_digest(
+                                        self.preapproved_fingerprint, fingerprint
+                                    ):
+                                        raise PeerIdentityChanged(
+                                            "server identity did not match role swap peer"
+                                        )
+                                    pending.approve()
+                                    self._pending_trust = pending
+                                else:
+                                    self._set_phase(ConnectionPhase.AWAITING_APPROVAL)
+                                    if self.fingerprint_approval is None:
+                                        raise PairingRequired("first connection requires pairing approval")
+                                    if not self._request_pairing_approval(fingerprint, ip_peer):
+                                        pending.decline()
+                                        raise PairingDeclined("Pairing was declined.")
+                                    pending.approve()
+                                    self._pending_trust = pending
                             request = {
                                 "type": "auth",
                                 "password": self.password,

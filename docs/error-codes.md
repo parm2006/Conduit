@@ -26,4 +26,6 @@ Client-specific codes end with the Client name's first initial. For example, `14
 | `20.C` | Client C disconnected and invalidated the active mouse-routing topology. |
 | `21` | Conduit could not clear the saved pairing identity. |
 | `22.C` | Remote video from Client C became unavailable. |
+| `23` | One-to-one role swap is currently unavailable. |
+| `24` | One-to-one role swap failed or timed out. |
 | `XX` | A problem reached the console without a valid assigned error code. |
