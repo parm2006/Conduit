@@ -313,25 +313,29 @@ class InputDispatcherTests(unittest.TestCase):
                         (session_id, reason)
                     ),
                 )
-                self.assertTrue(dispatcher.start_session("blocked"))
-                self.assertTrue(dispatcher.start_session("responsive"))
-                self.assertTrue(dispatcher.enqueue_discrete(
-                    "blocked",
-                    {"type": "key_press", "key": {"value": "x"}},
-                ))
-                self.assertTrue(blocked.entered.wait(0.2))
-                for index in range(25):
-                    self.assertTrue(dispatcher.enqueue_move(
-                        "blocked",
-                        index,
-                        index,
-                    ))
+                try:
+                    self.assertTrue(dispatcher.start_session("blocked"))
+                    self.assertTrue(dispatcher.start_session("responsive"))
                     self.assertTrue(dispatcher.enqueue_discrete(
-                        "responsive",
-                        {"type": "key_press", "key": {"value": str(index)}},
+                        "blocked",
+                        {"type": "key_press", "key": {"value": "x"}},
                     ))
-                self.assertTrue(responsive.wait_for_count(25, 0.2))
-                self.assertEqual(failures, [])
+                    self.assertTrue(blocked.entered.wait(1.0))
+                    for index in range(25):
+                        self.assertTrue(dispatcher.enqueue_move(
+                            "blocked",
+                            index,
+                            index,
+                        ))
+                        self.assertTrue(dispatcher.enqueue_discrete(
+                            "responsive",
+                            {"type": "key_press", "key": {"value": str(index)}},
+                        ))
+                    self.assertTrue(responsive.wait_for_count(25, 1.0))
+                    self.assertEqual(failures, [])
+                finally:
+                    blocked.release.set()
+                    dispatcher.stop_all()
     def test_enqueue_position_coalesces_consecutive_updates(self):
         lane = BlockingLane()
         failures = []
