@@ -1,5 +1,6 @@
 import threading
 import unittest
+from unittest.mock import patch
 
 import customtkinter as ctk
 
@@ -313,6 +314,54 @@ class ConduitPairingIntegrationTests(unittest.TestCase):
         gui.on_close()
 
         self.assertEqual(events, ["pairing shutdown", "destroy"])
+
+    def test_gui_on_close_sends_disconnect_notice_before_stopping_sessions(self):
+        events = []
+
+        class Controller:
+            def shutdown(self):
+                events.append("pairing shutdown")
+
+        class FakeServer:
+            control_connected = True
+            control_network = object()
+
+            def stop(self):
+                events.append("server stop")
+
+        class FakeClientControl:
+            def send_message(self, payload):
+                events.append(("client notice", payload))
+
+        class FakeClient:
+            control_connected = True
+            control_network = FakeClientControl()
+
+            def disconnect(self):
+                events.append("client disconnect")
+
+        gui = ConduitGUI.__new__(ConduitGUI)
+        gui.overlay = None
+        gui.server = FakeServer()
+        gui.client = FakeClient()
+        gui.pairing_approval = Controller()
+        gui._notify_ready_clients = lambda server, payload: events.append(("server notice", payload))
+        gui.destroy = lambda: events.append("destroy")
+
+        with patch("app.gui.time.sleep"):
+            gui.on_close()
+
+        self.assertEqual(
+            events,
+            [
+                "pairing shutdown",
+                ("server notice", {"type": "disconnect_notice", "reason": "server_stopping"}),
+                "server stop",
+                ("client notice", {"type": "disconnect_notice", "reason": "client_disconnecting"}),
+                "client disconnect",
+                "destroy",
+            ],
+        )
 
 
 class PairingDialogRuntimeTests(unittest.TestCase):

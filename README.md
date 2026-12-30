@@ -118,7 +118,7 @@ Open **⚙ Settings → Machine info** to see each machine's name, live IPv4 add
 
 The Settings gear stays neutral. Its dot is green when current, yellow for a pending update, red for a release whose title starts with `[Critical]`, and gray when the status is unknown.
 
-Starting with **7.3.2**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. Choose **Download update**, then **Install update** after verification. Installation closes Conduit and disconnects active sessions; the normal installer retains its consent screens. Reopen Conduit after setup completes.
+Starting with **7.3.2**, installed copies check GitHub at launch and show update status at the top of **⚙ Settings**. When an update is available, clicking **Download & install** downloads, verifies, closes Conduit (disconnecting active sessions), and launches Setup in one click. **Force update** does the same for the latest release even when the version matches. The installer retains its consent screens; reopen Conduit after setup completes.
 
 Preview builds accept newer previews and stable releases. Stable builds accept stable releases only. Checks never downgrade the application. An offline check or failed download leaves the running version untouched. Source and portable copies support manual checks/downloads; run Setup to enable installation from the app.
 

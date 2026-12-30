@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import time
 
 
 TASK_PREFIX = 'Conduit-Logon-'
@@ -197,6 +198,40 @@ def launch_installed_conduit_task():
         return False
 
 
+def _stop_task(task):
+    try:
+        task.Stop(0)
+    except Exception:
+        pass
+
+
+def stop_installed_watcher_task(*, wait_timeout=2.0):
+    """Stop the installed configured-network watcher task if present."""
+    if os.name != 'nt':
+        return False
+    import win32com.client
+
+    try:
+        executable = _installed_path()
+        if not executable.is_file():
+            return False
+        sid = _current_user_sid()
+        scheduler = win32com.client.Dispatch('Schedule.Service')
+        scheduler.Connect()
+        folder = scheduler.GetFolder('\\')
+        task = _find(folder, NETWORK_WATCHER_PREFIX + sid, str(executable), '--conduit-network-watcher')
+        if task is None:
+            return False
+        _stop_task(task)
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        while is_watcher_running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return True
+    except Exception:
+        logging.getLogger(__name__).debug('Could not stop Conduit network watcher task')
+        return False
+
+
 def start_installed_watcher_task():
     """Start the installed configured-network watcher task if not already running."""
     if os.name != 'nt' or is_watcher_running():
@@ -262,17 +297,28 @@ def _manage_tasks(arguments, executable, *, require_existing=False):
         if arguments == ['remove']:
             # Uninstall removes only Conduit's exact tasks, including those
             # registered by another admin on this installation.
+            stopped_watcher = False
             for task in list(folder.GetTasks(1)):  # TASK_ENUM_HIDDEN
                 if not task.Name.startswith(TASK_PREFIX):
                     continue
+                is_watcher_task = False
                 if task.Name.startswith(NETWORK_WATCHER_PREFIX):
                     expected_args = '--conduit-network-watcher'
+                    is_watcher_task = True
                 elif task.Name.startswith(LEGACY_WIFI_PREFIX):
                     expected_args = '--conduit-check-wifi'
+                    is_watcher_task = True
                 else:
                     expected_args = ''
                 if task_is_owned(task, executable, expected_args):
+                    if is_watcher_task:
+                        _stop_task(task)
+                        stopped_watcher = True
                     folder.DeleteTask(task.Name, 0)
+            if stopped_watcher:
+                deadline = time.monotonic() + 2.0
+                while is_watcher_running() and time.monotonic() < deadline:
+                    time.sleep(0.05)
             return 0
         existing = _find(folder, name, executable)
         if require_existing and existing is None:
@@ -302,8 +348,10 @@ def _manage_tasks(arguments, executable, *, require_existing=False):
             if secondary is not None:
                 register(watcher_name, secondary)
             elif watcher is not None:
+                _stop_task(watcher)
                 folder.DeleteTask(watcher_name, 0)
             if legacy_wifi is not None:
+                _stop_task(legacy_wifi)
                 folder.DeleteTask(legacy_wifi_name, 0)
         except Exception:
             if previous is not None:

@@ -266,11 +266,12 @@ class UpdateNavigationTests(unittest.TestCase):
         self.deliver(SimpleNamespace(version='99.0'))
         panel = self.navigation.panel
         panel.download = SimpleNamespace(path='verified-setup.exe')
-        with patch('app.update_panel.messagebox.askyesno', return_value=True), \
-                patch('app.update_panel.verified_installer', side_effect=OSError('missing')), \
+        panel.on_close = Mock()
+        with patch('app.update_panel.verified_installer', side_effect=OSError('missing')), \
                 patch('app.update_panel.launch_installer') as launch:
             panel._install()
         launch.assert_not_called()
+        panel.on_close.assert_not_called()
         self.assertIn('failed', self.navigation.description.get())
         self.assertIn('verified installer', panel.status.cget('text'))
 

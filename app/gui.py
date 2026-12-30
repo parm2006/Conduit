@@ -4318,10 +4318,44 @@ class ConduitGUI(ctk.CTk):
         if self.overlay:
             self.hide_overlay()
         self._stop_server_display_monitor()
+        try:
+            self._hide_connection_toasts()
+        except Exception:
+            pass
         if self.server:
-            self.server.stop()
+            server, self.server = self.server, None
+            registry = getattr(server, "session_registry", None)
+            if registry is not None:
+                try:
+                    self._intentional_disconnect_ids().update(
+                        session.session_id
+                        for session in registry.active_sessions()
+                    )
+                except Exception:
+                    pass
+            if getattr(server, 'control_connected', False) and getattr(server, 'control_network', None):
+                try:
+                    self._notify_ready_clients(
+                        server,
+                        {
+                            'type': 'disconnect_notice',
+                            'reason': 'server_stopping',
+                        },
+                    )
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+            server.stop()
         if self.client:
             client, self.client = self.client, None
+            if getattr(client, 'control_connected', False) and getattr(client, 'control_network', None):
+                try:
+                    client.control_network.send_message(
+                        {'type': 'disconnect_notice', 'reason': 'client_disconnecting'}
+                    )
+                    time.sleep(0.05)
+                except Exception:
+                    pass
             client.disconnect()
         try:
             release_running_marker(self.__dict__.pop("_running_marker", None))

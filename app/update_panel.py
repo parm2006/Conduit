@@ -2,9 +2,9 @@
 import logging
 import queue
 import threading
-from tkinter import messagebox
 import customtkinter as ctk
 
+from app.startup import stop_installed_watcher_task
 from app.updater import check_for_updates, download_update, can_install, launch_installer, verified_installer
 from app.version import PRODUCT_VERSION
 
@@ -59,9 +59,9 @@ class UpdatePanel(ctk.CTkFrame):
         if operation == 'check':
             busy_text = 'Checking GitHub…'
         elif operation == 'force':
-            busy_text = 'Fetching and verifying latest release…'
+            busy_text = 'Downloading and installing latest release…' if can_install() else 'Fetching and verifying latest release…'
         else:
-            busy_text = 'Downloading and verifying…'
+            busy_text = 'Downloading and installing…' if can_install() else 'Downloading and verifying…'
         self.status.configure(text=busy_text)
 
         def worker():
@@ -104,14 +104,16 @@ class UpdatePanel(ctk.CTkFrame):
             self.timer = self.after(100, self._poll)
             return
         self.busy = False
-        self.action.configure(state='normal')
-        self.force_action.configure(state='normal')
         if error:
+            self.action.configure(state='normal')
+            self.force_action.configure(state='normal')
             self._notify_status('error')
             action_label = 'download' if operation == 'force' else operation
             self.status.configure(text=f'Could not {action_label} the update. Check your connection and try again.')
             self.action.configure(text='Check again', command=self.check)
         elif operation == 'check':
+            self.action.configure(state='normal')
+            self.force_action.configure(state='normal')
             self.update, self.download = result, None
             self._notify_status('current' if result is None else 'available')
             if result is None:
@@ -119,29 +121,23 @@ class UpdatePanel(ctk.CTkFrame):
                 self.action.configure(text='Check again', command=self.check)
             else:
                 prefix = 'Critical update · ' if getattr(result, 'critical', False) else ''
-                self.status.configure(text=f'{prefix}Conduit {result.version} is available.')
-                self.action.configure(text='Download update', command=self._download)
-                if self.on_available is not None:
-                    self.on_available(result.version)
-        elif operation == 'force':
-            if result is None:
-                self.update, self.download = None, None
-                self._notify_status('current')
-                self.status.configure(text='No release is available for this channel.')
-                self.action.configure(text='Check again', command=self.check)
-            else:
-                self.update, self.download = result
-                self._notify_status('downloaded')
                 if can_install():
                     self.status.configure(
-                        text=f'Conduit {self.update.version} verified. Installing will close Conduit and disconnect active sessions.'
+                        text=f'{prefix}Conduit {result.version} is available. Updating closes Conduit and active sessions.'
                     )
-                    self.action.configure(text='Install update', command=self._install)
+                    self.action.configure(text='Download & install', command=self._download)
                 else:
-                    self.status.configure(
-                        text=f'Download verified: {self.download.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.'
-                    )
-                    self.action.configure(text='Check again', command=self.check)
+                    self.status.configure(text=f'{prefix}Conduit {result.version} is available.')
+                    self.action.configure(text='Download update', command=self._download)
+                if self.on_available is not None:
+                    self.on_available(result.version)
+        elif operation == 'force' and result is None:
+            self.action.configure(state='normal')
+            self.force_action.configure(state='normal')
+            self.update, self.download = None, None
+            self._notify_status('current')
+            self.status.configure(text='No release is available for this channel.')
+            self.action.configure(text='Check again', command=self.check)
         else:
             if isinstance(result, tuple):
                 self.update, download = result
@@ -150,25 +146,34 @@ class UpdatePanel(ctk.CTkFrame):
             self.download = download
             self._notify_status('downloaded')
             if can_install():
-                self.status.configure(text='Download verified. Installing will close Conduit and disconnect active sessions.')
-                self.action.configure(text='Install update', command=self._install)
+                version_label = f'Conduit {self.update.version}' if self.update is not None else 'Download'
+                self.status.configure(text=f'{version_label} verified. Closing Conduit and starting installer…')
+                self._install()
             else:
-                self.status.configure(text=f'Download verified: {download.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.')
+                self.action.configure(state='normal')
+                self.force_action.configure(state='normal')
+                self.status.configure(
+                    text=f'Download verified: {download.path}\nClose Conduit and run Setup to install. In-app installation requires an installed copy.'
+                )
                 self.action.configure(text='Check again', command=self.check)
 
     def _install(self):
-        if not messagebox.askyesno('Update Conduit', 'Close Conduit and disconnect active sessions to run the update installer?', parent=self):
-            return
         try:
             verified_installer(self.download)
             launch_installer(self.download)
         except Exception as error:
             self._notify_status('error')
             logger.warning('Update installation failed (%s)', type(error).__name__)
-            self.status.configure(text='Could not start the verified installer. Check for updates and download again.')
-            self.action.configure(text='Check again', command=self.check)
-            return
+            self.status.configure(text='Could not start the verified installer. Check for updates and try again.')
+            self.action.configure(text='Check again', command=self.check, state='normal')
+            self.force_action.configure(state='normal')
+            return False
+        try:
+            stop_installed_watcher_task()
+        except Exception:
+            logger.debug('Could not stop network watcher before closing for update')
         self.on_close()
+        return True
 
     def destroy(self):
         if self.timer is not None:

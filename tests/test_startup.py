@@ -130,8 +130,12 @@ class StartupTests(unittest.TestCase):
         _scheduler, folder, _registry = self.helper_context()
         for mode in ('manual', 'enable'):
             folder.DeleteTask.reset_mock()
-            with patch('app.startup._find', side_effect=[MagicMock(), MagicMock(), MagicMock()]):
+            watcher_task = MagicMock()
+            legacy_wifi_task = MagicMock()
+            with patch('app.startup._find', side_effect=[MagicMock(), watcher_task, legacy_wifi_task]):
                 self.assertEqual(run_startup_helper([mode]), 0)
+            watcher_task.Stop.assert_called_once_with(0)
+            legacy_wifi_task.Stop.assert_called_once_with(0)
             deleted = [call.args[0] for call in folder.DeleteTask.call_args_list]
             self.assertEqual(
                 deleted,
@@ -158,6 +162,9 @@ class StartupTests(unittest.TestCase):
         with patch('app.startup.task_is_owned', side_effect=_fake_owned):
             self.assertEqual(run_startup_helper(['remove']), 0)
         folder.GetTasks.assert_called_once_with(1)
+        owned_watcher.Stop.assert_called_once_with(0)
+        owned_wifi.Stop.assert_called_once_with(0)
+        owned_main.Stop.assert_not_called()
         self.assertEqual(
             checked_args,
             [
@@ -170,6 +177,18 @@ class StartupTests(unittest.TestCase):
             [call.args[0] for call in folder.DeleteTask.call_args_list],
             [owned_main.Name, owned_watcher.Name, owned_wifi.Name],
         )
+
+    def test_stop_installed_watcher_task_stops_owned_task_and_handles_missing(self):
+        from app.startup import stop_installed_watcher_task
+
+        _scheduler, _folder, _registry = self.helper_context()
+        watcher_task = MagicMock()
+        with patch('pathlib.Path.is_file', return_value=True):
+            with patch('app.startup._find', return_value=watcher_task):
+                self.assertTrue(stop_installed_watcher_task(wait_timeout=0.05))
+                watcher_task.Stop.assert_called_once_with(0)
+            with patch('app.startup._find', return_value=None):
+                self.assertFalse(stop_installed_watcher_task(wait_timeout=0.05))
 
     def test_refuses_foreign_task_and_reports_scheduler_failures(self):
         _scheduler, folder, _registry = self.helper_context()
