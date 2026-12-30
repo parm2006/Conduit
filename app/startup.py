@@ -178,8 +178,10 @@ def launch_installed_conduit_task():
     """Run the installed user's elevated Conduit launch task if present."""
     if os.name != 'nt':
         return False
+    import pythoncom
     import win32com.client
 
+    pythoncom.CoInitialize()
     try:
         executable = _installed_path()
         if not executable.is_file():
@@ -196,6 +198,8 @@ def launch_installed_conduit_task():
     except Exception:
         logging.getLogger(__name__).error('Could not launch Conduit scheduled task')
         return False
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def _stop_task(task):
@@ -209,8 +213,10 @@ def stop_installed_watcher_task(*, wait_timeout=2.0):
     """Stop the installed configured-network watcher task if present."""
     if os.name != 'nt':
         return False
+    import pythoncom
     import win32com.client
 
+    pythoncom.CoInitialize()
     try:
         executable = _installed_path()
         if not executable.is_file():
@@ -230,14 +236,18 @@ def stop_installed_watcher_task(*, wait_timeout=2.0):
     except Exception:
         logging.getLogger(__name__).debug('Could not stop Conduit network watcher task')
         return False
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def start_installed_watcher_task():
     """Start the installed configured-network watcher task if not already running."""
     if os.name != 'nt' or is_watcher_running():
         return False
+    import pythoncom
     import win32com.client
 
+    pythoncom.CoInitialize()
     try:
         executable = _installed_path()
         if not executable.is_file():
@@ -252,8 +262,10 @@ def start_installed_watcher_task():
         task.Run(None)
         return True
     except Exception:
-        logging.getLogger(__name__).debug('Could not start Conduit network watcher task')
+        logging.getLogger(__name__).warning('Could not start Conduit network watcher task')
         return False
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def run_startup_helper(arguments):
@@ -336,9 +348,10 @@ def _manage_tasks(arguments, executable, *, require_existing=False):
         security = f'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;{sid})'
 
         def register(key, definition):
-            folder.RegisterTaskDefinition(key, definition, 6, sid, None, 3, security)
+            return folder.RegisterTaskDefinition(key, definition, 6, sid, None, 3, security)
 
         secondary = None
+        registered_watcher = None
         if arguments == ['configured']:
             secondary = scheduler.NewTask(0)
             configure_network_watcher_task(secondary, executable, sid)
@@ -346,7 +359,7 @@ def _manage_tasks(arguments, executable, *, require_existing=False):
         register(name, task)
         try:
             if secondary is not None:
-                register(watcher_name, secondary)
+                registered_watcher = register(watcher_name, secondary)
             elif watcher is not None:
                 _stop_task(watcher)
                 folder.DeleteTask(watcher_name, 0)
@@ -359,19 +372,14 @@ def _manage_tasks(arguments, executable, *, require_existing=False):
             else:
                 folder.DeleteTask(name, 0)
             raise
+        # Configured-network mode must listen right away (after install, update,
+        # or a Settings change) instead of waiting for the next Windows sign-in.
+        if registered_watcher is not None and not is_watcher_running():
+            try:
+                registered_watcher.Run(None)
+            except Exception:
+                logging.getLogger(__name__).warning('Could not immediately start network watcher task')
         if require_existing:
-            if arguments == ['configured'] and not is_watcher_running():
-                try:
-                    registered_watcher = _find(
-                        folder,
-                        watcher_name,
-                        executable,
-                        '--conduit-network-watcher',
-                    )
-                    if registered_watcher is not None:
-                        registered_watcher.Run(None)
-                except Exception:
-                    logging.getLogger(__name__).debug('Could not immediately start network watcher task')
             return 0
         import winreg
 

@@ -475,7 +475,7 @@ class ConfiguredNetworkCryptoAndPresenceTests(unittest.TestCase):
                 srv_engine.stop()
                 cli_engine.stop()
 
-    def test_watcher_yields_while_gui_running_and_applies_cooldown_on_close(self):
+    def test_watcher_yields_while_gui_running_and_resumes_immediately_on_close(self):
         with tempfile.TemporaryDirectory() as tmp:
             (srv_store, _sp, _spu), _cli, network = _make_pair(tmp)
             stop = threading.Event()
@@ -531,7 +531,7 @@ class ConfiguredNetworkCryptoAndPresenceTests(unittest.TestCase):
                 t.join(timeout=2.0)
 
             self.assertEqual(started_args, [(False, "gui_closed")])
-            self.assertEqual(fake_holder["eng"].suppressed[0][0], network.network_id)
+            self.assertEqual(fake_holder["eng"].suppressed, [])
             self.assertEqual(launches, [])
 
     def test_client_ignores_other_client_and_server_ready_handles_multiple_clients_and_ip_binding(self):

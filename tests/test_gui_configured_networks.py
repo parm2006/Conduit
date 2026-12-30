@@ -184,14 +184,25 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
                 # Once enrolled -> "Configured" (disabled)
                 _make_network(store, local_id="windows:srv", role="server")
                 gui._update_configure_buttons()
-                self.assertEqual(gui.server_configure_btn.text, "Configured")
+                self.assertEqual(gui.server_configure_btn.text, "✓ Configured")
                 self.assertEqual(gui.server_configure_btn.state, "disabled")
 
-    def test_enrollment_completion_auto_enables_configured_startup(self):
+    def test_enrollment_completion_auto_enables_configured_startup_and_applies_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfiguredNetworkStore(tmp, protector=_MemoryProtector())
             net = _make_network(store, local_id="windows:srv", role="server")
+            srv_g = MachineDisplayGroup("windows:srv", "MyPC", (Display("d1", NativeRect(0, 0, 1920, 1080), 100, 0, True),))
+            cli_g = MachineDisplayGroup("windows:cli", "Laptop", (Display("d2", NativeRect(0, 0, 1920, 1080), 100, 0, True),))
+            draft = DraftTopology(
+                server_id="windows:srv",
+                machines=(PlacedMachine(srv_g, 0, 0), PlacedMachine(cli_g, 1, 0)),
+            )
+            applied = []
             gui = self._bare_gui(store)
+            gui.topology_editor = SimpleNamespace(
+                state=SimpleNamespace(draft=draft, active=None, has_unapplied_changes=True),
+                apply_current_draft=lambda: applied.append(gui._cn_auto_applying),
+            )
             gui.server = SimpleNamespace(
                 control_network=SimpleNamespace(port=28903),
                 session_registry=SimpleNamespace(ready_sessions=lambda: [SimpleNamespace(peer_identity="windows:cli")]),
@@ -203,8 +214,14 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             self.assertEqual(gui._cn_active_network_id, net.network_id)
             self.assertEqual(startup_mock.call_args_list[0].args, ("read",))
             self.assertEqual(startup_mock.call_args_list[1].args, ("configured",))
+            self.assertEqual(applied, [True])
             self.assertEqual(gui.statuses[-1][1], "green")
             self.assertEqual(gui.statuses[-1][2], OK)
+
+            gui._ensure_background_watcher = Mock()
+            with patch("app.gui.installed_startup", return_value="configured", create=True):
+                gui._auto_enable_configured_startup()
+            gui._ensure_background_watcher.assert_called_once_with()
 
     def test_init_consumes_autostart_trigger_before_idle_presence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,7 +239,7 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             )
             gui._start_idle_cn_presence.assert_not_called()
 
-    def test_manual_stop_server_suppresses_network_and_skips_burst(self):
+    def test_manual_stop_and_disconnect_keep_presence_listening_without_cooldown(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = ConfiguredNetworkStore(tmp, protector=_MemoryProtector())
             net = _make_network(store, local_id="windows:srv", role="server")
@@ -233,7 +250,18 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             gui._start_idle_cn_presence.assert_called_once_with(
                 send_initial_burst=False,
                 reason="manual_stop",
-                suppress_network_id=net.network_id,
+            )
+
+            gui._start_idle_cn_presence.reset_mock()
+            gui._cn_active_network_id = net.network_id
+            gui._cancel_client_auto_reconnect = lambda: None
+            gui._set_client_resolved_ip_hint = lambda _h: None
+            gui._selected_saved_server_mac_hint = lambda: ""
+            gui._update_swap_buttons = lambda: None
+            gui.disconnect_client()
+            gui._start_idle_cn_presence.assert_called_once_with(
+                send_initial_burst=False,
+                reason="manual_disconnect",
             )
 
     def test_auto_update_syncs_topology_enrolls_new_client_and_handles_swap_and_delete(self):

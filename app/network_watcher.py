@@ -688,9 +688,8 @@ def run_network_watcher(
                     engine.stop()
                 was_gui_running = True
             elif was_gui_running:
-                # GUI closed — resume passive listening silently with cooldown (no arrival burst).
-                for net in store.load_networks():
-                    engine.suppress_network(net.network_id, COOLDOWN_AFTER_MANUAL_STOP_SECONDS)
+                # GUI closed — resume passive listening immediately (no initial burst
+                # so closing Conduit does not force an immediate reconnect loop).
                 engine.start(send_initial_burst=False, reason="gui_closed")
                 was_gui_running = False
             elif not engine.running:

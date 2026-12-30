@@ -73,6 +73,7 @@ class StartupTests(unittest.TestCase):
             [TASK_PREFIX + 'S-1-5-21-123', NETWORK_WATCHER_PREFIX + 'S-1-5-21-123'],
         )
         folder.DeleteTask.assert_called_once_with(LEGACY_WIFI_PREFIX + 'S-1-5-21-123', 0)
+        folder.RegisterTaskDefinition.return_value.Run.assert_called_once_with(None)
 
     def test_read_reports_configured_enable_and_manual(self):
         from app.startup import installed_startup
@@ -177,6 +178,23 @@ class StartupTests(unittest.TestCase):
             [call.args[0] for call in folder.DeleteTask.call_args_list],
             [owned_main.Name, owned_watcher.Name, owned_wifi.Name],
         )
+
+    def test_start_installed_watcher_task_initializes_com_and_runs_task(self):
+        import pythoncom
+        from app.startup import start_installed_watcher_task
+
+        _scheduler, _folder, _registry = self.helper_context()
+        watcher_task = MagicMock()
+        with (
+            patch('pathlib.Path.is_file', return_value=True),
+            patch('app.startup._find', return_value=watcher_task),
+            patch.object(pythoncom, 'CoInitialize') as co_init,
+            patch.object(pythoncom, 'CoUninitialize') as co_uninit,
+        ):
+            self.assertTrue(start_installed_watcher_task())
+        co_init.assert_called_once_with()
+        watcher_task.Run.assert_called_once_with(None)
+        co_uninit.assert_called_once_with()
 
     def test_stop_installed_watcher_task_stops_owned_task_and_handles_missing(self):
         from app.startup import stop_installed_watcher_task

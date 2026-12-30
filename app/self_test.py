@@ -31,6 +31,7 @@ CRITICAL_MODULES = (
     "app.configured_networks",
     "app.network_watcher",
     "app.configured_networks_panel",
+    "app.updater",
     "app.update_panel",
     "app.update_navigation",
     "app.startup_panel",
@@ -302,6 +303,9 @@ def run_self_test(arguments: list[str] | None = None) -> int:
                 else:
                     os.environ["LOCALAPPDATA"] = previous_local_app_data
 
+            _verify_updater_helpers(tmp_path)
+            _verify_configured_network_udp(tmp_path)
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
         message = (
             "CONDUIT_SELF_TEST_OK "
@@ -314,3 +318,113 @@ def run_self_test(arguments: list[str] | None = None) -> int:
         message = "CONDUIT_SELF_TEST_FAILED\n" + traceback.format_exc()
         _write_result(args.result_file, message)
         return 1
+
+
+def _verify_updater_helpers(tmp_path: Path) -> None:
+    import hashlib
+
+    from app.updater import Download, _clean_installer_env, select_update, verified_installer
+
+    asset_name = "Conduit-v7.3.5-Setup.exe"
+    base_url = "https://github.com/parm2006/Conduit/releases/download/v7.3.5/"
+    releases = [
+        {
+            "tag_name": "v7.3.5",
+            "prerelease": False,
+            "draft": False,
+            "assets": [
+                {"name": asset_name, "size": 9, "browser_download_url": base_url + asset_name},
+                {"name": "SHA256SUMS.txt", "browser_download_url": base_url + "SHA256SUMS.txt"},
+            ],
+        }
+    ]
+    if select_update(releases, "7.3.5") is not None:
+        raise RuntimeError("select_update unexpectedly selected same version without allow_same_version")
+    forced = select_update(releases, "7.3.5", allow_same_version=True)
+    if forced is None or forced.version != "7.3.5":
+        raise RuntimeError("select_update failed to select same version for force update")
+    cleaned = _clean_installer_env({"SystemRoot": r"C:\Windows", "_MEIPASS": r"C:\Temp\_MEI1"})
+    if "_MEIPASS" in cleaned or cleaned.get("PYINSTALLER_RESET_ENVIRONMENT") != "1":
+        raise RuntimeError("_clean_installer_env did not strip PyInstaller variables")
+    fake_installer = tmp_path / asset_name
+    payload = b"installer"
+    fake_installer.write_bytes(payload)
+    download = Download(fake_installer, hashlib.sha256(payload).hexdigest(), len(payload))
+    if verified_installer(download) != fake_installer:
+        raise RuntimeError("verified_installer did not return verified installer path")
+
+
+def _free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _verify_configured_network_udp(tmp_path: Path) -> None:
+    from app.configured_networks import (
+        ConfiguredMember,
+        ConfiguredNetwork,
+        ConfiguredNetworkStore,
+        generate_network_id,
+        generate_network_key,
+    )
+    from app.network_watcher import ConfiguredNetworkPresenceEngine
+
+    srv_store = ConfiguredNetworkStore(tmp_path / "cn_srv")
+    cli_store = ConfiguredNetworkStore(tmp_path / "cn_cli")
+    _srv_priv, srv_pub = srv_store.load_or_create_signing_key()
+    _cli_priv, cli_pub = cli_store.load_or_create_signing_key()
+    network = ConfiguredNetwork(
+        network_id=generate_network_id(),
+        name="SelfTest Pair",
+        network_key=generate_network_key(),
+        port=28903,
+        members=(
+            ConfiguredMember("windows:srv", "SelfTestSrv", "server", srv_pub, "a1" * 32),
+            ConfiguredMember("windows:cli", "SelfTestCli", "client", cli_pub, "b2" * 32),
+        ),
+    )
+    srv_store.upsert_network(network)
+    cli_store.upsert_network(network)
+
+    srv_port = _free_udp_port()
+    cli_port = _free_udp_port()
+    srv_verified = threading.Event()
+    cli_verified = threading.Event()
+    srv_engine = ConfiguredNetworkPresenceEngine(
+        store=srv_store,
+        local_machine_id="windows:srv",
+        on_peer_verified=lambda _n, _m, _ip, **_kw: srv_verified.set(),
+        bind_host="127.0.0.1",
+        bind_port_override=srv_port,
+        peer_port_override=cli_port,
+        target_host="127.0.0.1",
+        allow_loopback=True,
+        enable_system_monitors=False,
+        burst_offsets=(0.0,),
+    )
+    cli_engine = ConfiguredNetworkPresenceEngine(
+        store=cli_store,
+        local_machine_id="windows:cli",
+        on_peer_verified=lambda _n, _m, _ip, **_kw: cli_verified.set(),
+        bind_host="127.0.0.1",
+        bind_port_override=cli_port,
+        peer_port_override=srv_port,
+        target_host="127.0.0.1",
+        allow_loopback=True,
+        enable_system_monitors=False,
+        burst_offsets=(0.0,),
+    )
+    try:
+        if not srv_engine.start(send_initial_burst=False, reason="self_test"):
+            raise RuntimeError("ConfiguredNetworkPresenceEngine server failed to start")
+        if not cli_engine.start(send_initial_burst=True, reason="self_test"):
+            raise RuntimeError("ConfiguredNetworkPresenceEngine client failed to start")
+        if not (srv_verified.wait(timeout=3.0) and cli_verified.wait(timeout=3.0)):
+            raise RuntimeError(
+                "Configured-network UDP mutual verification timed out "
+                f"(srv={srv_verified.is_set()}, cli={cli_verified.is_set()})"
+            )
+    finally:
+        cli_engine.stop()
+        srv_engine.stop()

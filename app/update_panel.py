@@ -53,15 +53,20 @@ class UpdatePanel(ctk.CTkFrame):
             self.after_cancel(self.timer)
             self.timer = None
         self.busy = True
-        self._notify_status('checking' if operation == 'check' else 'downloading')
-        self.action.configure(state='disabled')
-        self.force_action.configure(state='disabled')
         if operation == 'check':
+            self._notify_status('checking')
             busy_text = 'Checking GitHub…'
+        elif operation == 'install':
+            self._notify_status('downloaded')
+            busy_text = 'Starting verified installer and closing Conduit…'
         elif operation == 'force':
+            self._notify_status('downloading')
             busy_text = 'Downloading and installing latest release…' if can_install() else 'Fetching and verifying latest release…'
         else:
+            self._notify_status('downloading')
             busy_text = 'Downloading and installing…' if can_install() else 'Downloading and verifying…'
+        self.action.configure(state='disabled')
+        self.force_action.configure(state='disabled')
         self.status.configure(text=busy_text)
 
         def worker():
@@ -108,9 +113,14 @@ class UpdatePanel(ctk.CTkFrame):
             self.action.configure(state='normal')
             self.force_action.configure(state='normal')
             self._notify_status('error')
-            action_label = 'download' if operation == 'force' else operation
-            self.status.configure(text=f'Could not {action_label} the update. Check your connection and try again.')
+            if operation == 'install':
+                self.status.configure(text='Could not start the verified installer. Check for updates and try again.')
+            else:
+                action_label = 'download' if operation == 'force' else operation
+                self.status.configure(text=f'Could not {action_label} the update. Check your connection and try again.')
             self.action.configure(text='Check again', command=self.check)
+        elif operation == 'install':
+            self.on_close()
         elif operation == 'check':
             self.action.configure(state='normal')
             self.force_action.configure(state='normal')
@@ -148,7 +158,7 @@ class UpdatePanel(ctk.CTkFrame):
             if can_install():
                 version_label = f'Conduit {self.update.version}' if self.update is not None else 'Download'
                 self.status.configure(text=f'{version_label} verified. Closing Conduit and starting installer…')
-                self._install()
+                self._start('install', lambda d=download: self._stage_and_launch_installer(d))
             else:
                 self.action.configure(state='normal')
                 self.force_action.configure(state='normal')
@@ -157,10 +167,18 @@ class UpdatePanel(ctk.CTkFrame):
                 )
                 self.action.configure(text='Check again', command=self.check)
 
+    def _stage_and_launch_installer(self, download):
+        verified_installer(download)
+        launch_installer(download)
+        try:
+            stop_installed_watcher_task()
+        except Exception:
+            logger.debug('Could not stop network watcher before closing for update')
+        return True
+
     def _install(self):
         try:
-            verified_installer(self.download)
-            launch_installer(self.download)
+            self._stage_and_launch_installer(self.download)
         except Exception as error:
             self._notify_status('error')
             logger.warning('Update installation failed (%s)', type(error).__name__)
@@ -168,10 +186,6 @@ class UpdatePanel(ctk.CTkFrame):
             self.action.configure(text='Check again', command=self.check, state='normal')
             self.force_action.configure(state='normal')
             return False
-        try:
-            stop_installed_watcher_task()
-        except Exception:
-            logger.debug('Could not stop network watcher before closing for update')
         self.on_close()
         return True
 

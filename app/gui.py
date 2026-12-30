@@ -65,7 +65,7 @@ from app.windows_displays import (
     display_group_from_message,
 )
 from app.machine_identity import windows_machine_id
-from app.startup import acquire_running_marker, release_running_marker
+from app.startup import acquire_running_marker, release_running_marker, start_installed_watcher_task
 from app.window_icon import (
     apply_win32_window_icons,
     apply_window_icon,
@@ -819,6 +819,25 @@ class ConduitGUI(ctk.CTk):
         self.update_panel = self.update_navigation.panel
         self._prewarm_timer = self.after(250, self._start_runtime_prewarm)
         self._cn_init_timer = self.after(300, self._init_configured_networks)
+        self._ensure_background_watcher()
+
+    def _ensure_background_watcher(self):
+        """Keep the installed configured-network watcher alive whenever Conduit opens.
+
+        The watcher yields while this window runs and takes over again as soon
+        as Conduit closes, so peers can wake this PC without opening the app.
+        """
+        if not getattr(sys, "frozen", False):
+            return
+
+        def _start():
+            try:
+                if start_installed_watcher_task():
+                    logger.info("Configured-network background watcher started.")
+            except Exception as error:
+                logger.warning("Could not start configured-network watcher (%s)", error_name(error))
+
+        threading.Thread(target=_start, name="conduit-watcher-start", daemon=True).start()
 
     def _start_runtime_prewarm(self):
         self._prewarm_timer = None
@@ -2123,9 +2142,6 @@ class ConduitGUI(ctk.CTk):
         return session_ids
 
     def stop_server(self):
-        stopped_cn_id = self.__dict__.get("_cn_active_network_id") or (
-            getattr(self.server, "configured_network_id", None) if self.server is not None else None
-        )
         self._cn_active_network_id = None
         self._cn_pending_topology = None
         self._cn_auto_connecting = False
@@ -2178,7 +2194,6 @@ class ConduitGUI(ctk.CTk):
             self._start_idle_cn_presence(
                 send_initial_burst=False,
                 reason="manual_stop",
-                suppress_network_id=stopped_cn_id,
             )
 
     def _stop_server_for_role_swap(self, server):
@@ -2233,13 +2248,8 @@ class ConduitGUI(ctk.CTk):
         if target_client is not None and self.client is not target_client:
             return
         manual_disconnect = target_client is None
-        stopped_cn_id = None
         if manual_disconnect:
             self._cancel_cn_auto_connect()
-            stopped_cn_id = self.__dict__.get("_cn_active_network_id")
-            if stopped_cn_id is None and self.client is not None:
-                cn = getattr(self.client, "configured_network", None)
-                stopped_cn_id = cn.network_id if cn is not None else None
             self._cn_active_network_id = None
             self._cn_auto_connecting = False
             self._is_reloading = False
@@ -2270,7 +2280,6 @@ class ConduitGUI(ctk.CTk):
                 self._start_idle_cn_presence(
                     send_initial_burst=False,
                     reason="manual_disconnect",
-                    suppress_network_id=stopped_cn_id,
                 )
 
     def reconnect_client(self):
@@ -4420,7 +4429,7 @@ class ConduitGUI(ctk.CTk):
             if show_server:
                 matched = self._current_configured_network_match()
                 if matched is not None:
-                    server_btn.configure(text="Configured", state="disabled")
+                    server_btn.configure(text="✓ Configured", state="disabled")
                 else:
                     server_btn.configure(text="Configure Network", state="disabled" if configuring else "normal")
                 server_btn.pack(side="left", padx=4)
@@ -4437,7 +4446,7 @@ class ConduitGUI(ctk.CTk):
             if show_client:
                 matched = self._current_configured_network_match()
                 if matched is not None:
-                    client_btn.configure(text="Configured", state="disabled")
+                    client_btn.configure(text="✓ Configured", state="disabled")
                 else:
                     client_btn.configure(text="Configure Network", state="disabled" if configuring else "normal")
                 client_btn.pack(side="left", padx=4)
@@ -4447,8 +4456,11 @@ class ConduitGUI(ctk.CTk):
     def _auto_enable_configured_startup(self):
         try:
             startup_fn = _resolve("installed_startup")
-            if startup_fn("read") == "manual":
+            mode = startup_fn("read")
+            if mode == "manual":
                 startup_fn("configured")
+            elif mode == "configured":
+                self._ensure_background_watcher()
         except Exception:
             pass
 
@@ -4469,6 +4481,7 @@ class ConduitGUI(ctk.CTk):
             self._cn_configure_in_progress = True
             self._update_configure_buttons()
             self._set_status("Status: Configuring network keys...", "orange", error_code=OK)
+            logger.info("Configure Network started on Server (%d ready Client(s)).", len(sessions))
             editor = self.__dict__.get("topology_editor")
             topology_obj = None
             if editor is not None:
@@ -4498,6 +4511,7 @@ class ConduitGUI(ctk.CTk):
             self._cn_configure_in_progress = True
             self._update_configure_buttons()
             self._set_status("Status: Requesting network configuration from Server...", "orange", error_code=OK)
+            logger.info("Configure Network requested from Client.")
             sent = client.request_configured_network()
             if not sent:
                 self._cn_configure_in_progress = False
@@ -4530,6 +4544,7 @@ class ConduitGUI(ctk.CTk):
         self._cn_configure_in_progress = True
         self._update_configure_buttons()
         self._set_status("Status: Client requested network configuration...", "orange", error_code=OK)
+        logger.info("Configure Network requested by a Client; enrolling.")
         editor = self.__dict__.get("topology_editor")
         topology_obj = None
         if editor is not None:
@@ -4557,6 +4572,11 @@ class ConduitGUI(ctk.CTk):
             return
         self._cn_configure_in_progress = False
         if success and network is not None:
+            logger.info(
+                "Configured network saved on Server (name=%r, members=%d).",
+                network.name,
+                len(network.members),
+            )
             self._cn_active_network_id = network.network_id
             self._auto_enable_configured_startup()
             self._update_configure_buttons()
@@ -4566,8 +4586,27 @@ class ConduitGUI(ctk.CTk):
                 "green",
                 error_code=OK,
             )
+            editor = self.__dict__.get("topology_editor")
+            if editor is not None and hasattr(editor, "apply_current_draft"):
+                state = getattr(editor, "state", None)
+                draft = getattr(state, "draft", None)
+                active = getattr(state, "active", None)
+                needs_apply = (
+                    draft is not None
+                    and len(draft.machines) >= 2
+                    and (
+                        active is None
+                        or len(active.machines) < 2
+                        or getattr(state, "has_unapplied_changes", False)
+                    )
+                )
+                if needs_apply and draft.validate().is_valid:
+                    logger.info("Auto-applying topology layout after Configure Network.")
+                    self._cn_auto_applying = True
+                    editor.apply_current_draft()
             return
         self._update_configure_buttons()
+        logger.warning("Configure Network failed on Server: %s", error_msg or "unknown error")
         self._set_status(
             f"Status: Could not configure network.\n{error_msg or 'Try again.'}",
             "red",
@@ -4781,6 +4820,7 @@ class ConduitGUI(ctk.CTk):
         if self.client is not source:
             return
         silent = bool(getattr(source, "_last_cn_enroll_silent", False))
+        logger.info("Configured network saved on Client (name=%r, silent=%s).", network.name, silent)
         self._cn_configure_in_progress = False
         self._cn_active_network_id = network.network_id
         self._update_configure_buttons()
@@ -4796,6 +4836,7 @@ class ConduitGUI(ctk.CTk):
     def _on_client_configured_network_rejected(self, source, reason):
         if self.client is not source:
             return
+        logger.warning("Configure Network rejected on Client (%s).", reason)
         self._cn_configure_in_progress = False
         self._update_configure_buttons()
         self._set_status(
