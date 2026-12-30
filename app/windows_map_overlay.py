@@ -88,3 +88,64 @@ class WindowsMapOverlay:
         if self.hwnd is not None:
             win32gui.DestroyWindow(self.hwnd)
             self.hwnd = None
+
+
+class LayoutFlashOverlay:
+    """Lazy, click-through top-of-screen layout flash that auto-hides permanently."""
+
+    def __init__(self, root, *, overlay_factory=None):
+        self.root = root
+        self._overlay_factory = overlay_factory
+        self._overlay = None
+        self._hide_after = None
+
+    def flash(
+        self,
+        cells,
+        active,
+        primary_rect,
+        *,
+        duration_ms=None,
+        caption=None,
+    ):
+        from app.remote_map import (
+            LAYOUT_FLASH_CAPTION,
+            LAYOUT_FLASH_DURATION_MS,
+            layout_flash_position,
+            render_layout_flash,
+        )
+
+        self.hide()
+        if not cells:
+            return False
+        effective_duration = LAYOUT_FLASH_DURATION_MS if duration_ms is None else int(duration_ms)
+        effective_caption = LAYOUT_FLASH_CAPTION if caption is None else caption
+        side = max(120, min(220, round((primary_rect[2] - primary_rect[0]) * 0.10)))
+        image = render_layout_flash(cells, active, side, caption=effective_caption)
+        position = layout_flash_position(primary_rect, image.size)
+        overlay = (self._overlay_factory or WindowsMapOverlay)()
+        overlay.update(image, position)
+        overlay.show()
+        self._overlay = overlay
+        self._hide_after = self.root.after(effective_duration, self.hide)
+        return True
+
+    def hide(self):
+        token = self._hide_after
+        self._hide_after = None
+        if token is not None:
+            try:
+                self.root.after_cancel(token)
+            except Exception:
+                pass
+        overlay = self._overlay
+        self._overlay = None
+        if overlay is not None:
+            try:
+                overlay.hide()
+            except Exception:
+                pass
+            try:
+                overlay.close()
+            except Exception:
+                pass

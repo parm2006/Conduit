@@ -505,7 +505,10 @@ class SecureControlConnectionTests(unittest.TestCase):
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+        from app.wire_stealth import send_tcp_knock
+
         raw = socket.create_connection(("127.0.0.1", self.server.port), timeout=1)
+        send_tcp_knock(raw, "control")
         stalled = context.wrap_socket(raw, server_hostname="127.0.0.1")
         try:
             client, result = self.connect()

@@ -16,6 +16,7 @@ CONDUIT_FIREWALL_RULE_NAMES = (
     CONDUIT_FIREWALL_TCP_RULE_NAME,
     CONDUIT_FIREWALL_UDP_RULE_NAME,
 )
+CONDUIT_FIREWALL_ALLOWED_PROFILES = frozenset({"domain", "private", "public"})
 
 
 def current_process_executable():
@@ -160,7 +161,7 @@ def remote_scope_may_overlap_local_subnet(addresses):
     return any(not _scope_is_loopback_only(scope) for scope in scopes)
 
 
-def block_rule_conflicts(spec, observed):
+def block_rule_conflicts(spec, observed, active_profiles=None):
     if not observed.enabled:
         return False
     if str(observed.direction).casefold() != "inbound":
@@ -176,7 +177,12 @@ def block_rule_conflicts(spec, observed):
     ):
         return False
     profiles = {str(profile).casefold() for profile in observed.profiles}
-    if "private" not in profiles and "all" not in profiles:
+    target_profiles = (
+        {str(profile).casefold() for profile in active_profiles}
+        if active_profiles is not None
+        else CONDUIT_FIREWALL_ALLOWED_PROFILES
+    )
+    if "all" not in profiles and not (profiles & target_profiles):
         return False
     if not remote_scope_may_overlap_local_subnet(
         observed.remote_addresses
@@ -210,16 +216,15 @@ def evaluate_effective_firewall(
     normalized_profiles = {
         str(profile).casefold() for profile in active_profiles
     }
-    if "private" not in normalized_profiles:
-        return FirewallInspection(
-            FirewallState.PUBLIC_ONLY,
-            "private_profile_inactive",
-        )
 
     conflicts = []
     try:
         for rule in block_rules:
-            if block_rule_conflicts(spec, rule):
+            if block_rule_conflicts(
+                spec,
+                rule,
+                active_profiles=normalized_profiles,
+            ):
                 conflicts.append(rule)
     except (AttributeError, TypeError, ValueError):
         return FirewallInspection(
@@ -227,14 +232,20 @@ def evaluate_effective_firewall(
             "block_rule_unreadable",
         )
 
-    if not conflicts:
-        return allow_inspection
+    if conflicts:
+        return FirewallInspection(
+            FirewallState.CONFLICT,
+            "block_conflict",
+            conflict_count=len(conflicts),
+        )
 
-    return FirewallInspection(
-        FirewallState.CONFLICT,
-        "block_conflict",
-        conflict_count=len(conflicts),
-    )
+    if normalized_profiles == {"public"}:
+        return FirewallInspection(
+            FirewallState.PUBLIC_ONLY,
+            "public_network_warning",
+        )
+
+    return allow_inspection
 
 
 def compare_firewall_rule(spec, observed, protocol="tcp"):
@@ -263,7 +274,7 @@ def compare_firewall_rule(spec, observed, protocol="tcp"):
                 spec.executable_path,
             ),
         ),
-        ("profiles", observed.profiles == frozenset({"private"})),
+        ("profiles", observed.profiles == CONDUIT_FIREWALL_ALLOWED_PROFILES),
         (
             "remote_addresses",
             observed.remote_addresses == frozenset({"localsubnet"}),

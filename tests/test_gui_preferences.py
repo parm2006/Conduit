@@ -615,9 +615,9 @@ class SuccessfulRoleTimingTests(unittest.TestCase):
 
         self.assertIn(spec.executable_path, message)
         self.assertIn("28903-28905", message)
-        self.assertIn("Private", message)
         self.assertIn("LocalSubnet", message)
-        self.assertIn("Public networks remain blocked", message)
+        self.assertIn("Private, Domain, and Public", message)
+        self.assertIn("Internet traffic stays blocked", message)
         self.assertIn("other Python applications may share", message)
 
     def test_server_and_client_base_port_parser_reserves_three_lanes(self):
@@ -685,7 +685,7 @@ class SuccessfulRoleTimingTests(unittest.TestCase):
                 "Repair",
             ),
             FirewallState.PUBLIC_ONLY: (
-                "Firewall: Blocked on Public network",
+                "Firewall: Ready (Public Wi-Fi)",
                 "View help",
             ),
             FirewallState.MANAGED: (

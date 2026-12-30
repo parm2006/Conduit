@@ -150,7 +150,7 @@ class UpdateNavigationTests(unittest.TestCase):
         self.assertIs(nav.panel.master, nav.menu)
         self.assertEqual(nav.panel.cget('fg_color'), 'transparent')
         self.assertEqual(nav.back.pack_info()['anchor'], 'e')
-        for title in ('Startup', 'Machine info', 'Remote video', 'Browser handoff'):
+        for title in ('Configured networks', 'Startup', 'Machine info', 'Remote video', 'Browser handoff'):
             nav.categories[title].invoke()
             self.assertFalse(nav.menu.winfo_manager())
             self.assertTrue(nav.sections[title].winfo_manager())
@@ -199,20 +199,20 @@ class UpdateNavigationTests(unittest.TestCase):
 
     @patch('app.startup_panel.installed_startup')
     def test_edit_startup_without_running_setup(self, installed):
-        installed.side_effect = [('wifi', ['Office']), 0, ('manual', [])]
+        installed.side_effect = ['configured', 0, 'manual']
         nav = self.navigation
         nav.show()
         nav.open_section('Startup')
         panel = nav.active
-        self.assertEqual(panel.names, ['Office'])
+        self.assertEqual(panel.choice.get(), 'Configured networks only')
         self.assertTrue(panel.enabled.get())
         panel.enabled.set(False)
         panel.save.invoke()
-        installed.assert_called_with('manual', networks=['Office'])
+        installed.assert_called_with('manual')
         nav.go_back()
         nav.open_section('Startup')
         self.assertFalse(panel.enabled.get())
-        self.assertEqual(panel.names, [])
+        self.assertEqual(panel.choice.get(), 'Configured networks only')
 
     def test_back_preserves_each_selected_role_and_existing_widgets(self):
         for role in ('Server (Host)', 'Client'):

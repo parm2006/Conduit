@@ -49,7 +49,7 @@ _DISPLAY = {
         "Ready",
         "green",
         None,
-        "Conduit is allowed on private local networks.",
+        "Conduit is allowed on local networks (LocalSubnet only).",
     ),
     FirewallState.MISSING: FirewallDisplay(
         "Setup required",
@@ -76,10 +76,11 @@ _DISPLAY = {
         "Another Windows Firewall rule blocks incoming Conduit connections.",
     ),
     FirewallState.PUBLIC_ONLY: FirewallDisplay(
-        "Blocked on Public network",
+        "Ready (Public Wi-Fi)",
         "orange",
         "View help",
-        "Conduit accepts incoming connections only on Private networks.",
+        "Conduit is allowed on this Public local network (LocalSubnet only). "
+        "Use a Configured Network or strong password on shared Wi-Fi.",
     ),
     FirewallState.MANAGED: FirewallDisplay(
         "Managed by administrator",
@@ -179,6 +180,7 @@ class FirewallOnboarding:
         elif self.inspection.state in {
             FirewallState.READY,
             FirewallState.DEVELOPMENT,
+            FirewallState.PUBLIC_ONLY,
         }:
             outcome = FirewallSetupOutcome.READY
         else:

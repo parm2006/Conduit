@@ -98,7 +98,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             Protocol=6,
             LocalPorts="5000-5002",
             ApplicationName=r"C:\Program Files\Conduit\Conduit.exe",
-            Profiles=2,
+            Profiles=7,
             RemoteAddresses="LocalSubnet",
             EdgeTraversal=False,
         )
@@ -110,7 +110,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             Protocol=17,
             LocalPorts="5003",
             ApplicationName=r"C:\Program Files\Conduit\Conduit.exe",
-            Profiles=2,
+            Profiles=7,
             RemoteAddresses="LocalSubnet",
             EdgeTraversal=False,
         )
@@ -197,7 +197,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             Protocol=256,
             LocalPorts="5001",
             ApplicationName=r"C:\Program Files\Conduit\Conduit.exe",
-            Profiles=2,
+            Profiles=7,
             RemoteAddresses="LocalSubnet",
             EdgeTraversal=False,
         )
@@ -259,14 +259,14 @@ class WindowsFirewallBackendTests(unittest.TestCase):
 
         self.assertEqual(result.state, FirewallState.READY)
 
-    def test_public_only_active_profile_never_reports_ready(self):
+    def test_public_only_active_profile_reports_public_warning(self):
         self.add_matching_allow()
         self.policy.CurrentProfileTypes = 4
 
         result = self.backend.inspect(self.spec)
 
         self.assertEqual(result.state, FirewallState.PUBLIC_ONLY)
-        self.assertEqual(result.reason_code, "private_profile_inactive")
+        self.assertEqual(result.reason_code, "public_network_warning")
 
     def test_malformed_matching_block_never_reports_ready(self):
         self.add_matching_allow()
@@ -307,7 +307,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             Protocol=6,
             LocalPorts="5000-5002",
             ApplicationName=r"C:\Program Files\Conduit\Conduit.exe",
-            Profiles=2,
+            Profiles=7,
             RemoteAddresses="LocalSubnet",
             EdgeTraversal=False,
         )
@@ -319,7 +319,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             Protocol=17,
             LocalPorts="5003",
             ApplicationName=r"C:\Program Files\Conduit\Conduit.exe",
-            Profiles=2,
+            Profiles=7,
             RemoteAddresses="LocalSubnet",
             EdgeTraversal=False,
         )
@@ -345,7 +345,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             tcp_rule.ApplicationName,
             r"C:\Program Files\Conduit\Conduit.exe",
         )
-        self.assertEqual(tcp_rule.Profiles, 2)
+        self.assertEqual(tcp_rule.Profiles, 7)
         self.assertEqual(tcp_rule.RemoteAddresses, "LocalSubnet")
         self.assertFalse(tcp_rule.EdgeTraversal)
         self.assertEqual(tcp_rule.Grouping, "Conduit")
@@ -361,7 +361,7 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             udp_rule.ApplicationName,
             r"C:\Program Files\Conduit\Conduit.exe",
         )
-        self.assertEqual(udp_rule.Profiles, 2)
+        self.assertEqual(udp_rule.Profiles, 7)
         self.assertEqual(udp_rule.RemoteAddresses, "LocalSubnet")
         self.assertFalse(udp_rule.EdgeTraversal)
         self.assertEqual(udp_rule.Grouping, "Conduit")
@@ -546,7 +546,8 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             calls += 1
             if calls == 1:
                 return self.policy
-            return FakePolicy(self.rules, current_profiles=4)
+            stale.RemoteAddresses = "*"
+            return self.policy
 
         backend = WindowsFirewallBackend(
             policy_factory=policy_factory,
@@ -573,7 +574,8 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             calls += 1
             if calls == 1:
                 return self.policy
-            return FakePolicy(self.rules, current_profiles=4)
+            stale.RemoteAddresses = "*"
+            return self.policy
 
         backend = WindowsFirewallBackend(
             policy_factory=policy_factory,
@@ -585,14 +587,15 @@ class WindowsFirewallBackendTests(unittest.TestCase):
         self.assertEqual(result.state, FirewallState.UNAVAILABLE)
         self.assertEqual(result.reason_code, "rollback_failed")
 
-    def test_repair_on_public_creates_private_allow_without_disabling_block(self):
+    def test_repair_on_public_creates_local_allow_and_disables_matching_block(self):
         self.policy.CurrentProfileTypes = 4
         conflict = self.add_matching_block()
+        conflict.Profiles = 4
 
         result = self.backend.repair(self.spec)
 
         self.assertEqual(result.state, FirewallState.PUBLIC_ONLY)
-        self.assertTrue(conflict.Enabled)
+        self.assertFalse(conflict.Enabled)
         self.assertEqual(len(self.rules.added), 2)
         self.assertIn(CONDUIT_FIREWALL_TCP_RULE_NAME, self.rules.items)
         self.assertIn(CONDUIT_FIREWALL_UDP_RULE_NAME, self.rules.items)
@@ -629,7 +632,8 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             calls += 1
             if calls == 1:
                 return self.policy
-            return FakePolicy(self.rules, current_profiles=4)
+            self.rules.items[CONDUIT_FIREWALL_TCP_RULE_NAME].RemoteAddresses = "*"
+            return self.policy
 
         backend = WindowsFirewallBackend(
             policy_factory=policy_factory,
@@ -655,7 +659,8 @@ class WindowsFirewallBackendTests(unittest.TestCase):
             calls += 1
             if calls == 1:
                 return self.policy
-            return FakePolicy(self.rules, current_profiles=4)
+            self.rules.items[CONDUIT_FIREWALL_TCP_RULE_NAME].RemoteAddresses = "*"
+            return self.policy
 
         backend = WindowsFirewallBackend(
             policy_factory=policy_factory,

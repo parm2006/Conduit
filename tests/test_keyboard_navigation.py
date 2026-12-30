@@ -214,16 +214,13 @@ class MainKeyboardTests(unittest.TestCase):
             nav.open_section('Startup')
             sp = nav.sections['Startup']
             sp.enabled.set(True)
-            sp.choice.set('Specific networks only')
-            sp.names = ['HomeWiFi']
+            sp.choice.set('Configured networks only')
             sp.save.configure(state='normal')
             sp.refresh()
             root.update()
             startup_controls = _visual_order(_visible_controls(root))
             self.assertEqual(startup_controls[0].cget('text'), 'Open on startup')
             self.assertIs(startup_controls[1], sp.choice)
-            self.assertIn(sp.entry, startup_controls)
-            self.assertIn(sp.current, startup_controls)
             self.assertIn(sp.save, startup_controls)
             self.assertIs(startup_controls[-1], nav.back)
         finally:

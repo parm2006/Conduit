@@ -13,6 +13,11 @@ from app.network import _tls_client_context
 from app.machine_identity import windows_machine_id
 from app.safe_errors import error_name
 from app.session import SessionAuthenticationError, SessionRegistry
+from app.wire_stealth import (
+    PeerAuthGuard,
+    recv_and_verify_tcp_knock,
+    send_tcp_knock,
+)
 
 from .protocol import (
     MAX_METADATA_SIZE,
@@ -265,6 +270,7 @@ class FileLaneClient(_FileLane):
         context = _tls_client_context()
         try:
             raw_sock.settimeout(timeout)
+            send_tcp_knock(raw_sock, "file")
             secure_sock = context.wrap_socket(raw_sock, server_hostname=host)
             logger.info("[file-lane] TLS wrap successful; authenticating token...")
             authenticate_client_connection(
@@ -331,6 +337,7 @@ class FileLaneServer:
         handshake_timeout=8.0,
         auth_timeout=15.0,
         coordinator=None,
+        auth_guard=None,
     ):
         self.host = host
         self.port = port
@@ -342,6 +349,9 @@ class FileLaneServer:
         self._candidate_sockets = set()
         self._offers = {}
         self.coordinator = coordinator
+        self.auth_guard = auth_guard if auth_guard is not None else PeerAuthGuard()
+        self._knock_nonces = {}
+        self._knock_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._callbacks = {}
         self.connections = {}
@@ -465,6 +475,10 @@ class FileLaneServer:
                 continue
             except OSError:
                 break
+            allowed, _reason, _rem = self.auth_guard.check_allowed(address[0])
+            if not allowed:
+                self._close(raw_sock)
+                continue
             _configure_file_socket(raw_sock)
             if not self._candidate_slots.acquire(blocking=False):
                 self._close(raw_sock)
@@ -490,6 +504,15 @@ class FileLaneServer:
         secure_sock = None
         try:
             raw_sock.settimeout(self.handshake_timeout)
+            if not recv_and_verify_tcp_knock(
+                raw_sock,
+                "file",
+                seen_nonces=self._knock_nonces,
+                lock=self._knock_lock,
+            ):
+                self.auth_guard.record_probe_failure(address[0])
+                self._close(raw_sock)
+                return
             secure_sock = self._context.wrap_socket(raw_sock, server_side=True)
             with self._candidate_lock:
                 self._candidate_sockets.discard(raw_sock)
@@ -538,6 +561,7 @@ class FileLaneServer:
                     previous.close()
             with self._candidate_lock:
                 self._candidate_sockets.discard(secure_sock)
+            self.auth_guard.record_success(address[0])
             logger.info("[file-lane] Server authenticated candidate from %s successfully", address)
             connection._trigger_callbacks(
                 "connected",
@@ -548,6 +572,13 @@ class FileLaneServer:
                 args=(secure_sock, generation),
                 daemon=True,
             ).start()
+        except AuthenticationError as error:
+            self.auth_guard.record_auth_failure(address[0])
+            logger.error("[file-lane] Candidate failed authentication (%s)", error_name(error))
+            if secure_sock is not None:
+                self._close(secure_sock)
+            else:
+                self._close(raw_sock)
         except Exception as error:
             logger.error("[file-lane] Candidate failed authentication (%s)", error_name(error))
             if secure_sock is not None:

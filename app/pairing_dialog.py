@@ -7,9 +7,7 @@ import tkinter as tk
 
 import customtkinter as ctk
 from app.keyboard_navigation import install_keyboard_navigation
-
-from app.crypto import pairing_code_from_fingerprint
-from app.network import PairingTimeout
+from app.window_icon import apply_window_icon
 
 
 PAIRING_CODE_COLOR = "white"
@@ -83,6 +81,8 @@ class PairingPrompt:
 
     @classmethod
     def from_peer(cls, fingerprint, peer):
+        from app.crypto import pairing_code_from_fingerprint
+
         return cls(
             code=pairing_code_from_fingerprint(fingerprint),
             server=peer.canonical,
@@ -96,6 +96,7 @@ class PairingDialog:
         self.prompt = prompt
         self.decision = decision
         self.window = ctk.CTkToplevel(root)
+        apply_window_icon(self.window)
         install_keyboard_navigation(self.window)
         self.window.title("Conduit security check")
         self.window.geometry("520x360")
@@ -223,6 +224,8 @@ class PairingApprovalController:
         self._active_dialog = None
 
     def request(self, fingerprint, peer):
+        from app.network import PairingTimeout
+
         prompt = PairingPrompt.from_peer(fingerprint, peer)
         decision = PairingDecision()
         with self._lock:

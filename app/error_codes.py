@@ -27,6 +27,7 @@ PAIRING_IDENTITY_CLEAR_FAILED = "21"
 REMOTE_VIDEO_UNAVAILABLE = "22"
 ROLE_SWAP_UNAVAILABLE = "23"
 ROLE_SWAP_FAILED = "24"
+CONFIGURED_NETWORK_FAILED = "25"
 
 
 def format_error_code(error_code=UNKNOWN, client_name=None, client_specific=False):

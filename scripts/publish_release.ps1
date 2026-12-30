@@ -136,7 +136,8 @@ try {
 
     $BuildDir = Join-Path $RepoRoot "build"
     $DistDir = Join-Path $RepoRoot "dist"
-    $Executable = Join-Path $DistDir "Conduit-v$ProductVersion.exe"
+    $ConduitBundleDir = Join-Path $DistDir "Conduit-v$ProductVersion"
+    $Executable = Join-Path $ConduitBundleDir "Conduit.exe"
     $Launcher = Join-Path $DistDir "ConduitLauncher.exe"
     $BrowserHost = Join-Path $DistDir "ConduitBrowserHost.exe"
     $Installer = Join-Path $DistDir "Conduit-v$ProductVersion-Setup.exe"
@@ -195,6 +196,15 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Windows Defender scan failed for $ResolvedBinary with exit code $LASTEXITCODE."
         }
+    }
+    if (-not (Test-Path -LiteralPath $ConduitBundleDir -PathType Container)) {
+        throw "Required runtime bundle directory for Windows Defender scan is missing: $ConduitBundleDir"
+    }
+    $ResolvedBundleDir = (Resolve-Path -LiteralPath $ConduitBundleDir).Path
+    Write-Host "Scanning runtime bundle recursively with MpCmdRun.exe: $ResolvedBundleDir"
+    & $MpCmdRun -Scan -ScanType 3 -File $ResolvedBundleDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows Defender scan failed for $ResolvedBundleDir with exit code $LASTEXITCODE."
     }
 
     # Validate RELEASE_MANIFEST.txt

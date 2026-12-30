@@ -1,7 +1,9 @@
 import customtkinter as ctk
 from app.keyboard_navigation import install_keyboard_navigation
+import importlib
 import logging
 import queue
+import secrets
 import socket
 import sys
 import threading
@@ -10,11 +12,7 @@ import uuid
 from pathlib import Path
 from tkinter import messagebox
 
-from app.server import ConduitServer
-from app.client import ConduitClient
 from app.file_transfer.toast import TransferToast
-from app.crypto import certificate_fingerprint, load_identity, pairing_code_from_fingerprint
-from app.trust import PeerTrustStore
 from app.pairing_dialog import PairingApprovalController
 from app.safe_errors import error_name, public_error_message
 from app.error_codes import (
@@ -27,6 +25,7 @@ from app.error_codes import (
     CLIENT_TOPOLOGY_DISCONNECTED,
     CLIENT_TOPOLOGY_POSITION_UNAVAILABLE,
     CLIENT_TOPOLOGY_REJECTED,
+    CONFIGURED_NETWORK_FAILED,
     FIREWALL_ACTION_CANCELLED,
     FIREWALL_ACTION_FAILED,
     FIREWALL_START_CANCELLED,
@@ -45,17 +44,6 @@ from app.error_codes import (
     format_error_code,
 )
 from app.preferences import UserPreferences
-from app.machine_network import (
-    is_lan_ipv4,
-    local_mac_for_ip,
-    normalize_mac,
-    resolve_saved_machine_ip,
-)
-from app.role_swap import (
-    build_swap_layout_plan,
-    swap_layout_plan_to_message,
-    verify_swap_peer_trust,
-)
 from app.ports import DEFAULT_BASE_PORT
 from app.version import PRODUCT_NAME, PRODUCT_VERSION
 from app.global_hotkey import GlobalHotkeyMonitor
@@ -77,10 +65,58 @@ from app.windows_displays import (
     display_group_from_message,
 )
 from app.machine_identity import windows_machine_id
-from app.session import CandidateDecision, PENDING_CLIENT_COLOR
 from app.startup import acquire_running_marker, release_running_marker
+from app.window_icon import (
+    apply_win32_window_icons,
+    apply_window_icon,
+    set_process_app_user_model_id,
+)
 
 logger = logging.getLogger(__name__)
+
+_LAZY_IMPORTS = {
+    "ConduitServer": ("app.server", "ConduitServer"),
+    "ConduitClient": ("app.client", "ConduitClient"),
+    "certificate_fingerprint": ("app.crypto", "certificate_fingerprint"),
+    "load_identity": ("app.crypto", "load_identity"),
+    "pairing_code_from_fingerprint": ("app.crypto", "pairing_code_from_fingerprint"),
+    "PeerTrustStore": ("app.trust", "PeerTrustStore"),
+    "build_swap_layout_plan": ("app.role_swap", "build_swap_layout_plan"),
+    "swap_layout_plan_to_message": ("app.role_swap", "swap_layout_plan_to_message"),
+    "verify_swap_peer_trust": ("app.role_swap", "verify_swap_peer_trust"),
+    "CandidateDecision": ("app.session", "CandidateDecision"),
+    "PENDING_CLIENT_COLOR": ("app.session", "PENDING_CLIENT_COLOR"),
+    "is_lan_ipv4": ("app.machine_network", "is_lan_ipv4"),
+    "local_mac_for_ip": ("app.machine_network", "local_mac_for_ip"),
+    "normalize_mac": ("app.machine_network", "normalize_mac"),
+    "resolve_saved_machine_ip": ("app.machine_network", "resolve_saved_machine_ip"),
+    "ConfiguredNetworkStore": ("app.configured_networks", "ConfiguredNetworkStore"),
+    "COOLDOWN_AFTER_MANUAL_STOP_SECONDS": ("app.configured_networks", "COOLDOWN_AFTER_MANUAL_STOP_SECONDS"),
+    "deserialize_topology_for_network": ("app.configured_networks", "deserialize_topology_for_network"),
+    "serialize_topology_for_network": ("app.configured_networks", "serialize_topology_for_network"),
+    "ConfiguredNetworkPresenceEngine": ("app.network_watcher", "ConfiguredNetworkPresenceEngine"),
+    "installed_startup": ("app.startup", "installed_startup"),
+    "LayoutFlashOverlay": ("app.windows_map_overlay", "LayoutFlashOverlay"),
+    "serialize_layout_flash_cells": ("app.remote_map", "serialize_layout_flash_cells"),
+    "parse_layout_flash_cells": ("app.remote_map", "parse_layout_flash_cells"),
+    "LAYOUT_FLASH_DURATION_MS": ("app.remote_map", "LAYOUT_FLASH_DURATION_MS"),
+}
+
+
+def __getattr__(name):
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _resolve(name):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 def configure_main_window(window):
     if getattr(sys, "frozen", False) and Path(sys.executable).stem.casefold() == "conduit-keyboard-video":
@@ -189,11 +225,14 @@ def write_status_message(widget, message, color="gray", white_text=None, show_ip
 
 def _firewall_scope_text(spec):
     message = (
-        "Allow Conduit Server on private local networks?\n\n"
+        "Allow Conduit Server on local networks?\n\n"
         f"Windows will allow this Conduit executable to receive TCP "
         f"connections on ports {spec.tcp_ports} and UDP video streaming on "
-        f"port {spec.udp_ports} from devices on your local network. Public "
-        "networks remain blocked."
+        f"port {spec.udp_ports} from devices on your local subnet across "
+        "Private, Domain, and Public networks. Internet traffic stays blocked.\n\n"
+        "On shared Public Wi-Fi, use a Configured Network or a strong password. "
+        "All handshakes are encrypted and repeated failed attempts trigger "
+        "temporary IP blocking."
     )
     if spec.development_scope:
         message += (
@@ -213,8 +252,8 @@ def _firewall_conflict_text(spec):
         f"Executable: {spec.executable_path}\n"
         f"TCP ports: {spec.tcp_ports}\n"
         f"UDP stream port: {spec.udp_ports}\n"
-        "Scope: Private networks and LocalSubnet only. Public networks remain "
-        "blocked."
+        "Scope: Private, Domain, and Public networks (LocalSubnet only). "
+        "Internet traffic stays blocked."
     )
     if spec.development_scope:
         message += (
@@ -235,6 +274,7 @@ def ask_firewall_start_choice(
 ):
     """Show the explicit three-way Server start decision."""
     dialog = ctk.CTkToplevel(parent)
+    apply_window_icon(dialog)
     install_keyboard_navigation(dialog)
     dialog.title("Conduit Firewall")
     tall_dialog = spec.development_scope or repair_required
@@ -458,13 +498,12 @@ class ConduitGUI(ctk.CTk):
         except Exception:
             self._running_marker = None
         
-        icon_path = Path(__file__).parent / "assets" / "app_icon.ico"
-        if icon_path.exists():
-            try:
-                self.iconbitmap(str(icon_path))
-            except Exception:
-                pass
+        apply_window_icon(self, is_root=True)
         configure_main_window(self)
+        apply_win32_window_icons(self)
+        self.after_idle(
+            lambda: apply_win32_window_icons(self) if self.winfo_exists() else None
+        )
         install_keyboard_navigation(self)
         
         self.server = None
@@ -501,6 +540,18 @@ class ConduitGUI(ctk.CTk):
         self._pending_client_swap_request_timer = None
         self._swap_auto_applying = False
         self._active_swap_client_target = None
+        self._cn_store = None
+        self._cn_presence_engine = None
+        self._cn_active_network_id = None
+        self._cn_pending_topology = None
+        self._cn_auto_applying = False
+        self._cn_configure_in_progress = False
+        self._cn_auto_connecting = False
+        self._role_swap_cn_id = None
+        self._layout_flash_overlay = None
+        self._cn_auto_connect_target = None
+        self._cn_auto_connect_timer = None
+        self._cn_init_timer = None
         self.overlay_center_x = self.winfo_screenwidth() // 2
         self.overlay_center_y = self.winfo_screenheight() // 2
         self.overlay = None
@@ -634,14 +685,22 @@ class ConduitGUI(ctk.CTk):
         self.server_action_row.pack(pady=10)
         self.server_start_btn = ctk.CTkButton(self.server_action_row, text="Start Server", command=self.start_server)
         self.server_start_btn.pack(side="left", padx=4)
-        self.server_stop_btn = ctk.CTkButton(self.server_action_row, text="Stop Server", fg_color="red", hover_color="darkred", command=self.stop_server)
+        self.server_stop_btn = ctk.CTkButton(self.server_action_row, text="Stop Server", width=100, fg_color="red", hover_color="darkred", command=self.stop_server)
         self.server_swap_btn = ctk.CTkButton(
             self.server_action_row,
             text="Swap",
-            width=96,
+            width=64,
             fg_color="#2563EB",
             hover_color="#1D4ED8",
             command=self.swap_roles,
+        )
+        self.server_configure_btn = ctk.CTkButton(
+            self.server_action_row,
+            text="Configure Network",
+            width=136,
+            fg_color="#0F766E",
+            hover_color="#115E59",
+            command=self.configure_network,
         )
         self.remote_mode_var = tkinter.BooleanVar(value=False)
         self.remote_mode_toggle = ctk.CTkSwitch(
@@ -711,14 +770,22 @@ class ConduitGUI(ctk.CTk):
         self.client_action_row.pack(pady=10)
         self.client_connect_btn = ctk.CTkButton(self.client_action_row, text="Connect", command=self.connect_client)
         self.client_connect_btn.pack(side="left", padx=4)
-        self.client_disconnect_btn = ctk.CTkButton(self.client_action_row, text="Disconnect", fg_color="red", hover_color="darkred", command=self.disconnect_client)
+        self.client_disconnect_btn = ctk.CTkButton(self.client_action_row, text="Disconnect", width=100, fg_color="red", hover_color="darkred", command=self.disconnect_client)
         self.client_swap_btn = ctk.CTkButton(
             self.client_action_row,
             text="Swap",
-            width=96,
+            width=64,
             fg_color="#2563EB",
             hover_color="#1D4ED8",
             command=self.swap_roles,
+        )
+        self.client_configure_btn = ctk.CTkButton(
+            self.client_action_row,
+            text="Configure Network",
+            width=136,
+            fg_color="#0F766E",
+            hover_color="#115E59",
+            command=self.configure_network,
         )
 
         self.repair_btn = ctk.CTkButton(
@@ -746,8 +813,47 @@ class ConduitGUI(ctk.CTk):
         self.update_navigation = UpdateNavigation(
             self, self.tabview, on_close=self.on_close, status=self.status_text,
             on_available=self._on_update_available,
+            on_activate_network=self._activate_configured_network,
+            on_networks_changed=self._on_cn_networks_changed,
         )
         self.update_panel = self.update_navigation.panel
+        self._prewarm_timer = self.after(250, self._start_runtime_prewarm)
+        self._cn_init_timer = self.after(300, self._init_configured_networks)
+
+    def _start_runtime_prewarm(self):
+        self._prewarm_timer = None
+        if self.__dict__.get("_close_started", False):
+            return
+
+        def _warm():
+            for module_name in ("app.server", "app.client", "app.crypto"):
+                if self.__dict__.get("_close_started", False):
+                    return
+                try:
+                    importlib.import_module(module_name)
+                except Exception:
+                    return
+
+        threading.Thread(
+            target=_warm,
+            name="conduit-prewarm",
+            daemon=True,
+        ).start()
+
+    def _cancel_prewarm_timer(self):
+        timer = self.__dict__.pop("_prewarm_timer", None)
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+
+    def destroy(self):
+        self._cancel_prewarm_timer()
+        self._cancel_after_timer("_cn_init_timer")
+        self._stop_idle_cn_presence()
+        self._hide_layout_flash()
+        super().destroy()
 
     def _on_update_available(self, version, critical=None):
         from app.update_navigation import UPDATE_AVAILABLE_COLOR, UPDATE_CRITICAL_COLOR
@@ -946,6 +1052,9 @@ class ConduitGUI(ctk.CTk):
             complete_setup(result)
 
     def start_server(self):
+        self._stop_idle_cn_presence()
+        self._cn_active_network_id = None
+        self._cn_pending_topology = None
         port = parse_port(self.server_port_entry.get())
         if port is None:
             self._set_status(
@@ -978,12 +1087,18 @@ class ConduitGUI(ctk.CTk):
         if onboarding.inspection.state in {
             FirewallState.READY,
             FirewallState.DEVELOPMENT,
+            FirewallState.PUBLIC_ONLY,
         }:
-            self._firewall_start_warning = (
-                "Development firewall rule targets Python."
-                if onboarding.inspection.state is FirewallState.DEVELOPMENT
-                else None
-            )
+            if onboarding.inspection.state is FirewallState.DEVELOPMENT:
+                self._firewall_start_warning = (
+                    "Development firewall rule targets Python."
+                )
+            elif onboarding.inspection.state is FirewallState.PUBLIC_ONLY:
+                self._firewall_start_warning = (
+                    "Public Wi-Fi detected: use a Configured Network or strong password on shared networks."
+                )
+            else:
+                self._firewall_start_warning = None
             self._start_server_after_firewall(port, password)
             return
 
@@ -1011,6 +1126,13 @@ class ConduitGUI(ctk.CTk):
                 ):
                     self._firewall_start_warning = (
                         "Development firewall rule targets Python."
+                    )
+                elif (
+                    onboarding.inspection.state
+                    is FirewallState.PUBLIC_ONLY
+                ):
+                    self._firewall_start_warning = (
+                        "Public Wi-Fi detected: use a Configured Network or strong password on shared networks."
                     )
                 self._start_server_after_firewall(port, password)
 
@@ -1061,7 +1183,10 @@ class ConduitGUI(ctk.CTk):
         *,
         role_swap_token=None,
         bind_retry_deadline=None,
+        allow_password_auth=True,
+        configured_network_id=None,
     ):
+        self._stop_idle_cn_presence()
         if (
             role_swap_token is not None
             and self.__dict__.get("_role_swap_token") != role_swap_token
@@ -1098,10 +1223,10 @@ class ConduitGUI(ctk.CTk):
         if not self.overlay:
             self._init_overlay()
             
-        self.server = ConduitServer(
-            password=password, 
-            port=port, 
-            on_capture_start=self.show_overlay, 
+        server_kwargs = dict(
+            password=password,
+            port=port,
+            on_capture_start=self.show_overlay,
             on_capture_stop=self.hide_overlay,
             on_transfer_status=self._on_transfer_status,
             on_app_shutdown=self._on_emergency_exit_global,
@@ -1109,6 +1234,23 @@ class ConduitGUI(ctk.CTk):
                 0,
                 self.topology_editor.cancel_edits,
             ),
+        )
+        if not allow_password_auth or configured_network_id is not None:
+            server_kwargs["allow_password_auth"] = allow_password_auth
+            server_kwargs["configured_network_store"] = self._get_cn_store()
+            server_kwargs["configured_network_id"] = configured_network_id
+        self.server = _resolve("ConduitServer")(**server_kwargs)
+        self.server.on_peer_ip_blocked = (
+            lambda ip, _reason, source=self.server: self.after(
+                0,
+                lambda: self._on_peer_ip_blocked(source, ip),
+            )
+        )
+        self.server.on_configured_network_request = (
+            lambda session_id, network_name=None, source=self.server: self.after(
+                0,
+                lambda: self._on_server_configured_network_request(source, session_id, network_name),
+            )
         )
         self.server.on_role_swap_availability_changed = (
             lambda _avail, source=self.server: self.after(
@@ -1175,8 +1317,8 @@ class ConduitGUI(ctk.CTk):
                 self.preferences.save_server_port(port)
             except Exception as error:
                 logger.error("Could not save server port (%s)", error_name(error))
-            fingerprint = certificate_fingerprint(self.server.identity.cert_path)
-            code = pairing_code_from_fingerprint(fingerprint)
+            fingerprint = _resolve("certificate_fingerprint")(self.server.identity.cert_path)
+            code = _resolve("pairing_code_from_fingerprint")(fingerprint)
             recovery = (
                 "\nA damaged identity was replaced; existing clients must re-pair."
                 if self.server.identity.recovered else ""
@@ -1196,6 +1338,18 @@ class ConduitGUI(ctk.CTk):
                 self._pending_role_swap_wait_timer = self.after(
                     15000,
                     lambda t=role_swap_token: self._expire_server_swap_wait(t),
+                )
+            elif configured_network_id is not None and not allow_password_auth:
+                warning_suffix = (
+                    f"\nWarning: {self._firewall_start_warning}"
+                    if self.__dict__.get("_firewall_start_warning")
+                    else ""
+                )
+                self._set_status(
+                    f"Status: Configured network listening on port {port} "
+                    f"(key-verified peers only){warning_suffix}",
+                    "orange" if self.__dict__.get("_firewall_start_warning") else "green",
+                    error_code=OK,
                 )
             else:
                 self._set_status(
@@ -1308,6 +1462,19 @@ class ConduitGUI(ctk.CTk):
         if target is None:
             self._client_auto_reconnecting = False
             return
+        if target.get("configured_network_id"):
+            network = self._get_cn_store().find_network(target["configured_network_id"])
+            if network is None:
+                self._cancel_client_auto_reconnect()
+                return
+            self._start_client_connection(
+                target_text=target.get("name") or network.name,
+                port=network.port,
+                password="",
+                configured_network=network,
+                auto_reconnect=True,
+            )
+            return
         saved_record = None
         if target.get("mac") or target.get("machine_id"):
             saved_record = {
@@ -1346,7 +1513,10 @@ class ConduitGUI(ctk.CTk):
         self._auto_restoring_topology = False
 
     def connect_client(self):
+        self._stop_idle_cn_presence()
+        self._cancel_cn_auto_connect()
         self._cancel_client_auto_reconnect()
+        self._cn_active_network_id = None
         target_text = self.client_ip_entry.get().strip()
         port = parse_port(self.client_port_entry.get())
         if port is None:
@@ -1385,7 +1555,7 @@ class ConduitGUI(ctk.CTk):
             )
             return
         if saved_record is None:
-            direct_mac = normalize_mac(target_text)
+            direct_mac = _resolve("normalize_mac")(target_text)
             if direct_mac is not None:
                 saved_record = {
                     "role": "server",
@@ -1413,8 +1583,12 @@ class ConduitGUI(ctk.CTk):
         direct_ip=None,
         preapproved_fingerprint=None,
         role_swap_connect=False,
+        configured_network=None,
     ):
+        self._stop_idle_cn_presence()
         expected_mac = saved_record.get("mac") if saved_record else None
+        if configured_network is not None and expected_mac is None:
+            expected_mac = configured_network.server_member().mac
 
         previous_client = self.__dict__.get("client")
         self.client = None
@@ -1424,7 +1598,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
             
-        client = ConduitClient(
+        client_kwargs = dict(
             password=password,
             on_transfer_status=self._on_transfer_status,
             fingerprint_approval=self._approve_fingerprint,
@@ -1432,7 +1606,23 @@ class ConduitGUI(ctk.CTk):
             expected_mac=expected_mac,
             preapproved_fingerprint=preapproved_fingerprint,
         )
+        if configured_network is not None:
+            client_kwargs["configured_network"] = configured_network
+            client_kwargs["configured_network_store"] = self._get_cn_store()
+        client = _resolve("ConduitClient")(**client_kwargs)
         self.client = client
+        client.on_configured_network_enrolled = (
+            lambda net, source=client: self.after(
+                0,
+                lambda: self._on_client_configured_network_enrolled(source, net),
+            )
+        )
+        client.on_configured_network_rejected = (
+            lambda reason, source=client: self.after(
+                0,
+                lambda: self._on_client_configured_network_rejected(source, reason),
+            )
+        )
         client.on_reload_callback = lambda: self.after(0, self.reconnect_client)
         client.on_role_swap_availability_changed = (
             lambda _avail, source=client: self.after(
@@ -1488,7 +1678,7 @@ class ConduitGUI(ctk.CTk):
         )
         client.control_network.register_callback(
             'topology_applied',
-            lambda data, source=client: self._hide_topology_toast(source),
+            lambda data, source=client: self._on_client_topology_applied(source, data),
         )
         client.control_network.register_callback(
             'topology_cancelled',
@@ -1540,7 +1730,7 @@ class ConduitGUI(ctk.CTk):
                 )
 
             def resolve_and_connect():
-                resolved_ip, _method = resolve_saved_machine_ip(record_for_resolve)
+                resolved_ip, _method = _resolve("resolve_saved_machine_ip")(record_for_resolve)
 
                 def on_resolved():
                     if self.client is not client or self.__dict__.get("_close_started", False):
@@ -1597,6 +1787,9 @@ class ConduitGUI(ctk.CTk):
         self._is_reloading = False
         if success:
             swap_target = self.__dict__.get("_active_swap_client_target")
+            cn_target = self.__dict__.get("_cn_auto_connect_target")
+            if cn_target is not None:
+                self._cancel_cn_auto_connect()
             self._client_auto_reconnect_attempt = 0
             self._client_auto_reconnecting = False
             timer = self.__dict__.get("_client_auto_reconnect_timer")
@@ -1627,7 +1820,16 @@ class ConduitGUI(ctk.CTk):
                 "machine_id": server_machine_id,
                 "password": saved_pw,
                 "manual_ip": None if (server_mac or server_machine_id) else connected_ip,
+                "configured_network_id": info.get("network_id") or (
+                    source.configured_network.network_id
+                    if getattr(source, "configured_network", None) is not None
+                    else None
+                ),
             }
+            if info.get("network_id"):
+                self._cn_active_network_id = info.get("network_id")
+            elif getattr(source, "configured_network", None) is not None:
+                self._cn_active_network_id = source.configured_network.network_id
 
             if server_mac:
                 saved = None
@@ -1720,6 +1922,52 @@ class ConduitGUI(ctk.CTk):
                     error_code=ROLE_SWAP_FAILED,
                     client_name=getattr(source, "windows_name", None),
                     client_specific=True,
+                )
+                return
+            if (
+                cn_auto_target := self.__dict__.get("_cn_auto_connect_target")
+            ) is not None and not self.__dict__.get("_close_started", False):
+                from app.network import (
+                    IncorrectPassword,
+                    PairingDeclined,
+                    PairingRequired,
+                    PeerIdentityChanged,
+                    ServerAtCapacity,
+                )
+
+                control = getattr(source, "control_network", None)
+                last_error = getattr(control, "last_error", None)
+                is_fatal = isinstance(
+                    last_error,
+                    (
+                        IncorrectPassword,
+                        PairingDeclined,
+                        PairingRequired,
+                        PeerIdentityChanged,
+                        ServerAtCapacity,
+                    ),
+                )
+                if not is_fatal and time.monotonic() < cn_auto_target["deadline"]:
+                    if self.client is source:
+                        self.client = None
+                    delays_ms = (250, 500, 750, 1000, 1500)
+                    delay = delays_ms[min(max(0, cn_auto_target["attempt"] - 1), len(delays_ms) - 1)]
+                    self._cancel_after_timer("_cn_auto_connect_timer")
+                    self._cn_auto_connect_timer = self.after(
+                        delay,
+                        self._attempt_cn_auto_connect,
+                    )
+                    return
+                self._cancel_cn_auto_connect()
+                self._cn_auto_connecting = False
+                self.client_disconnect_btn.pack_forget()
+                self.client_connect_btn.pack(side="left", padx=4)
+                self._update_swap_buttons()
+                self.ensure_visible()
+                self._set_status(
+                    f"Status: Configured network connection failed\n{error_msg}",
+                    "red",
+                    error_code=CONFIGURED_NETWORK_FAILED,
                 )
                 return
             if (
@@ -1857,6 +2105,7 @@ class ConduitGUI(ctk.CTk):
         warning_toast = self.__dict__.get("display_warning_toast")
         if warning_toast is not None:
             warning_toast.hide()
+        self._hide_layout_flash()
 
     def _intentional_disconnect_ids(self):
         session_ids = self.__dict__.get(
@@ -1868,6 +2117,12 @@ class ConduitGUI(ctk.CTk):
         return session_ids
 
     def stop_server(self):
+        stopped_cn_id = self.__dict__.get("_cn_active_network_id") or (
+            getattr(self.server, "configured_network_id", None) if self.server is not None else None
+        )
+        self._cn_active_network_id = None
+        self._cn_pending_topology = None
+        self._cn_auto_connecting = False
         self._cancel_role_swap()
         self._clear_auto_restore_topology()
         self._close_remote_view()
@@ -1913,6 +2168,12 @@ class ConduitGUI(ctk.CTk):
             self._set_topology_action_mode("apply")
         self._set_status("Status: Server stopped", "gray", error_code=OK)
         self.ensure_visible()
+        if not self.__dict__.get("_close_started", False):
+            self._start_idle_cn_presence(
+                send_initial_burst=False,
+                reason="manual_stop",
+                suppress_network_id=stopped_cn_id,
+            )
 
     def _stop_server_for_role_swap(self, server):
         self._clear_auto_restore_topology()
@@ -1965,7 +2226,16 @@ class ConduitGUI(ctk.CTk):
     def disconnect_client(self, target_client=None, *, _preserve_auto_reconnect=False):
         if target_client is not None and self.client is not target_client:
             return
-        if target_client is None:
+        manual_disconnect = target_client is None
+        stopped_cn_id = None
+        if manual_disconnect:
+            self._cancel_cn_auto_connect()
+            stopped_cn_id = self.__dict__.get("_cn_active_network_id")
+            if stopped_cn_id is None and self.client is not None:
+                cn = getattr(self.client, "configured_network", None)
+                stopped_cn_id = cn.network_id if cn is not None else None
+            self._cn_active_network_id = None
+            self._cn_auto_connecting = False
             self._is_reloading = False
             self._cancel_role_swap()
         if not _preserve_auto_reconnect:
@@ -1990,6 +2260,12 @@ class ConduitGUI(ctk.CTk):
             self._update_swap_buttons()
             self._set_status("Status: Disconnected", "gray", error_code=OK)
             self.ensure_visible()
+            if manual_disconnect and not self.__dict__.get("_close_started", False):
+                self._start_idle_cn_presence(
+                    send_initial_burst=False,
+                    reason="manual_disconnect",
+                    suppress_network_id=stopped_cn_id,
+                )
 
     def reconnect_client(self):
         logger.info("GUI: Initiating client reconnect...")
@@ -2038,11 +2314,31 @@ class ConduitGUI(ctk.CTk):
                 registry = getattr(server, "session_registry", None)
                 session = registry.get(session_id) if registry is not None else None
                 self._save_connected_client_machine(session)
+                if session is not None:
+                    cn_id = (
+                        getattr(session, "configured_network_id", None)
+                        or self.__dict__.get("_cn_active_network_id")
+                    )
+                    if cn_id:
+                        try:
+                            self._get_cn_store().update_member_metadata(
+                                cn_id,
+                                session.peer_identity,
+                                windows_name=getattr(session, "windows_name", None),
+                                mac=getattr(session, "peer_mac", None),
+                            )
+                        except Exception:
+                            pass
                 peer_id = getattr(session, "peer_identity", None) if session is not None else None
                 if peer_id and peer_id in self.__dict__.get("_auto_restore_machine_ids", set()):
                     auto_restoring_peer = True
             self._update_swap_buttons()
-            if not auto_restoring_peer and not self.__dict__.get("_role_swap_in_progress", False):
+            if (
+                not auto_restoring_peer
+                and not self.__dict__.get("_role_swap_in_progress", False)
+                and self.__dict__.get("_cn_pending_topology") is None
+                and not self.__dict__.get("_cn_auto_connecting", False)
+            ):
                 self.ensure_visible()
 
         self.after(0, on_gui)
@@ -2202,6 +2498,77 @@ class ConduitGUI(ctk.CTk):
                         placement[1],
                     )
                     self.topology_editor._render()
+            pending_cn_topo = self.__dict__.get("_cn_pending_topology")
+            if (
+                pending_cn_topo is None
+                and not display_changed
+                and self.__dict__.get("_reload_restore_pending") is None
+            ):
+                active_cn_id = (
+                    self.__dict__.get("_cn_active_network_id")
+                    or getattr(source, "configured_network_id", None)
+                )
+                if active_cn_id:
+                    active_ids = {
+                        getattr(getattr(placed, "group", None), "machine_id", None)
+                        for placed in getattr(self.topology_editor.state.active, "machines", ())
+                    }
+                    if group.machine_id not in active_ids:
+                        try:
+                            saved_net = self._get_cn_store().find_network(active_cn_id)
+                            if (
+                                saved_net is not None
+                                and saved_net.topology is not None
+                                and saved_net.member_by_id(group.machine_id) is not None
+                            ):
+                                pending_cn_topo = _resolve("deserialize_topology_for_network")(saved_net.topology)
+                                self._cn_pending_topology = pending_cn_topo
+                        except Exception:
+                            pending_cn_topo = None
+            if (
+                not display_changed
+                and pending_cn_topo is not None
+                and self.__dict__.get("_reload_restore_pending") is None
+            ):
+                expected_client_ids = {
+                    placed.group.machine_id
+                    for placed in pending_cn_topo.machines
+                    if placed.group.machine_id != pending_cn_topo.server_id
+                }
+                registry = getattr(source, "session_registry", None)
+                ready_sessions = tuple(registry.ready_sessions()) if registry is not None else ()
+                ready_by_id = {
+                    item.peer_identity: item
+                    for item in ready_sessions
+                    if item.display_inventory is not None
+                }
+                matched_ready_ids = expected_client_ids & set(ready_by_id.keys())
+                if matched_ready_ids:
+                    matched_all = True
+                    placements = {}
+                    for cid in matched_ready_ids:
+                        saved_placed = next(
+                            p for p in pending_cn_topo.machines if p.group.machine_id == cid
+                        )
+                        actual_group = ready_by_id[cid].display_inventory
+                        if not _displays_match_layout(saved_placed.group, actual_group):
+                            matched_all = False
+                            break
+                        placements[cid] = (saved_placed.x, saved_placed.y)
+                    if matched_all:
+                        for cid, (px, py) in placements.items():
+                            self.topology_editor.state.move_machine(cid, px, py)
+                        self.topology_editor._render()
+                        if expected_client_ids.issubset(ready_by_id):
+                            self._cn_pending_topology = None
+                        if self.topology_editor.state.draft.validate().is_valid:
+                            self._cn_auto_applying = True
+                            self.topology_editor.apply_current_draft()
+                            return
+                    else:
+                        self._cn_pending_topology = None
+                        self._cn_auto_connecting = False
+                        self.ensure_visible()
             auto_ids = self.__dict__.get("_auto_restore_machine_ids")
             auto_snapshot = self.__dict__.get("_auto_restore_topology_snapshot")
             if (
@@ -2334,7 +2701,7 @@ class ConduitGUI(ctk.CTk):
                     return
             self.topology_toast.show(
                 source.display_group,
-                data.get("color", PENDING_CLIENT_COLOR),
+                data.get("color", _resolve("PENDING_CLIENT_COLOR")),
                 "waiting for Server",
             )
 
@@ -2363,6 +2730,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 pass
         dialog = ctk.CTkToplevel(self)
+        apply_window_icon(dialog)
         install_keyboard_navigation(dialog)
         self._replacement_dialog = dialog
         dialog.title("Two-Client Limit")
@@ -2398,12 +2766,13 @@ class ConduitGUI(ctk.CTk):
                 except Exception:
                     pass
 
+        candidate_decision = _resolve("CandidateDecision")
         for session in source.session_registry.active_sessions():
             ctk.CTkButton(
                 dialog,
                 text=f"Replace {session.label}",
                 command=lambda session_id=session.session_id: choose(
-                    CandidateDecision.REPLACE,
+                    candidate_decision.REPLACE,
                     session_id,
                 ),
             ).pack(fill="x", padx=34, pady=4)
@@ -2411,15 +2780,15 @@ class ConduitGUI(ctk.CTk):
             dialog,
             text="Reject",
             fg_color="#374151",
-            command=lambda: choose(CandidateDecision.REJECT),
+            command=lambda: choose(candidate_decision.REJECT),
         ).pack(fill="x", padx=34, pady=4)
         dialog.protocol(
             "WM_DELETE_WINDOW",
-            lambda: choose(CandidateDecision.REJECT),
+            lambda: choose(candidate_decision.REJECT),
         )
         dialog.after(
             15000,
-            lambda: choose(CandidateDecision.REJECT),
+            lambda: choose(candidate_decision.REJECT),
         )
 
     def _resolve_replacement_candidate(
@@ -2438,7 +2807,8 @@ class ConduitGUI(ctk.CTk):
             return None
         placement = None
         replaced_machine_id = None
-        if CandidateDecision(decision) is CandidateDecision.REPLACE:
+        candidate_decision = _resolve("CandidateDecision")
+        if candidate_decision(decision) is candidate_decision.REPLACE:
             target = registry.get(replace_session_id)
             if target is None:
                 raise KeyError(replace_session_id)
@@ -2604,6 +2974,7 @@ class ConduitGUI(ctk.CTk):
             not self.__dict__.get("_auto_restoring_topology", False)
             and not self.__dict__.get("_reload_auto_applying", False)
             and not self.__dict__.get("_swap_auto_applying", False)
+            and not self.__dict__.get("_cn_auto_applying", False)
         ):
             self._clear_auto_restore_topology()
         if not result.is_valid:
@@ -2681,8 +3052,13 @@ class ConduitGUI(ctk.CTk):
         swap_auto_applying = bool(
             self.__dict__.get("_swap_auto_applying", False)
         )
+        cn_auto_applying = bool(
+            self.__dict__.get("_cn_auto_applying", False)
+        )
         if not success:
             self._auto_restoring_topology = False
+            self._cn_auto_applying = False
+            self._cn_auto_connecting = False
             if swap_auto_applying:
                 self._cancel_role_swap()
                 self.ensure_visible()
@@ -2694,7 +3070,7 @@ class ConduitGUI(ctk.CTk):
                     client_specific=True,
                 )
                 return
-            if auto_restoring:
+            if auto_restoring or cn_auto_applying:
                 self.ensure_visible()
             self._reveal_reload_layout_failure()
             self._set_status(
@@ -2709,7 +3085,15 @@ class ConduitGUI(ctk.CTk):
         self._reload_auto_applying = False
         self._auto_restoring_topology = False
         self._swap_auto_applying = False
+        self._cn_auto_applying = False
         self._set_topology_action_mode("reset")
+        self._auto_update_configured_network(
+            source,
+            candidate,
+            swap_auto_applying=swap_auto_applying,
+            cn_auto_applying=cn_auto_applying,
+        )
+        self._role_swap_cn_id = None
         applied_machine_ids = {
             placed.group.machine_id for placed in candidate.machines
         }
@@ -2726,10 +3110,26 @@ class ConduitGUI(ctk.CTk):
                     session.color,
                 )
         self.topology_editor._render()
+        flash_cells = None
+        flash_duration_ms = None
+        if cn_auto_applying:
+            session_colors = {
+                session.peer_identity: session.color
+                for session in source.session_registry.ready_sessions()
+                if getattr(session, "color", None)
+            }
+            flash_cells = _resolve("serialize_layout_flash_cells")(candidate, session_colors)
+            flash_duration_ms = _resolve("LAYOUT_FLASH_DURATION_MS")
         if self.server is not None and self.server.control_connected:
+            applied_msg = {'type': 'topology_applied'}
+            if flash_cells:
+                applied_msg['layout_flash'] = {
+                    'cells': flash_cells,
+                    'duration_ms': flash_duration_ms,
+                }
             self._notify_ready_clients(
                 self.server,
-                {'type': 'topology_applied'},
+                applied_msg,
             )
         if swap_auto_applying:
             self._cancel_role_swap()
@@ -2745,7 +3145,38 @@ class ConduitGUI(ctk.CTk):
             self._set_status(
                 "Status: Machine layout reset", "green", error_code=OK
             )
-        if not reload_auto_applying and not auto_restoring and not swap_auto_applying:
+        if cn_auto_applying:
+            self._cn_auto_connecting = False
+            set_daemon = self.__dict__.get("set_daemon_mode")
+            if set_daemon is None and "tk" in self.__dict__:
+                set_daemon = self.set_daemon_mode
+            if set_daemon is not None:
+                set_daemon(True)
+            send_sync = self.__dict__.get("_send_daemon_mode_sync")
+            if send_sync is None and "tk" in self.__dict__:
+                send_sync = self._send_daemon_mode_sync
+            if send_sync is not None:
+                send_sync(True)
+            if flash_cells:
+                parsed_cells = _resolve("parse_layout_flash_cells")(flash_cells)
+                server_placed = next(
+                    (
+                        placed
+                        for placed in candidate.machines
+                        if placed.group.machine_id == candidate.server_id
+                    ),
+                    None,
+                )
+                primary_id = self._primary_display_id(
+                    server_placed.group if server_placed is not None else None
+                )
+                active_key = (candidate.server_id, primary_id) if primary_id is not None else None
+                self._flash_layout_banner(
+                    parsed_cells,
+                    active_key,
+                    duration_ms=flash_duration_ms,
+                )
+        elif not reload_auto_applying and not auto_restoring and not swap_auto_applying:
             notice = self.__dict__.get("display_warning_toast")
             show_notice = (
                 None if notice is None else getattr(
@@ -3029,7 +3460,7 @@ class ConduitGUI(ctk.CTk):
         msg = {'type': 'set_daemon_mode', 'hidden': hidden}
         if self.server and getattr(self.server, 'control_connected', False) and getattr(self.server, 'control_network', None):
             try:
-                if isinstance(self.server, ConduitServer):
+                if isinstance(self.server, _resolve("ConduitServer")):
                     self.server.broadcast_cluster_command(
                         'set_daemon_mode',
                         {'hidden': hidden},
@@ -3113,7 +3544,7 @@ class ConduitGUI(ctk.CTk):
                 endpoint = self.client
             if endpoint is not None:
                 try:
-                    if isinstance(endpoint, ConduitServer):
+                    if isinstance(endpoint, _resolve("ConduitServer")):
                         endpoint.broadcast_cluster_command("shutdown_app")
                     else:
                         endpoint.control_network.send_message({"type": "shutdown_app"})
@@ -3221,8 +3652,7 @@ class ConduitGUI(ctk.CTk):
                     )
             store = self.client.trust_store if self.client else None
             if store is None:
-                from app.trust import PeerTrustStore
-                store = PeerTrustStore()
+                store = _resolve("PeerTrustStore")()
             cleared = False
             if record is not None and record.get("mac"):
                 try:
@@ -3235,7 +3665,7 @@ class ConduitGUI(ctk.CTk):
                 except ValueError:
                     pass
                 from app.machine_network import mac_for_ipv4
-                direct_mac = normalize_mac(host)
+                direct_mac = _resolve("normalize_mac")(host)
                 if direct_mac is not None:
                     try:
                         cleared = store.clear(store.mac_peer_id(direct_mac, port)) or cleared
@@ -3374,6 +3804,7 @@ class ConduitGUI(ctk.CTk):
                 client_swap.pack(side="left", padx=4)
             else:
                 client_swap.pack_forget()
+        self._update_configure_buttons()
 
     def _cancel_role_swap(self):
         self._cancel_after_timer("_pending_role_swap_wait_timer")
@@ -3384,6 +3815,7 @@ class ConduitGUI(ctk.CTk):
         self._role_swap_token = None
         self._pending_role_swap_layout = None
         self._swap_auto_applying = False
+        self._role_swap_cn_id = None
         self._active_swap_client_target = None
         self._update_swap_buttons()
 
@@ -3404,8 +3836,8 @@ class ConduitGUI(ctk.CTk):
             and {m.group.machine_id for m in active.machines} == {active.server_id, peer_id}
         ):
             try:
-                plan = build_swap_layout_plan(active, new_server_id=peer_id, auto_apply=True)
-                return swap_layout_plan_to_message(plan)
+                plan = _resolve("build_swap_layout_plan")(active, new_server_id=peer_id, auto_apply=True)
+                return _resolve("swap_layout_plan_to_message")(plan)
             except ValueError:
                 pass
         draft = getattr(state, "draft", None)
@@ -3415,8 +3847,8 @@ class ConduitGUI(ctk.CTk):
             and {m.group.machine_id for m in draft.machines} == {draft.server_id, peer_id}
         ):
             try:
-                plan = build_swap_layout_plan(draft, new_server_id=peer_id, auto_apply=False)
-                return swap_layout_plan_to_message(plan)
+                plan = _resolve("build_swap_layout_plan")(draft, new_server_id=peer_id, auto_apply=False)
+                return _resolve("swap_layout_plan_to_message")(plan)
             except ValueError:
                 pass
         return None
@@ -3506,10 +3938,10 @@ class ConduitGUI(ctk.CTk):
             self._update_swap_buttons()
 
     def _load_local_identity(self):
-        return load_identity()
+        return _resolve("load_identity")()
 
     def _peer_trust_store(self):
-        return PeerTrustStore()
+        return _resolve("PeerTrustStore")()
 
     def _handle_client_role_swap_prepare(self, source, _prepared):
         if self.client is not source or self.__dict__.get("_close_started", False):
@@ -3525,7 +3957,11 @@ class ConduitGUI(ctk.CTk):
         if type(port) is not int or not (1 <= port <= 65533):
             return {"accepted": False, "reason": "invalid_port"}
         password = getattr(source, "password", "")
-        if not password:
+        if (
+            not password
+            and getattr(source, "configured_network", None) is None
+            and not (isinstance(_prepared, dict) and _prepared.get("swap_secret"))
+        ):
             return {"accepted": False, "reason": "no_password"}
         try:
             fingerprint = self._load_local_identity().fingerprint
@@ -3538,8 +3974,8 @@ class ConduitGUI(ctk.CTk):
         if sock is not None:
             try:
                 local_ip = sock.getsockname()[0]
-                if is_lan_ipv4(local_ip):
-                    local_mac = local_mac_for_ip(local_ip)
+                if _resolve("is_lan_ipv4")(local_ip):
+                    local_mac = _resolve("local_mac_for_ip")(local_ip)
             except OSError:
                 local_mac = None
         return {
@@ -3600,6 +4036,11 @@ class ConduitGUI(ctk.CTk):
             return False
         self._close_remote_view(recreate_overlay=True)
         token = uuid.uuid4().hex
+        prev_cn_id = self.__dict__.get("_cn_active_network_id")
+        if not prev_cn_id:
+            matched = self._current_configured_network_match()
+            prev_cn_id = matched.network_id if matched is not None else None
+        self._role_swap_cn_id = prev_cn_id
         self._role_swap_in_progress = True
         self._role_swap_token = token
         self._update_swap_buttons()
@@ -3616,12 +4057,16 @@ class ConduitGUI(ctk.CTk):
                 password = self.server_password_entry.get()
             except Exception:
                 password = ""
+        ephemeral_swap_secret = None
+        if not password and getattr(session, "auth_method", "password") == "configured_network":
+            ephemeral_swap_secret = secrets.token_urlsafe(32)
+            password = ephemeral_swap_secret
 
         trust_store = self._peer_trust_store()
 
         def validate_accept(accept):
             try:
-                return verify_swap_peer_trust(
+                return _resolve("verify_swap_peer_trust")(
                     trust_store,
                     host=peer_ip,
                     port=accept["server_port"],
@@ -3636,6 +4081,7 @@ class ConduitGUI(ctk.CTk):
             session_id=session.session_id,
             layout_payload=layout_payload,
             validate_accept=validate_accept,
+            ephemeral_swap_secret=ephemeral_swap_secret,
             on_complete=lambda outcome: self.after(
                 0,
                 lambda: self._finish_server_role_swap(
@@ -3799,6 +4245,16 @@ class ConduitGUI(ctk.CTk):
         self._configured_server_port = target_port
 
         token = uuid.uuid4().hex
+        prev_cn_id = self.__dict__.get("_cn_active_network_id")
+        if not prev_cn_id:
+            cn_obj = getattr(source, "configured_network", None)
+            prev_cn_id = cn_obj.network_id if cn_obj is not None else None
+        if not prev_cn_id:
+            matched = self._current_configured_network_match()
+            prev_cn_id = matched.network_id if matched is not None else None
+        self._role_swap_cn_id = prev_cn_id
+        if prev_cn_id:
+            self._cn_active_network_id = prev_cn_id
         self._role_swap_in_progress = True
         self._role_swap_token = token
         self._pending_role_swap_layout = {
@@ -3818,6 +4274,10 @@ class ConduitGUI(ctk.CTk):
                     self._render_firewall_inspection(onboarding.inspection)
                 if onboarding.inspection.state is FirewallState.DEVELOPMENT:
                     self._firewall_start_warning = "Development firewall rule targets Python."
+                elif onboarding.inspection.state is FirewallState.PUBLIC_ONLY:
+                    self._firewall_start_warning = (
+                        "Public Wi-Fi detected: use a Configured Network or strong password on shared networks."
+                    )
                 elif onboarding.inspection.state is not FirewallState.READY:
                     self._firewall_start_warning = "Firewall setup was skipped; remote connections may be blocked."
             except Exception:
@@ -3839,6 +4299,11 @@ class ConduitGUI(ctk.CTk):
         if self.__dict__.get("_close_started", False):
             return
         self._close_started = True
+        self._cancel_prewarm_timer()
+        self._cancel_after_timer("_cn_init_timer")
+        self._cancel_cn_auto_connect()
+        self._stop_idle_cn_presence()
+        self._hide_layout_flash()
         self._cancel_role_swap()
         self._cancel_client_auto_reconnect()
         self._clear_auto_restore_topology()
@@ -3864,22 +4329,669 @@ class ConduitGUI(ctk.CTk):
             pass
         self.destroy()
 
+    def _get_cn_store(self):
+        store = self.__dict__.get("_cn_store")
+        if store is None:
+            store = _resolve("ConfiguredNetworkStore")()
+            self._cn_store = store
+        return store
+
+    def _current_configured_network_match(self):
+        try:
+            store = self._get_cn_store()
+            local_id = windows_machine_id()
+            server = self.__dict__.get("server")
+            if server is not None:
+                registry = getattr(server, "session_registry", None)
+                sessions = tuple(registry.ready_sessions()) if registry is not None else ()
+                if not sessions:
+                    return None
+                peer_ids = [item.peer_identity for item in sessions]
+                port = getattr(getattr(server, "control_network", None), "port", None)
+                return store.find_matching_network(local_id, peer_ids, port=port)
+            client = self.__dict__.get("client")
+            if client is not None and getattr(client, "control_connected", False):
+                cn = getattr(client, "configured_network", None)
+                if cn is not None:
+                    return cn
+                info = getattr(getattr(client, "control_network", None), "session_info", None) or {}
+                if info.get("network_id"):
+                    found = store.find_network(info["network_id"])
+                    if found is not None:
+                        return found
+                server_id = info.get("server_machine_id")
+                port = getattr(client, "port", None)
+                if server_id:
+                    return store.find_matching_network(local_id, [server_id], port=port)
+        except Exception:
+            return None
+        return None
+
+    def _update_configure_buttons(self):
+        swapping = bool(self.__dict__.get("_role_swap_in_progress", False))
+        configuring = bool(self.__dict__.get("_cn_configure_in_progress", False))
+        server = self.__dict__.get("server")
+        server_btn = self.__dict__.get("server_configure_btn")
+        if server_btn is not None:
+            show_server = False
+            if not swapping and server is not None:
+                registry = getattr(server, "session_registry", None)
+                show_server = bool(registry is not None and registry.ready_sessions())
+            if show_server:
+                matched = self._current_configured_network_match()
+                if matched is not None:
+                    server_btn.configure(text="Configured", state="disabled")
+                else:
+                    server_btn.configure(text="Configure Network", state="disabled" if configuring else "normal")
+                server_btn.pack(side="left", padx=4)
+            else:
+                server_btn.pack_forget()
+        client = self.__dict__.get("client")
+        client_btn = self.__dict__.get("client_configure_btn")
+        if client_btn is not None:
+            show_client = (
+                not swapping
+                and client is not None
+                and bool(getattr(client, "control_connected", False))
+            )
+            if show_client:
+                matched = self._current_configured_network_match()
+                if matched is not None:
+                    client_btn.configure(text="Configured", state="disabled")
+                else:
+                    client_btn.configure(text="Configure Network", state="disabled" if configuring else "normal")
+                client_btn.pack(side="left", padx=4)
+            else:
+                client_btn.pack_forget()
+
+    def _auto_enable_configured_startup(self):
+        try:
+            startup_fn = _resolve("installed_startup")
+            if startup_fn("read") == "manual":
+                startup_fn("configured")
+        except Exception:
+            pass
+
+    def configure_network(self):
+        if self.__dict__.get("_cn_configure_in_progress", False):
+            return False
+        server = self.__dict__.get("server")
+        if server is not None:
+            registry = getattr(server, "session_registry", None)
+            sessions = tuple(registry.ready_sessions()) if registry is not None else ()
+            if not sessions:
+                self._set_status(
+                    "Status: Connect at least one Client before configuring a network.",
+                    "orange",
+                    error_code=CONFIGURED_NETWORK_FAILED,
+                )
+                return False
+            self._cn_configure_in_progress = True
+            self._update_configure_buttons()
+            self._set_status("Status: Configuring network keys...", "orange", error_code=OK)
+            editor = self.__dict__.get("topology_editor")
+            topology_obj = None
+            if editor is not None:
+                state = getattr(editor, "state", None)
+                active = getattr(state, "active", None)
+                draft = getattr(state, "draft", None)
+                if active is not None and len(active.machines) >= 2:
+                    topology_obj = active
+                elif draft is not None and len(draft.machines) >= 2 and draft.validate().is_valid:
+                    topology_obj = draft
+            matched = self._current_configured_network_match()
+            started = server.enroll_configured_network(
+                topology_dict=topology_obj,
+                store=self._get_cn_store(),
+                existing_network_id=matched.network_id if matched is not None else None,
+                on_complete=lambda ok, net, err: self.after(
+                    0,
+                    lambda: self._on_server_configured_network_complete(server, ok, net, err),
+                ),
+            )
+            if not started:
+                self._cn_configure_in_progress = False
+                self._update_configure_buttons()
+            return bool(started)
+        client = self.__dict__.get("client")
+        if client is not None and getattr(client, "control_connected", False):
+            self._cn_configure_in_progress = True
+            self._update_configure_buttons()
+            self._set_status("Status: Requesting network configuration from Server...", "orange", error_code=OK)
+            sent = client.request_configured_network()
+            if not sent:
+                self._cn_configure_in_progress = False
+                self._update_configure_buttons()
+                self._set_status(
+                    "Status: Could not request configured network setup.",
+                    "red",
+                    error_code=CONFIGURED_NETWORK_FAILED,
+                )
+            return bool(sent)
+        self._set_status(
+            "Status: Connect first before configuring a network.",
+            "orange",
+            error_code=CONFIGURED_NETWORK_FAILED,
+        )
+        return False
+
+    def _on_peer_ip_blocked(self, source, ip):
+        if self.server is not source:
+            return
+        self._set_status(
+            f"Status: Blocked {ip} temporarily after repeated failed connection attempts.",
+            "orange",
+            error_code=OK,
+        )
+
+    def _on_server_configured_network_request(self, source, _session_id, network_name=None):
+        if self.server is not source or self.__dict__.get("_cn_configure_in_progress", False):
+            return
+        self._cn_configure_in_progress = True
+        self._update_configure_buttons()
+        self._set_status("Status: Client requested network configuration...", "orange", error_code=OK)
+        editor = self.__dict__.get("topology_editor")
+        topology_obj = None
+        if editor is not None:
+            state = getattr(editor, "state", None)
+            active = getattr(state, "active", None)
+            draft = getattr(state, "draft", None)
+            if active is not None and len(active.machines) >= 2:
+                topology_obj = active
+            elif draft is not None and len(draft.machines) >= 2 and draft.validate().is_valid:
+                topology_obj = draft
+        matched = self._current_configured_network_match()
+        source.enroll_configured_network(
+            network_name=network_name,
+            topology_dict=topology_obj,
+            store=self._get_cn_store(),
+            existing_network_id=matched.network_id if matched is not None else None,
+            on_complete=lambda ok, net, err: self.after(
+                0,
+                lambda: self._on_server_configured_network_complete(source, ok, net, err),
+            ),
+        )
+
+    def _on_server_configured_network_complete(self, source, success, network, error_msg):
+        if self.server is not source:
+            return
+        self._cn_configure_in_progress = False
+        if success and network is not None:
+            self._cn_active_network_id = network.network_id
+            self._auto_enable_configured_startup()
+            self._update_configure_buttons()
+            self._set_status(
+                f'Status: Configured network "{network.name}" saved (key {network.short_fingerprint()}). '
+                'Auto-connect enabled on any Wi-Fi or LAN.',
+                "green",
+                error_code=OK,
+            )
+            return
+        self._update_configure_buttons()
+        self._set_status(
+            f"Status: Could not configure network.\n{error_msg or 'Try again.'}",
+            "red",
+            error_code=CONFIGURED_NETWORK_FAILED,
+        )
+
+    @staticmethod
+    def _primary_display_id(group):
+        if group is None:
+            return None
+        for display in getattr(group, "displays", ()):
+            if getattr(display, "enabled", False) and getattr(display, "primary", False):
+                return display.display_id
+        for display in getattr(group, "displays", ()):
+            if getattr(display, "enabled", False):
+                return display.display_id
+        return None
+
+    def _local_primary_work_rect(self):
+        try:
+            group = WindowsDisplayDiscovery().discover(
+                windows_machine_id(),
+                socket.gethostname(),
+            )
+            primary = next(
+                (display for display in group.displays if display.enabled and display.primary),
+                next((display for display in group.displays if display.enabled), None),
+            )
+            if primary is not None:
+                rect = primary.work_rect or primary.rect
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+        try:
+            width = int(self.winfo_screenwidth())
+            height = int(self.winfo_screenheight())
+            if width > 0 and height > 0:
+                return (0, 0, width, height)
+        except Exception:
+            pass
+        return (0, 0, 1920, 1080)
+
+    def _hide_layout_flash(self):
+        overlay = self.__dict__.get("_layout_flash_overlay")
+        if overlay is not None:
+            try:
+                overlay.hide()
+            except Exception:
+                pass
+
+    def _flash_layout_banner(self, cells, active_display_key, *, duration_ms=None):
+        if not cells:
+            return False
+        overlay = self.__dict__.get("_layout_flash_overlay")
+        if overlay is None:
+            overlay = _resolve("LayoutFlashOverlay")(self)
+            self._layout_flash_overlay = overlay
+        try:
+            return bool(
+                overlay.flash(
+                    cells,
+                    active_display_key,
+                    self._local_primary_work_rect(),
+                    duration_ms=duration_ms,
+                )
+            )
+        except Exception as error:
+            logger.debug("Could not display layout flash overlay (%s)", error_name(error))
+            return False
+
+    def _on_client_topology_applied(self, source, data):
+        if self.client is not source:
+            return
+        def _apply():
+            if self.client is not source:
+                return
+            toast = self.__dict__.get("topology_toast")
+            if toast is not None:
+                toast.hide()
+            flash = data.get("layout_flash") if isinstance(data, dict) else None
+            if isinstance(flash, dict):
+                parsed = _resolve("parse_layout_flash_cells")(flash.get("cells"))
+                if parsed:
+                    self._cn_auto_connecting = False
+                    display_group = getattr(source, "display_group", None)
+                    primary_id = self._primary_display_id(display_group)
+                    machine_id = getattr(source, "machine_id", None)
+                    active_key = (
+                        (machine_id, primary_id)
+                        if machine_id is not None and primary_id is not None
+                        else None
+                    )
+                    duration_ms = flash.get("duration_ms")
+                    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not (500 <= duration_ms <= 15000):
+                        duration_ms = _resolve("LAYOUT_FLASH_DURATION_MS")
+                    self._flash_layout_banner(parsed, active_key, duration_ms=duration_ms)
+        self.after(0, _apply)
+
+    def _auto_update_configured_network(
+        self,
+        source,
+        candidate,
+        *,
+        swap_auto_applying=False,
+        cn_auto_applying=False,
+    ):
+        del swap_auto_applying
+        if cn_auto_applying:
+            return False
+        registry = getattr(source, "session_registry", None)
+        ready_sessions_fn = getattr(registry, "ready_sessions", None)
+        ready_sessions = tuple(ready_sessions_fn()) if callable(ready_sessions_fn) else ()
+        cn_id = (
+            self.__dict__.get("_cn_active_network_id")
+            or getattr(source, "configured_network_id", None)
+            or self.__dict__.get("_role_swap_cn_id")
+        )
+        if not cn_id and not ready_sessions:
+            return False
+        store = self._get_cn_store()
+        existing = None
+        if cn_id:
+            try:
+                existing = store.find_network(cn_id)
+            except Exception:
+                return False
+            if existing is None:
+                self._cn_active_network_id = None
+                return False
+        if existing is None:
+            existing = self._current_configured_network_match()
+        if existing is None and ready_sessions:
+            try:
+                port = getattr(getattr(source, "control_network", None), "port", None)
+                server_id = getattr(source, "server_machine_id", None) or windows_machine_id()
+                existing = store.find_subset_network(
+                    server_id,
+                    [session.peer_identity for session in ready_sessions],
+                    port=port,
+                )
+            except Exception:
+                existing = None
+        if existing is None:
+            return False
+        ready_ids = {session.peer_identity for session in ready_sessions}
+        has_new_member = bool(ready_ids - existing.member_id_set()) and (1 + len(ready_ids) <= 3)
+        server_id = getattr(source, "server_machine_id", None) or windows_machine_id()
+        role_changed = existing.server_member().machine_id != server_id
+        if role_changed or has_new_member:
+            if self.__dict__.get("_cn_configure_in_progress", False):
+                return False
+            enroll_fn = getattr(source, "enroll_configured_network", None)
+            if not callable(enroll_fn):
+                return False
+            try:
+                return bool(
+                    enroll_fn(
+                        topology_dict=candidate,
+                        store=store,
+                        existing_network_id=existing.network_id,
+                        preserve_network_key=not has_new_member,
+                        silent=True,
+                        on_complete=lambda ok, net, err: self.after(
+                            0,
+                            lambda: self._on_server_configured_network_auto_updated(source, ok, net, err),
+                        ),
+                    )
+                )
+            except Exception as error:
+                logger.debug("Could not auto-update configured network (%s)", error_name(error))
+                return False
+        sync_fn = getattr(source, "sync_configured_network_topology", None)
+        if callable(sync_fn):
+            try:
+                return bool(sync_fn(existing.network_id, candidate, store=store))
+            except Exception as error:
+                logger.debug("Could not sync configured network topology (%s)", error_name(error))
+                return False
+        try:
+            return bool(store.update_topology(existing.network_id, candidate))
+        except Exception as error:
+            logger.debug("Could not persist configured network topology (%s)", error_name(error))
+            return False
+
+    def _on_server_configured_network_auto_updated(self, source, success, network, _error_msg):
+        if self.server is not source:
+            return
+        if success and network is not None:
+            self._cn_active_network_id = network.network_id
+            self._update_configure_buttons()
+
+    def _on_cn_networks_changed(self):
+        active_id = self.__dict__.get("_cn_active_network_id")
+        if active_id:
+            try:
+                if self._get_cn_store().find_network(active_id) is None:
+                    self._cn_active_network_id = None
+                    server = self.__dict__.get("server")
+                    if server is not None and getattr(server, "configured_network_id", None) == active_id:
+                        server.configured_network_id = None
+                    client = self.__dict__.get("client")
+                    client_cn = getattr(client, "configured_network", None) if client is not None else None
+                    if client_cn is not None and client_cn.network_id == active_id:
+                        client.configured_network = None
+            except Exception:
+                pass
+        self._update_configure_buttons()
+        self._refresh_idle_cn_presence()
+
+    def _on_client_configured_network_enrolled(self, source, network):
+        if self.client is not source:
+            return
+        silent = bool(getattr(source, "_last_cn_enroll_silent", False))
+        self._cn_configure_in_progress = False
+        self._cn_active_network_id = network.network_id
+        self._update_configure_buttons()
+        if not silent:
+            self._auto_enable_configured_startup()
+            self._set_status(
+                f'Status: Configured network "{network.name}" saved (key {network.short_fingerprint()}). '
+                'Auto-connect enabled on any Wi-Fi or LAN.',
+                "green",
+                error_code=OK,
+            )
+
+    def _on_client_configured_network_rejected(self, source, reason):
+        if self.client is not source:
+            return
+        self._cn_configure_in_progress = False
+        self._update_configure_buttons()
+        self._set_status(
+            f"Status: Configured network setup failed ({reason}).",
+            "red",
+            error_code=CONFIGURED_NETWORK_FAILED,
+        )
+
+    def _stop_idle_cn_presence(self):
+        engine = self.__dict__.get("_cn_presence_engine")
+        self._cn_presence_engine = None
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:
+                pass
+
+    def _start_idle_cn_presence(self, *, send_initial_burst=True, reason="idle", suppress_network_id=None):
+        if (
+            self.__dict__.get("_close_started", False)
+            or self.__dict__.get("server") is not None
+            or self.__dict__.get("client") is not None
+        ):
+            return False
+        try:
+            store = self._get_cn_store()
+            enabled = [net for net in store.load_networks() if net.auto_connect]
+        except Exception:
+            return False
+        if not enabled:
+            return False
+        self._stop_idle_cn_presence()
+        engine_cls = _resolve("ConfiguredNetworkPresenceEngine")
+        engine = engine_cls(
+            store=store,
+            local_machine_id=windows_machine_id(),
+            on_peer_verified=lambda net, peer, peer_ip, peer_ready=False: self.after(
+                0,
+                lambda: self._on_idle_cn_peer_verified(net, peer, peer_ip, peer_ready=peer_ready),
+            ),
+        )
+        if suppress_network_id:
+            engine.suppress_network(
+                suppress_network_id,
+                _resolve("COOLDOWN_AFTER_MANUAL_STOP_SECONDS"),
+            )
+        self._cn_presence_engine = engine
+        return engine.start(send_initial_burst=send_initial_burst, reason=reason)
+
+    def _refresh_idle_cn_presence(self):
+        if (
+            self.__dict__.get("_close_started", False)
+            or self.__dict__.get("server") is not None
+            or self.__dict__.get("client") is not None
+        ):
+            return False
+        self._stop_idle_cn_presence()
+        return self._start_idle_cn_presence(send_initial_burst=False, reason="networks_changed")
+
+    def _on_idle_cn_peer_verified(self, network, _peer_member, peer_ip, *, peer_ready=False):
+        del peer_ready
+        if (
+            self.__dict__.get("_close_started", False)
+            or self.__dict__.get("server") is not None
+            or self.__dict__.get("client") is not None
+        ):
+            return
+        local_role = network.local_role(windows_machine_id())
+        if local_role == "server":
+            self._start_configured_network_server(network)
+        elif local_role == "client":
+            self._start_configured_network_client(network, peer_ip=peer_ip)
+
+    def _init_configured_networks(self):
+        self._cn_init_timer = None
+        if (
+            self.__dict__.get("_close_started", False)
+            or self.__dict__.get("server") is not None
+            or self.__dict__.get("client") is not None
+        ):
+            return
+        try:
+            store = self._get_cn_store()
+            trigger = store.consume_autostart_trigger()
+        except Exception:
+            return
+        if trigger is not None:
+            network = store.find_network(trigger["network_id"])
+            if network is not None and network.auto_connect:
+                if trigger["role"] == "server":
+                    self._start_configured_network_server(network, auto_background=True)
+                    return
+                if trigger["role"] == "client":
+                    self._start_configured_network_client(
+                        network,
+                        peer_ip=trigger.get("peer_ip"),
+                        auto_background=True,
+                    )
+                    return
+        self._start_idle_cn_presence(send_initial_burst=True, reason="gui_startup")
+
+    def _activate_configured_network(self, network):
+        self._stop_idle_cn_presence()
+        local_role = network.local_role(windows_machine_id())
+        if local_role == "server":
+            self._start_configured_network_server(network)
+        elif local_role == "client":
+            self._start_configured_network_client(network, peer_ip=None)
+
+    def _start_configured_network_server(self, network, *, auto_background=False):
+        self._stop_idle_cn_presence()
+        self._cn_auto_connecting = bool(auto_background)
+        if auto_background:
+            set_daemon = self.__dict__.get("set_daemon_mode")
+            if set_daemon is None and "tk" in self.__dict__:
+                set_daemon = self.set_daemon_mode
+            if set_daemon is not None:
+                set_daemon(True)
+        tabview = self.__dict__.get("tabview")
+        if tabview is not None:
+            restore_saved_role(tabview, "server")
+        port_entry = self.__dict__.get("server_port_entry")
+        if port_entry is not None:
+            port_entry.delete(0, "end")
+            port_entry.insert(0, str(network.port))
+        self._configured_server_port = network.port
+        self._cn_active_network_id = network.network_id
+        self._cn_pending_topology = (
+            _resolve("deserialize_topology_for_network")(network.topology)
+            if network.topology is not None
+            else None
+        )
+        self._firewall_start_warning = None
+        onboarding = self.__dict__.get("firewall_onboarding")
+        if onboarding is not None:
+            try:
+                onboarding.refresh(network.port)
+                if hasattr(self, "_render_firewall_inspection"):
+                    self._render_firewall_inspection(onboarding.inspection)
+                if onboarding.inspection.state is FirewallState.DEVELOPMENT:
+                    self._firewall_start_warning = "Development firewall rule targets Python."
+                elif onboarding.inspection.state is FirewallState.PUBLIC_ONLY:
+                    self._firewall_start_warning = (
+                        "Public Wi-Fi detected: use a Configured Network or strong password on shared networks."
+                    )
+                elif onboarding.inspection.state is not FirewallState.READY:
+                    self._firewall_start_warning = (
+                        "Firewall setup was skipped; remote connections may be blocked."
+                    )
+            except Exception:
+                self._firewall_start_warning = None
+        self._start_server_after_firewall(
+            network.port,
+            None,
+            allow_password_auth=False,
+            configured_network_id=network.network_id,
+        )
+
+    def _cancel_cn_auto_connect(self):
+        self._cancel_after_timer("_cn_auto_connect_timer")
+        self._cn_auto_connect_target = None
+
+    def _start_configured_network_client(self, network, *, peer_ip=None, auto_background=False):
+        self._stop_idle_cn_presence()
+        self._cancel_client_auto_reconnect()
+        self._cancel_cn_auto_connect()
+        self._cn_auto_connecting = bool(auto_background)
+        if auto_background:
+            set_daemon = self.__dict__.get("set_daemon_mode")
+            if set_daemon is None and "tk" in self.__dict__:
+                set_daemon = self.set_daemon_mode
+            if set_daemon is not None:
+                set_daemon(True)
+        tabview = self.__dict__.get("tabview")
+        if tabview is not None:
+            restore_saved_role(tabview, "client")
+        server_member = network.server_member()
+        ip_entry = self.__dict__.get("client_ip_entry")
+        if ip_entry is not None:
+            ip_entry.set(server_member.windows_name or network.name)
+        port_entry = self.__dict__.get("client_port_entry")
+        if port_entry is not None:
+            port_entry.delete(0, "end")
+            port_entry.insert(0, str(network.port))
+        self._cn_active_network_id = network.network_id
+        self._cn_auto_connect_target = {
+            "network": network,
+            "peer_ip": peer_ip,
+            "attempt": 0,
+            "deadline": time.monotonic() + 12.0,
+        }
+        self._set_status(
+            f'Status: Connecting to configured network "{network.name}"...',
+            "orange",
+            error_code=OK,
+        )
+        self._attempt_cn_auto_connect()
+
+    def _attempt_cn_auto_connect(self):
+        self._cn_auto_connect_timer = None
+        target = self.__dict__.get("_cn_auto_connect_target")
+        if target is None or self.__dict__.get("_close_started", False):
+            return
+        network = target["network"]
+        attempt = target["attempt"]
+        target["attempt"] = attempt + 1
+        peer_ip = target.get("peer_ip")
+        server_member = network.server_member()
+        saved_record = (
+            {
+                "role": "server",
+                "mac": server_member.mac,
+                "name": server_member.windows_name,
+                "port": network.port,
+                "machine_id": server_member.machine_id,
+            }
+            if (server_member.mac or server_member.machine_id)
+            else None
+        )
+        direct_ip = peer_ip if (peer_ip and attempt < 4) else None
+        self._start_client_connection(
+            target_text=server_member.windows_name or network.name,
+            port=network.port,
+            password="",
+            saved_record=saved_record,
+            direct_ip=direct_ip,
+            configured_network=network,
+            auto_reconnect=True,
+        )
+
     def _init_overlay(self):
         from app.input_geometry import windows_work_area, work_area_geometry
 
         self.overlay = ctk.CTkToplevel(self)
         self.overlay.title("Conduit")
-        icon_path = Path(__file__).parent / "assets" / "app_icon.ico"
-        if icon_path.is_file():
-            overlay = self.overlay
-
-            def apply_overlay_icon():
-                if overlay.winfo_exists():
-                    overlay.iconbitmap(str(icon_path))
-
-            apply_overlay_icon()
-            # CTkToplevel schedules its own Windows icon at 200 ms.
-            overlay.after(250, apply_overlay_icon)
+        apply_window_icon(self.overlay)
         left, top, right, bottom = windows_work_area()
         self.overlay.geometry(work_area_geometry((left, top, right, bottom)))
         self.overlay.overrideredirect(True)
@@ -4354,11 +5466,8 @@ def run_mainloop(app):
 
 def run_gui():
     import ctypes
-    try:
-        # Give source launches their own taskbar group instead of Python's icon.
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Conduit.Conduit")
-    except (AttributeError, OSError):
-        pass
+    # Give source launches their own taskbar group instead of Python's icon.
+    set_process_app_user_model_id()
     try:
         # PROCESS_PER_MONITOR_DPI_AWARE ensures winfo_screenheight matches pynput physical pixels
         ctypes.windll.shcore.SetProcessDpiAwareness(2)

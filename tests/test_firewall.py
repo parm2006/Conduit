@@ -32,7 +32,7 @@ def matching_rule(spec, rule_protocol="tcp", **changes):
         "protocol": rule_protocol,
         "local_ports": ports,
         "application_name": spec.executable_path,
-        "profiles": frozenset({"private"}),
+        "profiles": frozenset({"domain", "private", "public"}),
         "remote_addresses": frozenset({"localsubnet"}),
         "edge_traversal": False,
     }
@@ -156,7 +156,7 @@ class FirewallRuleComparisonTests(unittest.TestCase):
             "protocol": "udp",
             "local_ports": "5000-5003",
             "application_name": r"C:\Other\Conduit.exe",
-            "profiles": frozenset({"private", "public"}),
+            "profiles": frozenset({"private"}),
             "remote_addresses": frozenset({"any"}),
             "edge_traversal": True,
         }
@@ -184,7 +184,7 @@ class EffectiveFirewallContractTests(unittest.TestCase):
             "protocol": "tcp",
             "local_ports": "any",
             "application_name": self.spec.executable_path,
-            "profiles": frozenset({"private"}),
+            "profiles": frozenset({"domain", "private", "public"}),
             "remote_addresses": frozenset({"any"}),
         }
         values.update(changes)
@@ -227,7 +227,7 @@ class EffectiveFirewallContractTests(unittest.TestCase):
             {"protocol": "udp", "local_ports": "4990-4999"},
             {"local_ports": "4990-4999"},
             {"application_name": r"C:\Other\Conduit.exe"},
-            {"profiles": frozenset({"public"})},
+            {"profiles": frozenset()},
             {"remote_addresses": frozenset({"127.0.0.1", "::1"})},
         )
 
@@ -301,7 +301,7 @@ class EffectiveFirewallContractTests(unittest.TestCase):
         )
 
         self.assertEqual(result.state, FirewallState.PUBLIC_ONLY)
-        self.assertEqual(result.reason_code, "private_profile_inactive")
+        self.assertEqual(result.reason_code, "public_network_warning")
 
     def test_nonready_allow_state_is_preserved(self):
         missing = FirewallInspection(FirewallState.MISSING, "rule_missing")

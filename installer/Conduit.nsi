@@ -22,8 +22,6 @@ SetCompressor /SOLID lzma
 !define NATIVE_HOST_NAME "com.conduit.browser_handoff"
 !define CHROME_NMH_KEY "Software\Google\Chrome\NativeMessagingHosts\${NATIVE_HOST_NAME}"
 !define EDGE_NMH_KEY "Software\Microsoft\Edge\NativeMessagingHosts\${NATIVE_HOST_NAME}"
-; Must match app.startup.CURRENT_WIFI_PLACEHOLDER.
-!define CURRENT_WIFI_PLACEHOLDER "(current Wi-Fi network)"
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "..\dist\Conduit-v${PRODUCT_VERSION}-Setup.exe"
@@ -56,12 +54,6 @@ Var StartupTaskAttempted
 Var StartupHelperMode
 Var StartupModeDropList
 Var StartupNoteLabel
-Var StartupWifiInput
-Var StartupWifiAddBtn
-Var StartupWifiCurrentBtn
-Var StartupWifiList
-Var StartupWifiRemoveBtn
-Var StartupWifiStatus
 
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW Welcome
 !insertmacro MUI_PAGE_WELCOME
@@ -86,6 +78,8 @@ Page custom StartupOptionsPage StartupOptionsLeave
 !insertmacro MUI_LANGUAGE "English"
 
 !include "WizardTheme.nsh"
+!include "..\build\conduit-runtime-install.nsh"
+!include "..\build\conduit-runtime-uninstall.nsh"
 
 !macro RegisterBrowserHandoffHost
   SetRegView 64
@@ -194,7 +188,7 @@ Function .onInit
   StrCpy $TransactionFilesWritten "0"
   StrCpy $ExistingInstallState "fresh"
   StrCpy $StartupTaskAttempted "0"
-  StrCpy $StartupHelperMode "manual"
+  StrCpy $StartupHelperMode "configured"
   IfSilent silent_install interactive_install
 
 silent_install:
@@ -219,9 +213,21 @@ classify_next_entry:
   StrCmp $3 ".." classify_advance
   IfFileExists "$INSTDIR\$3\*.*" 0 classify_check_root_file
 
-  StrCmp $3 "BrowserHandoff" 0 unknown_install_contents
+  StrCmp $3 "BrowserHandoff" 0 classify_check_internal_dir
   Call ClassifyBrowserHandoffDir
   StrCmp $8 "ok" classify_allowed_entry unknown_install_contents
+
+classify_check_internal_dir:
+  StrCmp $3 "_internal" 0 unknown_install_contents
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\_internal") i .r0'
+  ${If} $0 == -1
+    Goto unknown_install_contents
+  ${EndIf}
+  IntOp $0 $0 & 0x400
+  ${If} $0 != 0
+    Goto unknown_install_contents
+  ${EndIf}
+  Goto classify_allowed_entry
 
 classify_check_root_file:
   StrCmp $3 "ConduitLauncher.exe" classify_allowed_entry
@@ -381,6 +387,8 @@ Function CleanupPartialInstall
   ClearErrors
   !insertmacro DeleteBrowserHandoffFiles "partial"
   IfErrors partial_cleanup_failed
+  !insertmacro DeleteRuntimeFiles "partial"
+  IfErrors partial_cleanup_failed
   Delete "$INSTDIR\ConduitLauncher.exe"
   Delete "$INSTDIR\Conduit.exe"
   Delete "$INSTDIR\Conduit Source.url"
@@ -482,6 +490,9 @@ upgrade_uninst_deleted:
   ClearErrors
   !insertmacro DeleteBrowserHandoffFiles "upgrade"
   IfErrors upgrade_cleanup_failed
+  ClearErrors
+  !insertmacro DeleteRuntimeFiles "upgrade"
+  IfErrors upgrade_cleanup_failed
   Return
 
 upgrade_cleanup_executable_locked:
@@ -506,7 +517,7 @@ Function PrepareExistingInstall
 FunctionEnd
 
 Function FirewallConsentPage
-  !insertmacro MUI_HEADER_TEXT "Private network access" "Allow nearby computers to connect to Conduit Server."
+  !insertmacro MUI_HEADER_TEXT "Local network access" "Allow nearby computers on your local network to connect to Conduit."
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
@@ -515,7 +526,7 @@ Function FirewallConsentPage
 
   !insertmacro Surface $0
   !insertmacro CleanFooter
-  !insertmacro CaptionLine 0 0 100% 30u "Allow connections from the local subnet on Private networks only. Public networks remain blocked." $BodyFont "F2F2F2"
+  !insertmacro CaptionLine 0 0 100% 34u "Allow LocalSubnet connections on Private, Domain, and Public networks. Internet traffic stays blocked. On shared Public Wi-Fi, use Configured Networks or a strong password." $BodyFont "F2F2F2"
   !insertmacro CaptionLine 0 32u 100% 16u "TCP 28903-28905     /     UDP 28906" $SmallFont "78BBF2"
   !insertmacro CaptionLine 0 52u 100% 31u "If Windows has a matching block, setup may disable only that exact executable rule for Conduit." $SmallFont "C4C4C4"
 
@@ -573,63 +584,32 @@ Function StartupOptionsPage
   !insertmacro Surface $0
   !insertmacro CleanFooter
 
-  ${NSD_CreateLabel} 0 2u 44% 12u "Open on startup:"
+  ${NSD_CreateLabel} 0 2u 40% 12u "Open on startup:"
   Pop $1
   SetCtlColors $1 "F2F2F2" "${MUI_BGCOLOR}"
   SendMessage $1 ${WM_SETFONT} $BodyFont 1
 
-  ${NSD_CreateDropList} 46% 0u 54% 64u ""
+  ${NSD_CreateDropList} 42% 0u 58% 64u ""
   Pop $StartupModeDropList
   SetCtlColors $StartupModeDropList "F2F2F2" "303030"
   SendMessage $StartupModeDropList ${WM_SETFONT} $SmallFont 1
   System::Call 'uxtheme::SetWindowTheme(p $StartupModeDropList, w "DarkMode_CFD", p 0)'
   ${NSD_CB_AddString} $StartupModeDropList "Manual (shortcuts only)"
+  ${NSD_CB_AddString} $StartupModeDropList "Configured networks only (auto-connect)"
   ${NSD_CB_AddString} $StartupModeDropList "Always (at Windows sign-in)"
-  ${NSD_CB_AddString} $StartupModeDropList "Specific Wi-Fi networks only"
-  ${If} $StartupHelperMode == "enable"
+  ${If} $StartupHelperMode == "configured"
     SendMessage $StartupModeDropList ${CB_SETCURSEL} 1 0
-  ${ElseIf} $StartupHelperMode == "wifi"
+  ${ElseIf} $StartupHelperMode == "enable"
     SendMessage $StartupModeDropList ${CB_SETCURSEL} 2 0
   ${Else}
     SendMessage $StartupModeDropList ${CB_SETCURSEL} 0 0
   ${EndIf}
   ${NSD_OnChange} $StartupModeDropList StartupModeChanged
 
-  ${NSD_CreateLabel} 0 18u 100% 16u ""
+  ${NSD_CreateLabel} 0 24u 100% 48u ""
   Pop $StartupNoteLabel
   SetCtlColors $StartupNoteLabel "C4C4C4" "${MUI_BGCOLOR}"
   SendMessage $StartupNoteLabel ${WM_SETFONT} $SmallFont 1
-
-  ${NSD_CreateText} 0 36u 52% 14u ""
-  Pop $StartupWifiInput
-  SetCtlColors $StartupWifiInput "F2F2F2" "303030"
-  SendMessage $StartupWifiInput ${WM_SETFONT} $SmallFont 1
-  SendMessage $StartupWifiInput ${EM_SETCUEBANNER} 0 "STR:Wi-Fi name (case sensitive)"
-
-  ${NSD_CreateButton} 54% 36u 15% 14u "Add"
-  Pop $StartupWifiAddBtn
-  !insertmacro ThemeButton $StartupWifiAddBtn
-  ${NSD_OnClick} $StartupWifiAddBtn StartupAddWifi
-
-  ${NSD_CreateButton} 71% 36u 29% 14u "+ Current Wi-Fi"
-  Pop $StartupWifiCurrentBtn
-  !insertmacro ThemeButton $StartupWifiCurrentBtn
-  ${NSD_OnClick} $StartupWifiCurrentBtn StartupAddCurrentWifi
-
-  nsDialogs::CreateControl LISTBOX ${WS_VISIBLE}|${WS_CHILD}|${WS_TABSTOP}|${WS_VSCROLL}|${WS_BORDER}|${LBS_NOTIFY}|${LBS_NOINTEGRALHEIGHT} ${WS_EX_CLIENTEDGE} 0 54u 76% 62u ""
-  Pop $StartupWifiList
-  SetCtlColors $StartupWifiList "F2F2F2" "303030"
-  SendMessage $StartupWifiList ${WM_SETFONT} $SmallFont 1
-
-  ${NSD_CreateButton} 78% 54u 22% 15u "Remove"
-  Pop $StartupWifiRemoveBtn
-  !insertmacro ThemeButton $StartupWifiRemoveBtn
-  ${NSD_OnClick} $StartupWifiRemoveBtn StartupRemoveWifi
-
-  ${NSD_CreateLabel} 0 120u 100% 16u ""
-  Pop $StartupWifiStatus
-  SetCtlColors $StartupWifiStatus "F4CC58" "${MUI_BGCOLOR}"
-  SendMessage $StartupWifiStatus ${WM_SETFONT} $SmallFont 1
 
   Call UpdateStartupPageVisibility
   GetDlgItem $0 $HWNDPARENT 1
@@ -639,155 +619,25 @@ FunctionEnd
 
 Function StartupModeChanged
   Pop $0
-  SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:"
   Call UpdateStartupPageVisibility
 FunctionEnd
 
 Function UpdateStartupPageVisibility
   SendMessage $StartupModeDropList ${CB_GETCURSEL} 0 0 $0
   ${If} $0 == 1
+    StrCpy $StartupHelperMode "configured"
+    SendMessage $StartupNoteLabel ${WM_SETTEXT} 0 "STR:Listen silently for verified configured-network peers on any Wi-Fi or LAN and auto-open Conduit when a peer comes online. After connecting once, click Configure Network in Conduit."
+  ${ElseIf} $0 == 2
     StrCpy $StartupHelperMode "enable"
     SendMessage $StartupNoteLabel ${WM_SETTEXT} 0 "STR:Open Conduit automatically when you sign in to Windows."
-    StrCpy $1 ${SW_HIDE}
-  ${ElseIf} $0 == 2
-    StrCpy $StartupHelperMode "wifi"
-    ${NSD_LB_GetCount} $StartupWifiList $2
-    SendMessage $StartupNoteLabel ${WM_SETTEXT} 0 "STR:Open at sign-in or when joining a listed Wi-Fi network ($2/10 saved)."
-    StrCpy $1 ${SW_SHOW}
   ${Else}
     StrCpy $StartupHelperMode "manual"
     SendMessage $StartupNoteLabel ${WM_SETTEXT} 0 "STR:Open Conduit manually from the Start menu or desktop shortcut."
-    StrCpy $1 ${SW_HIDE}
-  ${EndIf}
-  ShowWindow $StartupWifiInput $1
-  ShowWindow $StartupWifiAddBtn $1
-  ShowWindow $StartupWifiCurrentBtn $1
-  ShowWindow $StartupWifiList $1
-  ShowWindow $StartupWifiRemoveBtn $1
-  ShowWindow $StartupWifiStatus $1
-FunctionEnd
-
-Function AddWifiNameToList
-  StrCpy $8 "err"
-  ${If} $0 == ""
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Enter a printable Wi-Fi name of 1-32 UTF-8 bytes."
-    Return
-  ${EndIf}
-  StrCpy $2 0
-  StrCpy $4 "0"
-wifi_ws_loop:
-  StrCpy $3 $0 1 $2
-  StrCmp $3 "" wifi_ws_done
-  StrCmp $3 " " wifi_ws_next
-  StrCmp $3 "$\t" wifi_ws_next
-  StrCpy $4 "1"
-  Goto wifi_ws_done
-wifi_ws_next:
-  IntOp $2 $2 + 1
-  Goto wifi_ws_loop
-wifi_ws_done:
-  ${If} $4 == "0"
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Enter a printable Wi-Fi name of 1-32 UTF-8 bytes."
-    Return
-  ${EndIf}
-  System::Call 'kernel32::WideCharToMultiByte(i 65001, i 0, w r0, i -1, p 0, i 0, p 0, p 0) i .r1'
-  ${If} $1 < 2
-  ${OrIf} $1 > 33
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Enter a printable Wi-Fi name of 1-32 UTF-8 bytes."
-    Return
-  ${EndIf}
-  ${NSD_LB_GetCount} $StartupWifiList $1
-  ${If} $1 >= 10
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:You can add up to 10 Wi-Fi networks."
-    Return
-  ${EndIf}
-  StrCpy $2 0
-wifi_dup_loop:
-  ${If} $2 >= $1
-    Goto wifi_dup_done
-  ${EndIf}
-  System::Call 'user32::SendMessage(p $StartupWifiList, i ${LB_GETTEXT}, p r2, t .s)'
-  Pop $3
-  StrCmpS $3 $0 0 wifi_dup_next
-  SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:That network is already listed."
-  Return
-wifi_dup_next:
-  IntOp $2 $2 + 1
-  Goto wifi_dup_loop
-wifi_dup_done:
-  ${NSD_LB_AddString} $StartupWifiList "$0"
-  SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:"
-  StrCpy $8 "ok"
-  Call UpdateStartupPageVisibility
-FunctionEnd
-
-Function StartupAddWifi
-  Pop $0
-  ${NSD_GetText} $StartupWifiInput $0
-  Call AddWifiNameToList
-  ${If} $8 == "ok"
-    SendMessage $StartupWifiInput ${WM_SETTEXT} 0 "STR:"
-  ${EndIf}
-FunctionEnd
-
-Function StartupAddCurrentWifi
-  Pop $0
-  ; Setup itself never queries Wi-Fi APIs. The installed Conduit startup helper
-  ; replaces this placeholder with the connected network name after install.
-  StrCpy $0 "${CURRENT_WIFI_PLACEHOLDER}"
-  Call AddWifiNameToList
-  ${If} $8 == "ok"
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Conduit saves the Wi-Fi you are connected to when Setup finishes."
-  ${EndIf}
-FunctionEnd
-
-Function StartupRemoveWifi
-  Pop $0
-  SendMessage $StartupWifiList ${LB_GETCURSEL} 0 0 $1
-  ${If} $1 >= 0
-    SendMessage $StartupWifiList ${LB_DELETESTRING} $1 0
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:"
-    Call UpdateStartupPageVisibility
   ${EndIf}
 FunctionEnd
 
 Function StartupOptionsLeave
-  ${If} $StartupHelperMode != "wifi"
-    Return
-  ${EndIf}
-  ${NSD_GetText} $StartupWifiInput $0
-  ${If} $0 != ""
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Click Add to add that network, or clear the text box."
-    Abort
-  ${EndIf}
-  ${NSD_LB_GetCount} $StartupWifiList $1
-  ${If} $1 < 1
-  ${OrIf} $1 > 10
-    SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Add between 1 and 10 Wi-Fi networks before installing."
-    Abort
-  ${EndIf}
-  InitPluginsDir
-  ClearErrors
-  FileOpen $3 "$PLUGINSDIR\wifi-networks.txt" w
-  IfErrors wifi_write_failed
-  FileWriteWord $3 0xFEFF
-  StrCpy $2 0
-wifi_write_loop:
-  ${If} $2 >= $1
-    Goto wifi_write_done
-  ${EndIf}
-  System::Call 'user32::SendMessage(p $StartupWifiList, i ${LB_GETTEXT}, p r2, t .s)'
-  Pop $4
-  FileWriteUTF16LE $3 "$4$\r$\n"
-  IntOp $2 $2 + 1
-  Goto wifi_write_loop
-wifi_write_done:
-  FileClose $3
-  IfErrors wifi_write_failed
-  Return
-wifi_write_failed:
-  SendMessage $StartupWifiStatus ${WM_SETTEXT} 0 "STR:Could not prepare the Wi-Fi network list. Retry or pick Manual."
-  Abort
+  Call UpdateStartupPageVisibility
 FunctionEnd
 
 Function RollbackInstall
@@ -807,6 +657,7 @@ Function CleanupTransactionFiles
   ${EndIf}
   !insertmacro UnregisterBrowserHandoffHost
   !insertmacro DeleteBrowserHandoffFiles "rollback"
+  !insertmacro DeleteRuntimeFiles "rollback"
   Delete "$DESKTOP\Conduit.lnk"
   Delete "$SMPROGRAMS\Conduit.lnk"
   Delete "$INSTDIR\Uninstall.exe"
@@ -888,7 +739,8 @@ upgrade_ready:
 
   SetOutPath "$INSTDIR"
   File "..\dist\ConduitLauncher.exe"
-  File "/oname=Conduit.exe" "..\dist\Conduit-v${PRODUCT_VERSION}.exe"
+  File "..\dist\Conduit-v${PRODUCT_VERSION}\Conduit.exe"
+  !insertmacro InstallRuntimeFiles
   File "..\LICENSE"
   File "..\build\THIRD_PARTY_NOTICES.txt"
   ClearErrors
@@ -932,11 +784,7 @@ upgrade_ready:
   ; the final fallible step so no later installer failure can strand disabled
   ; conflict rules outside that exact-object transaction.
   StrCpy $StartupTaskAttempted "1"
-  ${If} $StartupHelperMode == "wifi"
-    ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper wifi --networks-file "$PLUGINSDIR\wifi-networks.txt"' $0
-  ${Else}
-    ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper $StartupHelperMode' $0
-  ${EndIf}
+  ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper $StartupHelperMode' $0
   ${If} $0 != 0
     StrCpy $R0 $0
     Call RollbackInstall
@@ -996,6 +844,7 @@ uninstall_firewall_warning_done:
 
   !insertmacro UnregisterBrowserHandoffHost
   !insertmacro DeleteBrowserHandoffFiles "uninstall"
+  !insertmacro DeleteRuntimeFiles "uninstall"
   Delete "$DESKTOP\Conduit.lnk"
   Delete "$SMPROGRAMS\Conduit.lnk"
   Delete "$INSTDIR\Conduit Source.url"

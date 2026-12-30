@@ -7,6 +7,7 @@ from app.keyboard_navigation import install_keyboard_navigation
 from app import input_geometry
 from app.file_transfer.toast import TOAST_HEIGHT, TOAST_WIDTH
 from app.safe_errors import error_name
+from app.window_icon import apply_window_icon
 
 
 logger = logging.getLogger(__name__)
@@ -87,7 +88,17 @@ class TopologyIdentificationToast:
         self.root = root
         self.on_disconnect = on_disconnect
         self.group = None
-        self.window = ctk.CTkToplevel(root)
+        self.window = None
+        self.body = None
+        self.title = None
+        self.details = None
+        self.disconnect = None
+
+    def _ensure_window(self):
+        if getattr(self, "window", None) is not None:
+            return
+        self.window = ctk.CTkToplevel(self.root)
+        apply_window_icon(self.window)
         install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
@@ -110,17 +121,18 @@ class TopologyIdentificationToast:
             wraplength=self.DETAILS_WRAP_LENGTH,
         )
         self.details.pack(fill="x", padx=16, pady=(2, 12))
-        if on_disconnect is not None:
+        if self.on_disconnect is not None:
             self.disconnect = ctk.CTkButton(
                 self.body,
                 text="Disconnect",
                 width=82,
                 height=24,
-                command=on_disconnect,
+                command=self.on_disconnect,
             )
             self.disconnect.place(relx=1.0, x=-12, y=12, anchor="ne")
 
     def show(self, group, color, connection_state="connected"):
+        self._ensure_window()
         self.group = group
         view = topology_toast_view(group, color, connection_state)
         self.body.configure(fg_color=view.color)
@@ -148,7 +160,9 @@ class TopologyIdentificationToast:
 
     def hide(self):
         self.group = None
-        self.window.withdraw()
+        window = getattr(self, "window", None)
+        if window is not None:
+            window.withdraw()
 
 
 class DisplayChangeWarningToast:
@@ -158,7 +172,16 @@ class DisplayChangeWarningToast:
     def __init__(self, root):
         self.root = root
         self._hide_after = None
-        self.window = ctk.CTkToplevel(root)
+        self.window = None
+        self.body = None
+        self.title = None
+        self.details = None
+
+    def _ensure_window(self):
+        if getattr(self, "window", None) is not None:
+            return
+        self.window = ctk.CTkToplevel(self.root)
+        apply_window_icon(self.window)
         install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
@@ -195,6 +218,7 @@ class DisplayChangeWarningToast:
         if self._hide_after is not None:
             self.root.after_cancel(self._hide_after)
             self._hide_after = None
+        self._ensure_window()
         self.body.configure(fg_color=view.color)
         self.title.configure(text=view.title, fg_color=view.color)
         self.details.configure(text=view.details, fg_color=view.color)
@@ -215,4 +239,6 @@ class DisplayChangeWarningToast:
 
     def hide(self):
         self._hide_after = None
-        self.window.withdraw()
+        window = getattr(self, "window", None)
+        if window is not None:
+            window.withdraw()

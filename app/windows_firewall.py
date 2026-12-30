@@ -1,6 +1,7 @@
 """Windows Firewall COM boundary for the Conduit-owned inbound rule."""
 
 from app.firewall import (
+    CONDUIT_FIREWALL_ALLOWED_PROFILES,
     CONDUIT_FIREWALL_RULE_NAME,
     CONDUIT_FIREWALL_RULE_NAMES,
     CONDUIT_FIREWALL_TCP_RULE_NAME,
@@ -24,6 +25,11 @@ _NET_FW_IP_PROTOCOL_ANY = 256
 _NET_FW_PROFILE2_DOMAIN = 1
 _NET_FW_PROFILE2_PRIVATE = 2
 _NET_FW_PROFILE2_PUBLIC = 4
+_NET_FW_PROFILE2_ALL_LOCAL = (
+    _NET_FW_PROFILE2_DOMAIN
+    | _NET_FW_PROFILE2_PRIVATE
+    | _NET_FW_PROFILE2_PUBLIC
+)
 
 
 def _default_policy_factory():
@@ -124,7 +130,7 @@ def _observed_rule(rule):
     )
 
 
-def _observed_block_rule(rule, spec):
+def _observed_block_rule(rule, spec, active_profiles=None):
     if not bool(rule.Enabled):
         return None
     if rule.Direction != _NET_FW_RULE_DIR_IN:
@@ -140,7 +146,12 @@ def _observed_block_rule(rule, spec):
     ):
         return None
     profiles = _profiles_from_mask(int(rule.Profiles))
-    if "private" not in profiles:
+    target_profiles = (
+        {str(profile).casefold() for profile in active_profiles}
+        if active_profiles is not None
+        else CONDUIT_FIREWALL_ALLOWED_PROFILES
+    )
+    if "all" not in profiles and not (profiles & target_profiles):
         return None
     return ObservedFirewallRule(
         name=str(rule.Name),
@@ -156,17 +167,21 @@ def _observed_block_rule(rule, spec):
     )
 
 
-def _observed_block_rules(rules, spec):
+def _observed_block_rules(rules, spec, active_profiles=None):
     for rule in rules:
-        observed = _observed_block_rule(rule, spec)
+        observed = _observed_block_rule(rule, spec, active_profiles=active_profiles)
         if observed is not None:
             yield observed
 
 
-def _matching_block_rule_objects(rules, spec):
+def _matching_block_rule_objects(rules, spec, active_profiles=None):
     for rule in rules:
-        observed = _observed_block_rule(rule, spec)
-        if observed is not None and block_rule_conflicts(spec, observed):
+        observed = _observed_block_rule(rule, spec, active_profiles=active_profiles)
+        if observed is not None and block_rule_conflicts(
+            spec,
+            observed,
+            active_profiles=active_profiles,
+        ):
             yield rule
 
 
@@ -245,11 +260,12 @@ class WindowsFirewallBackend:
                 FirewallState.DEVELOPMENT,
             }:
                 return allow_inspection
+            active_profiles = _profiles_from_mask(int(policy.CurrentProfileTypes))
             return evaluate_effective_firewall(
                 spec,
                 allow_inspection,
-                _observed_block_rules(rules, spec),
-                _profiles_from_mask(int(policy.CurrentProfileTypes)),
+                _observed_block_rules(rules, spec, active_profiles=active_profiles),
+                active_profiles,
             )
         except Exception as error:
             return _failure_inspection(error, "inspection_failed")
@@ -293,7 +309,6 @@ class WindowsFirewallBackend:
             active_profiles = _profiles_from_mask(
                 int(policy.CurrentProfileTypes)
             )
-            private_active = "private" in active_profiles
 
             tcp_inspection, udp_inspection, combined = self._inspect_allow_rules(
                 rules, spec
@@ -306,10 +321,12 @@ class WindowsFirewallBackend:
             }:
                 return combined
 
-            conflicts = (
-                list(_matching_block_rule_objects(rules, spec))
-                if private_active
-                else []
+            conflicts = list(
+                _matching_block_rule_objects(
+                    rules,
+                    spec,
+                    active_profiles=active_profiles,
+                )
             )
 
             needs_allow_fix = combined.state in {
@@ -380,10 +397,8 @@ class WindowsFirewallBackend:
         if result.state in {
             FirewallState.READY,
             FirewallState.DEVELOPMENT,
-        } or (
-            not private_active
-            and result.state is FirewallState.PUBLIC_ONLY
-        ):
+            FirewallState.PUBLIC_ONLY,
+        }:
             return result
 
         if not self._rollback_repair(
@@ -458,14 +473,14 @@ class WindowsFirewallBackend:
     def _configure_tcp_rule(rule, spec):
         rule.Name = CONDUIT_FIREWALL_TCP_RULE_NAME
         rule.Description = (
-            f"Allow Conduit Server on private local networks "
+            f"Allow Conduit Server on local networks "
             f"(TCP {spec.tcp_ports})."
         )
         rule.Grouping = "Conduit"
         rule.Protocol = _NET_FW_IP_PROTOCOL_TCP
         rule.LocalPorts = spec.tcp_ports
         rule.ApplicationName = spec.executable_path
-        rule.Profiles = _NET_FW_PROFILE2_PRIVATE
+        rule.Profiles = _NET_FW_PROFILE2_ALL_LOCAL
         rule.RemoteAddresses = "LocalSubnet"
         rule.Direction = _NET_FW_RULE_DIR_IN
         rule.Action = _NET_FW_ACTION_ALLOW
@@ -478,14 +493,14 @@ class WindowsFirewallBackend:
     def _configure_udp_rule(rule, spec):
         rule.Name = CONDUIT_FIREWALL_UDP_RULE_NAME
         rule.Description = (
-            f"Allow Conduit Streamer on private local networks "
+            f"Allow Conduit Streamer on local networks "
             f"(UDP {spec.udp_ports})."
         )
         rule.Grouping = "Conduit"
         rule.Protocol = _NET_FW_IP_PROTOCOL_UDP
         rule.LocalPorts = spec.udp_ports
         rule.ApplicationName = spec.executable_path
-        rule.Profiles = _NET_FW_PROFILE2_PRIVATE
+        rule.Profiles = _NET_FW_PROFILE2_ALL_LOCAL
         rule.RemoteAddresses = "LocalSubnet"
         rule.Direction = _NET_FW_RULE_DIR_IN
         rule.Action = _NET_FW_ACTION_ALLOW

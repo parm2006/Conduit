@@ -1,5 +1,6 @@
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
@@ -29,6 +30,7 @@ from app.clipboard_formats import decode_clipboard_message, encode_clipboard_mes
 from app.clipboard_hub import ClipboardHub
 from app.latest_wins_sender import LatestWinsSender
 from app.safe_errors import error_name
+from app.wire_stealth import PeerAuthGuard
 from app.global_hotkey import GlobalHotkeyMonitor
 from app.ports import DEFAULT_BASE_PORT
 from app.input_router import InputRouter, LocalServer
@@ -38,6 +40,7 @@ from app.machine_network import (
     is_lan_ipv4,
     local_mac_for_ip,
     local_macs,
+    normalize_mac,
 )
 from app.role_swap import (
     ROLE_SWAP_COMMIT_ACK_TIMEOUT,
@@ -140,7 +143,7 @@ class _ServerClusterControl:
 class ConduitServer:
     def __init__(
         self,
-        password,
+        password=None,
         port=DEFAULT_BASE_PORT,
         on_capture_start=None,
         on_capture_stop=None,
@@ -149,6 +152,12 @@ class ConduitServer:
         on_topology_edit_cancel=None,
         on_role_swap_availability_changed=None,
         on_role_swap_requested=None,
+        allow_password_auth=True,
+        configured_network_store=None,
+        configured_network_id=None,
+        on_configured_network_request=None,
+        signing_key_loader=None,
+        on_peer_ip_blocked=None,
     ):
         self.on_capture_start = on_capture_start
         self.on_capture_stop = on_capture_stop
@@ -156,9 +165,19 @@ class ConduitServer:
         self.on_topology_edit_cancel = on_topology_edit_cancel
         self.on_role_swap_availability_changed = on_role_swap_availability_changed
         self.on_role_swap_requested = on_role_swap_requested
+        self.on_configured_network_request = on_configured_network_request
+        self.on_peer_ip_blocked = on_peer_ip_blocked
+        self.allow_password_auth = bool(allow_password_auth)
+        self.configured_network_store = configured_network_store
+        self.configured_network_id = configured_network_id
+        self.signing_key_loader = signing_key_loader
+        self.auth_guard = PeerAuthGuard(on_ip_blocked=self._handle_peer_ip_blocked)
         
         self.identity = load_identity()
-        self.session_registry = SessionRegistry(password)
+        self.session_registry = SessionRegistry(
+            password,
+            allow_password_auth=self.allow_password_auth,
+        )
         self.server_machine_id = windows_machine_id()
         self.server_windows_name = socket.gethostname()
         self.control_network = NetworkServer(
@@ -166,21 +185,29 @@ class ConduitServer:
             coordinator=self.session_registry, identity=self.identity,
             windows_name=self.server_windows_name,
             machine_id=self.server_machine_id,
+            configured_network_verifier=self._verify_configured_network_member,
+            signing_key_loader=self._load_configured_signing_key,
+            auth_guard=self.auth_guard,
         )
         self.data_network = NetworkServer(
             password, '0.0.0.0', port + 1, role='data',
             coordinator=self.session_registry, identity=self.identity,
+            auth_guard=self.auth_guard,
         )
         self.file_network = FileLaneServer(
             host='0.0.0.0', port=port + 2, identity=self.identity,
             coordinator=self.session_registry,
+            auth_guard=self.auth_guard,
         )
+        self._cn_presence_engine = None
         self.lan_discovery = (
             LanDiscoveryResponder(
                 port + 3,
                 server_port=port,
                 get_macs=local_macs,
                 get_machine_id=lambda: self.server_machine_id,
+                extra_packet_handler=self._handle_cn_discovery_packet,
+                allow_legacy_discovery=self.allow_password_auth,
             )
             if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65532
             else None
@@ -273,6 +300,8 @@ class ConduitServer:
         self._role_swap_lock = threading.Lock()
         self._role_swap_transaction = None
         self._last_role_swap_available = None
+        self._cn_enroll_lock = threading.Lock()
+        self._cn_enroll_tx = None
         self.routing_suspended = False
         
         # Setup control network callbacks
@@ -327,6 +356,18 @@ class ConduitServer:
         )
         self.control_network.register_callback(
             'role_swap_commit_ack', self.on_role_swap_commit_ack,
+        )
+        self.control_network.register_callback(
+            'configured_network_request', self.on_configured_network_request_message,
+        )
+        self.control_network.register_callback(
+            'configured_network_enroll_offer', self.on_configured_network_enroll_offer,
+        )
+        self.control_network.register_callback(
+            'configured_network_enroll_ack', self.on_configured_network_enroll_ack,
+        )
+        self.control_network.register_callback(
+            'configured_network_rejected', self.on_configured_network_rejected,
         )
         self.control_network.register_callback(
             'candidate_pending',
@@ -442,6 +483,7 @@ class ConduitServer:
         if coordinator is not None:
             coordinator.cancel()
         self._abort_role_swap_transaction(shutdown=True)
+        self._abort_cn_enrollment()
         self._abort_topology_transaction(shutdown=True)
         self.global_hotkey_monitor.stop()
         self.cluster_file_router.stop()
@@ -2435,6 +2477,7 @@ class ConduitServer:
         on_complete=None,
         prepare_timeout=ROLE_SWAP_PREPARE_TIMEOUT,
         commit_ack_timeout=ROLE_SWAP_COMMIT_ACK_TIMEOUT,
+        ephemeral_swap_secret=None,
     ):
         lock = self._get_role_swap_lock()
         with lock:
@@ -2475,6 +2518,8 @@ class ConduitServer:
             prepare_msg["server_mac_address"] = server_mac
         if layout_payload is not None:
             prepare_msg["layout"] = layout_payload
+        if isinstance(ephemeral_swap_secret, str) and ephemeral_swap_secret:
+            prepare_msg["swap_secret"] = ephemeral_swap_secret
 
         def complete(outcome):
             if callable(on_complete):
@@ -2671,4 +2716,447 @@ class ConduitServer:
             if shutdown:
                 transaction["shutdown"] = True
             transaction["condition"].notify_all()
+            return True
+
+    # ------------------------------------------------------------------
+    # Configured Networks verification, discovery & enrollment
+    # ------------------------------------------------------------------
+
+    def _handle_peer_ip_blocked(self, ip, reason):
+        logger.warning(
+            "Temporarily blocked peer IP %s after repeated failures (%s)",
+            ip,
+            reason,
+        )
+        callback = self.__dict__.get("on_peer_ip_blocked")
+        if callable(callback):
+            try:
+                callback(ip, reason)
+            except Exception as error:
+                logger.debug("IP block callback failed (%s)", error_name(error))
+
+    def _get_cn_store(self):
+        store = self.__dict__.get("configured_network_store")
+        if store is None:
+            from app.configured_networks import ConfiguredNetworkStore
+
+            store = ConfiguredNetworkStore()
+            self.configured_network_store = store
+        return store
+
+    def _load_configured_signing_key(self):
+        loader = self.__dict__.get("signing_key_loader")
+        if callable(loader):
+            return loader()
+        return self._get_cn_store().load_or_create_signing_key()
+
+    def _verify_configured_network_member(self, network_id, peer_identity):
+        pinned_id = self.__dict__.get("configured_network_id")
+        if pinned_id is not None and network_id != pinned_id:
+            return None
+        store = self._get_cn_store()
+        network = store.find_network(network_id)
+        if network is None:
+            return None
+        if pinned_id is None and not network.auto_connect:
+            return None
+        if network.port != self.control_network.port:
+            return None
+        if network.local_role(self.server_machine_id) != "server":
+            return None
+        member = network.member_by_id(peer_identity)
+        if member is None or member.role != "client":
+            return None
+        return network, member
+
+    def _handle_cn_discovery_packet(self, data, sender_addr, reply_send):
+        engine = self.__dict__.get("_cn_presence_engine")
+        if engine is None:
+            from app.network_watcher import ConfiguredNetworkPresenceEngine
+
+            engine = ConfiguredNetworkPresenceEngine(
+                store=self._get_cn_store(),
+                local_machine_id=self.server_machine_id,
+                enable_system_monitors=False,
+            )
+            self._cn_presence_engine = engine
+        handler = engine.build_server_packet_handler(
+            self.control_network.port,
+            active_network_id=self.__dict__.get("configured_network_id"),
+        )
+        handler(data, sender_addr, reply_send)
+
+    def _get_cn_enroll_lock(self):
+        lock = self.__dict__.get("_cn_enroll_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._cn_enroll_lock = lock
+        return lock
+
+    def _abort_cn_enrollment(self):
+        lock = self.__dict__.get("_cn_enroll_lock")
+        if lock is None:
+            return False
+        with lock:
+            tx = self.__dict__.get("_cn_enroll_tx")
+            if tx is None:
+                return False
+            tx["aborted"] = True
+            tx["condition"].notify_all()
+            return True
+
+    def on_configured_network_request_message(self, data):
+        if not isinstance(data, dict):
+            return False
+        session_id = data.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        session = self.session_registry.get(session_id)
+        if session is None or not session.ready:
+            self.control_network.send_message(
+                {"type": "configured_network_rejected", "reason": "not_ready"},
+                session_id=session_id,
+            )
+            return False
+        callback = self.__dict__.get("on_configured_network_request")
+        if not callable(callback):
+            self.control_network.send_message(
+                {"type": "configured_network_rejected", "reason": "unsupported"},
+                session_id=session_id,
+            )
+            return False
+        network_name = data.get("network_name")
+        if not isinstance(network_name, str) or not network_name.strip():
+            network_name = None
+        callback(session_id, network_name)
+        return True
+
+    def enroll_configured_network(
+        self,
+        *,
+        network_name=None,
+        topology_dict=None,
+        store=None,
+        existing_network_id=None,
+        preserve_network_key=False,
+        silent=False,
+        on_complete=None,
+        timeout=8.0,
+    ):
+        from app.configured_networks import (
+            ConfiguredMember,
+            ConfiguredNetwork,
+            default_network_name,
+            generate_network_id,
+            generate_network_key,
+            serialize_topology_for_network,
+            sign_enroll_bundle,
+            verify_enroll_pop,
+        )
+
+        def finish_cb(success, network, error_msg):
+            if callable(on_complete):
+                on_complete(success, network, error_msg)
+
+        sessions = tuple(self.session_registry.ready_sessions())
+        if not sessions:
+            finish_cb(False, None, "Connect at least one Client before configuring a network.")
+            return False
+
+        lock = self._get_cn_enroll_lock()
+        with lock:
+            if self.__dict__.get("_cn_enroll_tx") is not None:
+                finish_cb(False, None, "Network configuration is already in progress.")
+                return False
+            enroll_id = secrets.token_hex(16)
+            condition = threading.Condition(lock)
+            target_ids = frozenset(session.session_id for session in sessions)
+            tx = {
+                "enroll_id": enroll_id,
+                "target_ids": target_ids,
+                "sessions": {session.session_id: session for session in sessions},
+                "offers": {},
+                "acks": set(),
+                "rejected_reason": None,
+                "aborted": False,
+                "condition": condition,
+            }
+            self._cn_enroll_tx = tx
+
+        cn_store = store or self._get_cn_store()
+        try:
+            server_priv, server_pub = self._load_configured_signing_key()
+            server_cert_fp = self.identity.fingerprint.lower()
+        except Exception as error:
+            with lock:
+                if self.__dict__.get("_cn_enroll_tx") is tx:
+                    self._cn_enroll_tx = None
+            finish_cb(False, None, f"Could not load local signing key ({error_name(error)}).")
+            return False
+
+        prepare_sent = True
+        for session in sessions:
+            msg = {
+                "type": "configured_network_enroll_prepare",
+                "enroll_id": enroll_id,
+                "server_machine_id": self.server_machine_id,
+                "server_windows_name": self.server_windows_name,
+                "server_public_key": server_pub,
+                "server_cert_fingerprint": server_cert_fp,
+                "port": self.control_network.port,
+            }
+            if not self.control_network.send_message(msg, session_id=session.session_id):
+                prepare_sent = False
+                break
+
+        if not prepare_sent:
+            with lock:
+                if self.__dict__.get("_cn_enroll_tx") is tx:
+                    self._cn_enroll_tx = None
+            finish_cb(False, None, "Could not reach all connected Clients to configure the network.")
+            return False
+
+        def _coordinate():
+            try:
+                with condition:
+                    condition.wait_for(
+                        lambda: len(tx["offers"]) == len(target_ids)
+                        or tx["rejected_reason"] is not None
+                        or tx["aborted"],
+                        timeout,
+                    )
+                    aborted = tx["aborted"]
+                    rejected = tx["rejected_reason"]
+                    offers = dict(tx["offers"])
+                if aborted:
+                    finish_cb(False, None, "Network configuration was cancelled.")
+                    return
+                if rejected is not None:
+                    finish_cb(False, None, f"Client rejected network configuration ({rejected}).")
+                    return
+                if len(offers) != len(target_ids):
+                    finish_cb(False, None, "Timed out waiting for Client identity keys.")
+                    return
+
+                server_mac = self._local_server_mac_for_session(sessions[0].session_id)
+                members = [
+                    ConfiguredMember(
+                        machine_id=self.server_machine_id,
+                        windows_name=self.server_windows_name,
+                        role="server",
+                        public_key=server_pub,
+                        cert_fingerprint=server_cert_fp,
+                        mac=server_mac,
+                    )
+                ]
+                client_names = []
+                for session in sessions:
+                    offer = offers[session.session_id]
+                    if offer.get("machine_id") != session.peer_identity:
+                        raise ValueError("Client machine identity mismatch.")
+                    if not verify_enroll_pop(
+                        enroll_id=enroll_id,
+                        client_machine_id=offer["machine_id"],
+                        client_public_key=offer["public_key"],
+                        client_cert_fp=offer["cert_fingerprint"],
+                        signature_b64=offer["pop_sig"],
+                    ):
+                        raise ValueError("Client identity signature could not be verified.")
+                    member_mac = session.peer_mac or normalize_mac(offer.get("mac_address"))
+                    member_name = offer.get("windows_name") or session.windows_name
+                    client_names.append(member_name)
+                    members.append(
+                        ConfiguredMember(
+                            machine_id=offer["machine_id"],
+                            windows_name=member_name,
+                            role="client",
+                            public_key=offer["public_key"],
+                            cert_fingerprint=offer["cert_fingerprint"],
+                            mac=member_mac,
+                        )
+                    )
+
+                existing = None
+                if existing_network_id:
+                    existing = cn_store.find_network(existing_network_id)
+                if existing is None:
+                    existing = cn_store.find_matching_network(
+                        self.server_machine_id,
+                        [session.peer_identity for session in sessions],
+                        port=self.control_network.port,
+                    )
+                network_id = existing.network_id if existing is not None else generate_network_id()
+                resolved_name = (
+                    network_name.strip()
+                    if isinstance(network_name, str) and network_name.strip()
+                    else (
+                        existing.name
+                        if existing is not None
+                        else default_network_name(self.server_windows_name, client_names)
+                    )
+                )
+                topology_payload = serialize_topology_for_network(topology_dict)
+                if topology_payload is None and existing is not None:
+                    topology_payload = existing.topology
+                target_member_ids = frozenset(member.machine_id for member in members)
+                network_key = (
+                    existing.network_key
+                    if preserve_network_key and existing is not None and existing.member_id_set() == target_member_ids
+                    else generate_network_key()
+                )
+                network = ConfiguredNetwork(
+                    network_id=network_id,
+                    name=resolved_name,
+                    network_key=network_key,
+                    port=self.control_network.port,
+                    members=tuple(members),
+                    auto_connect=existing.auto_connect if existing is not None else True,
+                    topology=topology_payload,
+                )
+                bundle_sig = sign_enroll_bundle(server_priv, enroll_id=enroll_id, network=network)
+                commit_msg = {
+                    "type": "configured_network_enroll_commit",
+                    "enroll_id": enroll_id,
+                    "network": network.to_dict(),
+                    "server_sig": bundle_sig,
+                    "silent": bool(silent),
+                }
+                for session in sessions:
+                    if not self.control_network.send_message(commit_msg, session_id=session.session_id):
+                        raise ConnectionError("Could not send configured network bundle to Client.")
+
+                with condition:
+                    condition.wait_for(
+                        lambda: len(tx["acks"]) == len(target_ids)
+                        or tx["rejected_reason"] is not None
+                        or tx["aborted"],
+                        timeout,
+                    )
+                    aborted = tx["aborted"]
+                    rejected = tx["rejected_reason"]
+                    acked = len(tx["acks"]) == len(target_ids)
+                if aborted:
+                    finish_cb(False, None, "Network configuration was cancelled.")
+                    return
+                if rejected is not None:
+                    finish_cb(False, None, f"Client rejected network commit ({rejected}).")
+                    return
+                if not acked:
+                    finish_cb(False, None, "Timed out waiting for Client confirmation.")
+                    return
+
+                stored = cn_store.upsert_network(network)
+                self.configured_network_id = stored.network_id
+                for session in sessions:
+                    session.configured_network_id = stored.network_id
+                finish_cb(True, stored, None)
+            except Exception as error:
+                for session in sessions:
+                    try:
+                        self.control_network.send_message(
+                            {
+                                "type": "configured_network_rejected",
+                                "enroll_id": enroll_id,
+                                "reason": "failed",
+                            },
+                            session_id=session.session_id,
+                        )
+                    except Exception:
+                        pass
+                finish_cb(False, None, str(error) if isinstance(error, ValueError) else error_name(error))
+            finally:
+                with lock:
+                    if self.__dict__.get("_cn_enroll_tx") is tx:
+                        self._cn_enroll_tx = None
+
+        threading.Thread(target=_coordinate, name="conduit-cn-enroll", daemon=True).start()
+        return True
+
+    def on_configured_network_enroll_offer(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_cn_enroll_lock()
+        with lock:
+            tx = self.__dict__.get("_cn_enroll_tx")
+            if tx is None or data.get("enroll_id") != tx["enroll_id"]:
+                return False
+            session_id = data.get("session_id")
+            if session_id not in tx["target_ids"]:
+                return False
+            tx["offers"][session_id] = dict(data)
+            tx["condition"].notify_all()
+            return True
+
+    def on_configured_network_enroll_ack(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_cn_enroll_lock()
+        with lock:
+            tx = self.__dict__.get("_cn_enroll_tx")
+            if tx is None or data.get("enroll_id") != tx["enroll_id"]:
+                return False
+            session_id = data.get("session_id")
+            if session_id not in tx["target_ids"]:
+                return False
+            tx["acks"].add(session_id)
+            tx["condition"].notify_all()
+            return True
+
+    def sync_configured_network_topology(self, network_id, topology_obj, *, store=None):
+        from app.configured_networks import (
+            serialize_topology_for_network,
+            sign_topology_sync,
+        )
+
+        cn_store = store or self._get_cn_store()
+        existing = cn_store.find_network(network_id)
+        if existing is None or existing.server_member().machine_id != self.server_machine_id:
+            return False
+        topology_payload = serialize_topology_for_network(topology_obj)
+        cn_store.update_topology(existing.network_id, topology_payload)
+        try:
+            server_priv, _pub = self._load_configured_signing_key()
+            updated_at = round(time.time(), 3)
+            sig = sign_topology_sync(
+                server_priv,
+                network_id=existing.network_id,
+                topology_dict=topology_payload,
+                updated_at=updated_at,
+            )
+        except Exception as error:
+            logger.debug("Could not sign configured network topology sync (%s)", error_name(error))
+            return False
+        member_ids = existing.member_id_set()
+        msg = {
+            "type": "configured_network_topology_sync",
+            "network_id": existing.network_id,
+            "topology": topology_payload,
+            "updated_at": updated_at,
+            "server_sig": sig,
+        }
+        for session in self.session_registry.ready_sessions():
+            if session.peer_identity in member_ids:
+                try:
+                    self.control_network.send_message(msg, session_id=session.session_id)
+                except Exception as error:
+                    logger.debug("Could not send configured network topology sync (%s)", error_name(error))
+        return True
+
+    def on_configured_network_rejected(self, data):
+        if not isinstance(data, dict):
+            return False
+        lock = self._get_cn_enroll_lock()
+        with lock:
+            tx = self.__dict__.get("_cn_enroll_tx")
+            if tx is None:
+                return False
+            enroll_id = data.get("enroll_id")
+            if enroll_id is not None and enroll_id != tx["enroll_id"]:
+                return False
+            session_id = data.get("session_id")
+            if session_id not in tx["target_ids"]:
+                return False
+            reason = data.get("reason")
+            tx["rejected_reason"] = str(reason)[:64] if reason else "rejected"
+            tx["condition"].notify_all()
             return True

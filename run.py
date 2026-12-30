@@ -8,13 +8,13 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 
-def configure_runtime_logging(log_root=None):
+def configure_runtime_logging(log_root=None, *, filename="conduit.log"):
     root = Path(
         log_root
         or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Conduit"
     )
     root.mkdir(parents=True, exist_ok=True)
-    log_path = root / "conduit.log"
+    log_path = root / filename
     handlers = [
         RotatingFileHandler(
             log_path,
@@ -43,24 +43,18 @@ def configure_runtime_logging(log_root=None):
 
 def main(argv=None, *, helper_runner=None, gui_runner=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments == ["--conduit-check-wifi"]:
+    if arguments == ["--conduit-network-watcher"]:
+        configure_runtime_logging(filename="conduit-watcher.log")
         try:
-            from app.startup import run_startup_helper
-            return run_startup_helper(["check"])
+            from app.network_watcher import run_network_watcher
+
+            return run_network_watcher()
         except Exception:
-            logging.getLogger(__name__).exception("Wi-Fi startup helper failed")
+            logging.getLogger(__name__).exception("Configured network watcher failed")
             return 3
     if arguments[:1] == ["--conduit-startup-helper"]:
         rest = arguments[1:]
-        valid_single = rest in (["manual"], ["enable"], ["setup"], ["remove"])
-        valid_wifi = (
-            len(rest) == 3
-            and rest[0] == "wifi"
-            and rest[1] == "--networks-file"
-            and isinstance(rest[2], str)
-            and bool(rest[2])
-        )
-        if not (valid_single or valid_wifi):
+        if rest not in (["manual"], ["enable"], ["configured"], ["remove"]):
             return 2
         configure_runtime_logging()
         try:

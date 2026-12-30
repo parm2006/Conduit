@@ -9,8 +9,6 @@ from pathlib import Path
 import re
 import sys
 
-from cryptography.hazmat.primitives import serialization
-
 
 NATIVE_HOST_NAME = "com.conduit.browser_handoff"
 SHIPPING_EXTENSION_FILES = (
@@ -28,6 +26,8 @@ _EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
 
 def extension_id_from_key(key_b64: str) -> str:
     """Derive a deterministic Chromium extension ID from a Base64 SPKI DER key."""
+    from cryptography.hazmat.primitives import serialization
+
     if not isinstance(key_b64, str) or not key_b64.strip():
         raise ValueError("Extension manifest key must be a non-empty Base64 string")
     if key_b64 != key_b64.strip():

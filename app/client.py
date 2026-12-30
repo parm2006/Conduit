@@ -1,4 +1,5 @@
 import base64
+import hmac
 import ipaddress
 import logging
 import threading
@@ -63,11 +64,22 @@ from app.browser_handoff.launcher import BrowserWakeController
 
 class ConduitClient:
     def __init__(
-        self, password, on_transfer_status=None, fingerprint_approval=None,
+        self, password=None, on_transfer_status=None, fingerprint_approval=None,
         trust_store=None, lane_timeout=15.0, on_app_shutdown=None,
         expected_mac=None, preapproved_fingerprint=None,
+        configured_network=None, configured_network_server_id=None,
+        signing_key_loader=None, configured_network_store=None,
+        on_configured_network_enrolled=None, on_configured_network_rejected=None,
     ):
-        self.password = password
+        self.password = "" if password is None else password
+        self.configured_network = configured_network
+        self.configured_network_server_id = configured_network_server_id
+        self.signing_key_loader = signing_key_loader
+        self.configured_network_store = configured_network_store
+        self.on_configured_network_enrolled = on_configured_network_enrolled
+        self.on_configured_network_rejected = on_configured_network_rejected
+        self._pending_cn_enrollment = None
+        self._cn_enroll_lock = threading.Lock()
         self.trust_store = trust_store or PeerTrustStore()
         self.fingerprint_approval = fingerprint_approval
         self.lane_timeout = float(lane_timeout)
@@ -102,10 +114,13 @@ class ConduitClient:
         self.active_topology_config = None
         self.committed_topology = None
         self.control_network = NetworkClient(
-            password, role='control', trust_store=self.trust_store,
+            self.password, role='control', trust_store=self.trust_store,
             fingerprint_approval=fingerprint_approval,
             expected_mac=expected_mac,
             preapproved_fingerprint=preapproved_fingerprint,
+            configured_network=configured_network,
+            configured_network_server_id=configured_network_server_id,
+            signing_key_loader=self._load_configured_signing_key,
             peer_identity=self.machine_id,
             windows_name=self.windows_name,
         )
@@ -216,6 +231,18 @@ class ConduitClient:
         )
         self.control_network.register_callback(
             'role_swap_rejected', self.on_role_swap_rejected_message,
+        )
+        self.control_network.register_callback(
+            'configured_network_enroll_prepare', self.on_configured_network_enroll_prepare,
+        )
+        self.control_network.register_callback(
+            'configured_network_enroll_commit', self.on_configured_network_enroll_commit,
+        )
+        self.control_network.register_callback(
+            'configured_network_rejected', self.on_configured_network_rejected_message,
+        )
+        self.control_network.register_callback(
+            'configured_network_topology_sync', self.on_configured_network_topology_sync,
         )
         
         # Setup data network callbacks
@@ -1607,11 +1634,15 @@ class ConduitClient:
         if config is not None:
             self.on_layout_config(config)
 
-    def _default_role_swap_prepare_response(self, _prepared):
+    def _default_role_swap_prepare_response(self, prepared):
         port = getattr(self, "port", None)
         if type(port) is not int or not (1 <= port <= 65533):
             return {"accepted": False, "reason": "invalid_port"}
-        if not getattr(self, "password", ""):
+        if (
+            not getattr(self, "password", "")
+            and getattr(self, "configured_network", None) is None
+            and not (isinstance(prepared, dict) and prepared.get("swap_secret"))
+        ):
             return {"accepted": False, "reason": "no_password"}
         identity = load_identity()
         local_mac = None
@@ -1642,6 +1673,9 @@ class ConduitClient:
             return False
 
         swap_id = parsed["swap_id"]
+        raw_swap_secret = data.get("swap_secret")
+        if isinstance(raw_swap_secret, str) and 1 <= len(raw_swap_secret) <= 256:
+            parsed["swap_secret"] = raw_swap_secret
         if getattr(self, "_disconnecting", False) or not getattr(self, "control_connected", False):
             self.control_network.send_message(
                 {"type": "role_swap_rejected", "swap_id": swap_id, "reason": "disconnected"}
@@ -1699,7 +1733,7 @@ class ConduitClient:
             "peer_machine_id": parsed["server_machine_id"],
             "peer_windows_name": parsed["server_windows_name"],
             "peer_mac": parsed["server_mac_address"] or normalize_mac(session_info.get("server_mac_address")),
-            "password": self.password,
+            "password": self.password or parsed.get("swap_secret") or "",
         }
         with self._get_role_swap_lock():
             self._pending_role_swap = pending
@@ -1766,4 +1800,236 @@ class ConduitClient:
         callback = self.__dict__.get("on_role_swap_rejected")
         if callable(callback):
             callback(reason)
+        return True
+
+    # ------------------------------------------------------------------
+    # Configured Networks client-side enrollment
+    # ------------------------------------------------------------------
+
+    def _get_cn_store(self):
+        store = self.__dict__.get("configured_network_store")
+        if store is None:
+            from app.configured_networks import ConfiguredNetworkStore
+
+            store = ConfiguredNetworkStore()
+            self.configured_network_store = store
+        return store
+
+    def _load_configured_signing_key(self):
+        loader = self.__dict__.get("signing_key_loader")
+        if callable(loader):
+            return loader()
+        return self._get_cn_store().load_or_create_signing_key()
+
+    def request_configured_network(self, network_name=None):
+        if not getattr(self, "control_connected", False):
+            return False
+        payload = {"type": "configured_network_request"}
+        if isinstance(network_name, str) and network_name.strip():
+            payload["network_name"] = network_name.strip()[:80]
+        return bool(self.control_network.send_message(payload))
+
+    def on_configured_network_enroll_prepare(self, data):
+        from app.configured_networks import sign_enroll_pop
+
+        if not isinstance(data, dict):
+            return False
+        enroll_id = data.get("enroll_id")
+        server_id = data.get("server_machine_id")
+        server_pub = data.get("server_public_key")
+        server_fp = normalize_fingerprint(data.get("server_cert_fingerprint"))
+        port = data.get("port")
+        if (
+            not isinstance(enroll_id, str) or not enroll_id.strip()
+            or not isinstance(server_id, str) or not server_id.strip()
+            or not isinstance(server_pub, str) or not server_pub.strip()
+            or server_fp is None
+            or type(port) is not int or not (1 <= port <= 65532)
+        ):
+            self.control_network.send_message({
+                "type": "configured_network_rejected",
+                "enroll_id": enroll_id,
+                "reason": "invalid_prepare",
+            })
+            return False
+        try:
+            live_fp = self.control_network.peer_certificate_fingerprint().lower()
+        except Exception:
+            live_fp = None
+        if live_fp is None or live_fp != server_fp:
+            self.control_network.send_message({
+                "type": "configured_network_rejected",
+                "enroll_id": enroll_id,
+                "reason": "identity_changed",
+            })
+            return False
+        try:
+            client_priv, client_pub = self._load_configured_signing_key()
+            client_cert_fp = load_identity().fingerprint.lower()
+            pop_sig = sign_enroll_pop(
+                client_priv,
+                enroll_id=enroll_id,
+                client_machine_id=self.machine_id,
+                client_public_key=client_pub,
+                client_cert_fp=client_cert_fp,
+            )
+        except Exception as error:
+            logger.error("Could not prepare configured network enrollment (%s)", error_name(error))
+            self.control_network.send_message({
+                "type": "configured_network_rejected",
+                "enroll_id": enroll_id,
+                "reason": "local_key_error",
+            })
+            return False
+
+        client_mac = None
+        sock = getattr(self.control_network, "sock", None)
+        if sock is not None:
+            try:
+                local_ip = sock.getsockname()[0]
+                if is_lan_ipv4(local_ip):
+                    client_mac = local_mac_for_ip(local_ip)
+            except OSError:
+                client_mac = None
+
+        lock = self.__dict__.get("_cn_enroll_lock") or threading.Lock()
+        self._cn_enroll_lock = lock
+        with lock:
+            self._pending_cn_enrollment = {
+                "enroll_id": enroll_id,
+                "server_machine_id": server_id.strip(),
+                "server_public_key": server_pub.strip().lower(),
+                "server_cert_fingerprint": server_fp,
+                "client_public_key": client_pub.lower(),
+                "port": port,
+            }
+        offer = {
+            "type": "configured_network_enroll_offer",
+            "enroll_id": enroll_id,
+            "machine_id": self.machine_id,
+            "windows_name": self.windows_name,
+            "public_key": client_pub,
+            "cert_fingerprint": client_cert_fp,
+            "pop_sig": pop_sig,
+        }
+        if client_mac is not None:
+            offer["mac_address"] = client_mac
+        return bool(self.control_network.send_message(offer))
+
+    def on_configured_network_enroll_commit(self, data):
+        from app.configured_networks import ConfiguredNetwork, verify_enroll_bundle
+
+        if not isinstance(data, dict):
+            return False
+        enroll_id = data.get("enroll_id")
+        lock = self.__dict__.get("_cn_enroll_lock") or threading.Lock()
+        self._cn_enroll_lock = lock
+        with lock:
+            pending = self.__dict__.get("_pending_cn_enrollment")
+            if pending is None or pending.get("enroll_id") != enroll_id:
+                return False
+            self._pending_cn_enrollment = None
+        raw_net = data.get("network")
+        server_sig = data.get("server_sig")
+        if not verify_enroll_bundle(
+            pending["server_public_key"],
+            enroll_id=enroll_id,
+            network_dict=raw_net,
+            signature_b64=server_sig,
+        ):
+            self.control_network.send_message({
+                "type": "configured_network_rejected",
+                "enroll_id": enroll_id,
+                "reason": "invalid_signature",
+            })
+            return False
+        try:
+            network = ConfiguredNetwork.from_dict(raw_net)
+            server_member = network.server_member()
+            self_member = network.member_by_id(self.machine_id)
+            if (
+                server_member.machine_id != pending["server_machine_id"]
+                or server_member.public_key != pending["server_public_key"]
+                or server_member.cert_fingerprint != pending["server_cert_fingerprint"]
+                or network.port != pending["port"]
+                or self_member is None
+                or self_member.role != "client"
+                or self_member.public_key != pending["client_public_key"]
+            ):
+                raise ValueError("enrollment bundle mismatch")
+            stored = self._get_cn_store().upsert_network(network)
+            self.configured_network = stored
+        except Exception as error:
+            logger.error("Could not persist configured network (%s)", error_name(error))
+            self.control_network.send_message({
+                "type": "configured_network_rejected",
+                "enroll_id": enroll_id,
+                "reason": "validation_failed",
+            })
+            return False
+
+        self.control_network.send_message({
+            "type": "configured_network_enroll_ack",
+            "enroll_id": enroll_id,
+            "network_id": stored.network_id,
+        })
+        self._last_cn_enroll_silent = bool(data.get("silent", False))
+        callback = self.__dict__.get("on_configured_network_enrolled")
+        if callable(callback):
+            try:
+                callback(stored)
+            except Exception as error:
+                logger.debug("Configured network enrolled callback failed (%s)", error_name(error))
+        return True
+
+    def on_configured_network_topology_sync(self, data):
+        from app.configured_networks import verify_topology_sync
+
+        if not isinstance(data, dict):
+            return False
+        network_id = data.get("network_id")
+        topology = data.get("topology")
+        updated_at = data.get("updated_at")
+        server_sig = data.get("server_sig")
+        if (
+            not isinstance(network_id, str) or not network_id.strip()
+            or (topology is not None and not isinstance(topology, dict))
+            or isinstance(updated_at, bool) or not isinstance(updated_at, (int, float))
+            or not isinstance(server_sig, str) or not server_sig.strip()
+        ):
+            return False
+        store = self._get_cn_store()
+        network = store.find_network(network_id)
+        if network is None or network.local_role(self.machine_id) != "client":
+            return False
+        server_member = network.server_member()
+        try:
+            live_fp = self.control_network.peer_certificate_fingerprint().lower()
+        except Exception:
+            live_fp = None
+        if live_fp is None or not hmac.compare_digest(live_fp, server_member.cert_fingerprint.lower()):
+            return False
+        if not verify_topology_sync(
+            server_member.public_key,
+            network_id=network.network_id,
+            topology_dict=topology,
+            updated_at=updated_at,
+            signature_b64=server_sig,
+        ):
+            return False
+        if not store.update_topology(network.network_id, topology):
+            return False
+        refreshed = store.find_network(network.network_id)
+        if refreshed is not None:
+            self.configured_network = refreshed
+        return True
+
+    def on_configured_network_rejected_message(self, data):
+        reason = data.get("reason") if isinstance(data, dict) else "rejected"
+        callback = self.__dict__.get("on_configured_network_rejected")
+        if callable(callback):
+            try:
+                callback(str(reason)[:64] if reason else "rejected")
+            except Exception:
+                pass
         return True

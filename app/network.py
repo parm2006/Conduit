@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import socket
 import ssl
 import struct
@@ -25,6 +26,11 @@ from app.session import (
     SessionRegistry,
 )
 from app.trust import PeerTrustStore, PendingPeerTrust
+from app.wire_stealth import (
+    PeerAuthGuard,
+    recv_and_verify_tcp_knock,
+    send_tcp_knock,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -501,6 +507,9 @@ class NetworkServer:
         auth_timeout=120.0,
         windows_name=None,
         machine_id=None,
+        configured_network_verifier=None,
+        signing_key_loader=None,
+        auth_guard=None,
     ):
         if role not in {"control", "data"}:
             raise ValueError("network server role must be control or data")
@@ -513,6 +522,11 @@ class NetworkServer:
         self.identity = identity or load_identity()
         self.windows_name = windows_name or socket.gethostname()
         self.machine_id = machine_id or windows_machine_id()
+        self.configured_network_verifier = configured_network_verifier
+        self.signing_key_loader = signing_key_loader
+        self.auth_guard = auth_guard if auth_guard is not None else PeerAuthGuard()
+        self._knock_nonces = {}
+        self._knock_lock = threading.Lock()
         self.handshake_timeout = float(handshake_timeout)
         self.auth_timeout = float(auth_timeout)
         self.heartbeat_interval = 2.0
@@ -653,6 +667,10 @@ class NetworkServer:
                 continue
             except OSError:
                 return
+            allowed, _reason, _rem = self.auth_guard.check_allowed(address[0])
+            if not allowed:
+                self._close_socket(raw)
+                continue
             logger.info(
                 "[server][%s-lane] INCOMING TCP candidate from %s:%d",
                 self.role,
@@ -683,12 +701,24 @@ class NetworkServer:
         secure = None
         try:
             raw.settimeout(self.handshake_timeout)
+            if not recv_and_verify_tcp_knock(
+                raw,
+                self.role,
+                seen_nonces=self._knock_nonces,
+                lock=self._knock_lock,
+            ):
+                self.auth_guard.record_probe_failure(address[0])
+                self._close_socket(raw)
+                return
             secure = self.ssl_context.wrap_socket(raw, server_side=True)
             with self._candidate_lock:
                 self._candidate_sockets.discard(raw)
                 self._candidate_sockets.add(secure)
             secure.settimeout(self.auth_timeout)
             request = _read_message(secure, MAX_AUTH_MESSAGE_SIZE)
+            cn_verified = None
+            if self.role == "control" and request.get("type") == "auth_cn_init":
+                cn_verified = self._perform_server_cn_auth(secure, request)
             with self._admission_lock:
                 if (
                     not self._running
@@ -696,7 +726,7 @@ class NetworkServer:
                 ):
                     raise ConnectionError("server stopped during authentication")
                 if self.role == "control":
-                    if request.get("type") != "auth":
+                    if cn_verified is None and request.get("type") != "auth":
                         raise SessionAuthenticationError("control authentication is required")
                     connection = _ServerPeerConnection(
                         self,
@@ -709,14 +739,26 @@ class NetworkServer:
                         mac_for_ipv4(address[0])
                         or normalize_mac(request.get("mac_address"))
                     )
-                    offer = self.coordinator.authenticate_control(
-                        request.get("password"),
-                        peer_identity=request.get("peer_identity"),
-                        windows_name=request.get("windows_name"),
-                        peer_address=address[0],
-                        peer_mac=peer_mac,
-                        lane=connection,
-                    )
+                    if cn_verified is not None:
+                        cn_network, cn_member = cn_verified
+                        offer = self.coordinator.admit_authenticated_control(
+                            peer_identity=cn_member.machine_id,
+                            windows_name=request.get("windows_name") or cn_member.windows_name,
+                            peer_address=address[0],
+                            peer_mac=peer_mac,
+                            lane=connection,
+                            auth_method="configured_network",
+                            configured_network_id=cn_network.network_id,
+                        )
+                    else:
+                        offer = self.coordinator.authenticate_control(
+                            request.get("password"),
+                            peer_identity=request.get("peer_identity"),
+                            windows_name=request.get("windows_name"),
+                            peer_address=address[0],
+                            peer_mac=peer_mac,
+                            lane=connection,
+                        )
                     if offer.outcome is AdmissionOutcome.PENDING:
                         connection.session_id = offer.session_id
                         pending_message = {
@@ -798,6 +840,9 @@ class NetworkServer:
                     server_mac = local_mac_for_ip(local_ip) if is_lan_ipv4(local_ip) else None
                     if server_mac is not None:
                         response["server_mac_address"] = server_mac
+                    if cn_verified is not None:
+                        response["auth_method"] = "configured_network"
+                        response["network_id"] = cn_verified[0].network_id
                     if getattr(offer, "slot", None) is not None:
                         response["slot"] = offer.slot
                     if getattr(offer, "color", None) is not None:
@@ -826,6 +871,7 @@ class NetworkServer:
                         lane=connection,
                     )
                     response = {"type": "auth_success", "session_id": session_id}
+                self.auth_guard.record_success(address[0])
                 _write_message(secure, response)
                 secure.settimeout(None)
                 generation = connection._attach_socket(secure)
@@ -852,11 +898,13 @@ class NetworkServer:
             )
             connection.receive_thread.start()
         except SessionAuthenticationError:
+            action, _wait = self.auth_guard.record_auth_failure(address[0])
             if secure is not None:
-                try:
-                    _write_message(secure, {"type": "auth_failure"})
-                except Exception:
-                    pass
+                if action != "blocked":
+                    try:
+                        _write_message(secure, {"type": "auth_failure"})
+                    except Exception:
+                        pass
                 self._close_socket(secure)
             else:
                 self._close_socket(raw)
@@ -870,6 +918,73 @@ class NetworkServer:
                 self._candidate_sockets.discard(raw)
                 if secure is not None:
                     self._candidate_sockets.discard(secure)
+
+    def _perform_server_cn_auth(self, secure, request):
+        from app.configured_networks import sign_auth_server, verify_auth_client
+
+        verifier = self.configured_network_verifier
+        key_loader = self.signing_key_loader
+        if verifier is None or key_loader is None:
+            raise SessionAuthenticationError("configured network authentication is unavailable")
+        network_id = request.get("network_id")
+        peer_identity = request.get("peer_identity")
+        client_nonce = request.get("client_nonce")
+        if (
+            not isinstance(network_id, str)
+            or not isinstance(peer_identity, str)
+            or not isinstance(client_nonce, str)
+        ):
+            raise SessionAuthenticationError("configured network auth request is invalid")
+        resolved = verifier(network_id, peer_identity)
+        if resolved is None:
+            raise SessionAuthenticationError("configured network member is not authorized")
+        network, client_member = resolved
+        if client_member.role != "client":
+            raise SessionAuthenticationError("configured network peer role is invalid")
+        server_member = network.server_member()
+        if server_member.machine_id != self.machine_id:
+            raise SessionAuthenticationError("configured network server identity mismatch")
+        server_cert_fp = self.identity.fingerprint.lower()
+        if not hmac.compare_digest(server_member.cert_fingerprint.lower(), server_cert_fp):
+            raise SessionAuthenticationError("server certificate does not match configured network")
+        try:
+            private_key, _pub = key_loader()
+            server_nonce = secrets.token_hex(16)
+            server_sig = sign_auth_server(
+                private_key,
+                network_id=network.network_id,
+                server_cert_fp=server_cert_fp,
+                server_machine_id=self.machine_id,
+                client_machine_id=client_member.machine_id,
+                client_nonce=client_nonce,
+                server_nonce=server_nonce,
+            )
+        except Exception as error:
+            raise SessionAuthenticationError("configured network challenge failed") from error
+
+        secure.settimeout(self.handshake_timeout)
+        _write_message(secure, {
+            "type": "auth_cn_challenge",
+            "server_nonce": server_nonce,
+            "server_sig": server_sig,
+        })
+        reply = _read_message(secure, MAX_AUTH_MESSAGE_SIZE)
+        if reply.get("type") != "auth_cn_response":
+            raise SessionAuthenticationError("configured network response missing")
+        client_sig = reply.get("client_sig")
+        if not verify_auth_client(
+            client_member.public_key,
+            client_sig,
+            network_id=network.network_id,
+            server_cert_fp=server_cert_fp,
+            server_machine_id=self.machine_id,
+            client_machine_id=client_member.machine_id,
+            client_nonce=client_nonce,
+            server_nonce=server_nonce,
+        ):
+            raise SessionAuthenticationError("configured network client signature invalid")
+        secure.settimeout(self.auth_timeout)
+        return network, client_member
 
     def stop(self):
         with self._admission_lock:
@@ -905,6 +1020,9 @@ class NetworkClient(NetworkNode):
         windows_name=None,
         expected_mac=None,
         preapproved_fingerprint=None,
+        configured_network=None,
+        configured_network_server_id=None,
+        signing_key_loader=None,
     ):
         super().__init__()
         if role not in {"control", "data"}:
@@ -924,6 +1042,9 @@ class NetworkClient(NetworkNode):
         self.peer_identity = peer_identity or windows_machine_id()
         self.windows_name = windows_name or socket.gethostname()
         self.expected_mac = normalize_mac(expected_mac) if expected_mac else None
+        self.configured_network = configured_network
+        self.configured_network_server_id = configured_network_server_id
+        self.signing_key_loader = signing_key_loader
         if preapproved_fingerprint is not None:
             from app.role_swap import normalize_fingerprint
 
@@ -982,6 +1103,7 @@ class NetworkClient(NetworkNode):
                         except OSError:
                             local_ip = None
                             remote_ip = host
+                        send_tcp_knock(raw, self.role)
                         secure = _tls_client_context().wrap_socket(raw, server_hostname=host)
                         certificate = secure.getpeercert(binary_form=True)
                         if not certificate:
@@ -990,7 +1112,50 @@ class NetworkClient(NetworkNode):
                         logger.info("[%s-lane] TLS wrap successful; peer fingerprint %s", self.role, fingerprint[:12])
                         self._pending_trust = None
                         self._legacy_ip_peer_to_clear = None
-                        if self.role == "control":
+                        cn_network = self.configured_network if self.role == "control" else None
+                        cn_server_member = None
+                        cn_client_nonce = None
+                        cn_private_key = None
+                        if self.role == "control" and cn_network is not None:
+                            server_id = (
+                                self.configured_network_server_id
+                                or cn_network.server_member().machine_id
+                            )
+                            cn_server_member = cn_network.member_by_id(server_id)
+                            if cn_server_member is None or cn_server_member.role != "server":
+                                raise PeerIdentityChanged(
+                                    "configured network server identity is invalid"
+                                )
+                            if not hmac.compare_digest(
+                                cn_server_member.cert_fingerprint.lower(),
+                                fingerprint.lower(),
+                            ):
+                                raise PeerIdentityChanged(
+                                    "server identity does not match configured network"
+                                )
+                            local_member = cn_network.member_by_id(self.peer_identity)
+                            if local_member is None or local_member.role != "client":
+                                raise PeerIdentityChanged(
+                                    "this PC is not enrolled as a client in this configured network"
+                                )
+                            if self.signing_key_loader is None:
+                                from app.configured_networks import ConfiguredNetworkStore
+
+                                cn_private_key, _pub = ConfiguredNetworkStore().load_or_create_signing_key()
+                            else:
+                                cn_private_key, _pub = self.signing_key_loader()
+                            cn_client_nonce = secrets.token_hex(16)
+                            request = {
+                                "type": "auth_cn_init",
+                                "network_id": cn_network.network_id,
+                                "peer_identity": self.peer_identity,
+                                "windows_name": self.windows_name,
+                                "client_nonce": cn_client_nonce,
+                            }
+                            client_mac = local_mac_for_ip(local_ip) if is_lan_ipv4(local_ip) else None
+                            if client_mac is not None:
+                                request["mac_address"] = client_mac
+                        elif self.role == "control":
                             observed_mac = mac_for_ipv4(remote_ip or host) or self.expected_mac
                             ip_peer = self.trust_store.peer_id(host, port)
                             mac_peer = (
@@ -1064,6 +1229,46 @@ class NetworkClient(NetworkNode):
                         secure.settimeout(self.auth_timeout)
                         _write_message(secure, request)
                         response = _read_message(secure)
+                        if cn_network is not None:
+                            from app.configured_networks import sign_auth_client, verify_auth_server
+
+                            if response.get("type") == "auth_failure":
+                                raise PeerIdentityChanged(
+                                    "Configured network authentication was rejected."
+                                )
+                            if response.get("type") != "auth_cn_challenge":
+                                raise SessionAuthenticationError(
+                                    "configured network challenge missing"
+                                )
+                            server_nonce = response.get("server_nonce")
+                            server_sig = response.get("server_sig")
+                            if not verify_auth_server(
+                                cn_server_member.public_key,
+                                server_sig,
+                                network_id=cn_network.network_id,
+                                server_cert_fp=fingerprint,
+                                server_machine_id=cn_server_member.machine_id,
+                                client_machine_id=self.peer_identity,
+                                client_nonce=cn_client_nonce,
+                                server_nonce=server_nonce,
+                            ):
+                                raise PeerIdentityChanged(
+                                    "server signature could not be verified for configured network"
+                                )
+                            client_sig = sign_auth_client(
+                                cn_private_key,
+                                network_id=cn_network.network_id,
+                                server_cert_fp=fingerprint,
+                                server_machine_id=cn_server_member.machine_id,
+                                client_machine_id=self.peer_identity,
+                                client_nonce=cn_client_nonce,
+                                server_nonce=server_nonce,
+                            )
+                            _write_message(secure, {
+                                "type": "auth_cn_response",
+                                "client_sig": client_sig,
+                            })
+                            response = _read_message(secure)
                         if response.get("type") == "auth_pending":
                             candidate_pending_seen = True
                             self.trigger_callbacks("candidate_pending", response)
@@ -1075,6 +1280,10 @@ class NetworkClient(NetworkNode):
                                     "The Server already has two Clients. The connection was not accepted."
                                 )
                         if response.get("type") == "auth_failure":
+                            if cn_network is not None:
+                                raise PeerIdentityChanged(
+                                    "Configured network authentication was rejected."
+                                )
                             if self.role == "control":
                                 raise IncorrectPassword(
                                     "Incorrect password. Check the password shown on the server and try again."
@@ -1147,6 +1356,10 @@ class NetworkClient(NetworkNode):
                         server_mac = mac_for_ipv4(server_ip) or self.expected_mac
                     if server_mac is not None:
                         self.session_info["server_mac_address"] = server_mac
+                    if response.get("auth_method") == "configured_network":
+                        self.session_info["auth_method"] = "configured_network"
+                    if isinstance(response.get("network_id"), str) and response.get("network_id"):
+                        self.session_info["network_id"] = response["network_id"]
 
                     if self._pending_trust is not None:
                         if server_mac is not None:
@@ -1154,7 +1367,7 @@ class NetworkClient(NetworkNode):
                             self._pending_trust.peer = mac_peer
                             self._pending_trust.extra_peers = []
                         self._pending_trust.authenticated()
-                    elif server_mac is not None:
+                    elif cn_network is None and server_mac is not None:
                         mac_peer = self.trust_store.mac_peer_id(server_mac, port)
                         existing_mac_fp = self.trust_store.load(mac_peer)
                         if existing_mac_fp is None:

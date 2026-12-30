@@ -38,7 +38,7 @@ VERSION_FILE.write_text(
           StringStruct('FileVersion', '{FILE_VERSION_STRING}'),
           StringStruct('InternalName', 'Conduit'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 Conduit contributors'),
-          StringStruct('OriginalFilename', f'Conduit-v{PRODUCT_VERSION}.exe'),
+          StringStruct('OriginalFilename', 'Conduit.exe'),
           StringStruct('ProductName', 'Conduit'),
           StringStruct('ProductVersion', f'{PRODUCT_VERSION}')
         ]
@@ -51,6 +51,9 @@ VERSION_FILE.write_text(
 )
 
 hidden_imports = [
+    "app.configured_networks",
+    "app.wire_stealth",
+    "app.network_watcher",
     "app.startup",
     "app.firewall_helper",
     "app.windows_firewall",
@@ -85,21 +88,37 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+def _keep_bundled_data(dest_path):
+    parts = dest_path.replace("\\", "/").lower().split("/")
+    if len(parts) >= 2 and parts[0] == "_tcl_data" and parts[1] == "tzdata":
+        return False
+    if len(parts) >= 2 and parts[0] == "_tk_data" and parts[1] == "images":
+        return False
+    if (
+        len(parts) >= 3
+        and parts[0] in ("_tcl_data", "_tk_data")
+        and parts[1] == "msgs"
+        and parts[2].endswith(".msg")
+        and not parts[2].startswith("en")
+    ):
+        return False
+    return True
+
+
+a.datas = [entry for entry in a.datas if _keep_bundled_data(entry[0])]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name=f"Conduit-v{PRODUCT_VERSION}",
+    exclude_binaries=True,
+    name="Conduit",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     # Remote input must reach elevated windows on the controlled computer.
     uac_admin=True,
@@ -110,4 +129,14 @@ exe = EXE(
     entitlements_file=None,
     icon=str(ASSETS / "app_icon.ico"),
     version=str(VERSION_FILE),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name=f"Conduit-v{PRODUCT_VERSION}",
 )

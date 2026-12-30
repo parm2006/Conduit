@@ -6,6 +6,7 @@ from app.keyboard_navigation import install_keyboard_navigation
 
 from app.input_geometry import place_windows_window_in_work_area
 from app.safe_errors import error_name
+from app.window_icon import apply_window_icon
 from .status import TransferPhase
 
 
@@ -68,7 +69,17 @@ class TransferToast:
         self.job_id = None
         self._dismissed_job_id = None
         self._hide_after = None
-        self.window = ctk.CTkToplevel(root)
+        self.window = None
+        self.title = None
+        self.cancel = None
+        self.progress = None
+        self.details = None
+
+    def _ensure_window(self):
+        if getattr(self, "window", None) is not None:
+            return
+        self.window = ctk.CTkToplevel(self.root)
+        apply_window_icon(self.window)
         install_keyboard_navigation(self.window)
         self.window.withdraw()
         self.window.overrideredirect(True)
@@ -94,6 +105,7 @@ class TransferToast:
             if status.is_terminal:
                 self._dismissed_job_id = None
             return
+        self._ensure_window()
         if self._hide_after is not None:
             self.root.after_cancel(self._hide_after)
             self._hide_after = None
@@ -128,12 +140,15 @@ class TransferToast:
             self._hide_after = self.root.after(delay_ms, self._hide)
 
     def raise_if_visible(self):
-        if self.window.state() != "withdrawn":
-            self.window.lift()
+        window = getattr(self, "window", None)
+        if window is not None and window.state() != "withdrawn":
+            window.lift()
 
     def _hide(self):
         self._hide_after = None
-        self.window.withdraw()
+        window = getattr(self, "window", None)
+        if window is not None:
+            window.withdraw()
 
     def _cancel(self):
         if self.job_id:

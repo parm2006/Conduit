@@ -70,6 +70,8 @@ class ClientSession:
     cancellation_state: object = None
     replacement_color: str | None = None
     peer_mac: str | None = None
+    auth_method: str = "password"
+    configured_network_id: str | None = None
 
     @property
     def ready(self):
@@ -132,6 +134,8 @@ class _PendingCandidate:
     peer_address: str | None
     control_lane: object
     peer_mac: str | None = None
+    auth_method: str = "password"
+    configured_network_id: str | None = None
 
 
 class SessionRegistry:
@@ -139,8 +143,9 @@ class SessionRegistry:
 
     def __init__(
         self,
-        password,
+        password=None,
         *,
+        allow_password_auth=True,
         clock=time.monotonic,
         token_ttl=15.0,
         lane_timeout=15.0,
@@ -148,7 +153,8 @@ class SessionRegistry:
         capacity=2,
         scheduler=None,
     ):
-        self._password = str(password)
+        self._allow_password_auth = bool(allow_password_auth)
+        self._password = None if password is None else str(password)
         self._clock = clock
         self._token_ttl = float(token_ttl)
         self._lane_timeout = float(lane_timeout)
@@ -174,6 +180,13 @@ class SessionRegistry:
         peer_mac=None,
         lane=None,
     ):
+        if not self._allow_password_auth or self._password is None:
+            logger.warning(
+                "Password authentication rejected (password auth disabled, Windows name=%r, peer=%r)",
+                windows_name,
+                peer_address,
+            )
+            raise SessionAuthenticationError("password authentication is disabled")
         candidate_bytes = (
             candidate.encode("utf-8")
             if isinstance(candidate, str)
@@ -197,6 +210,27 @@ class SessionRegistry:
                 ),
             )
             raise SessionAuthenticationError("authentication failed")
+        return self.admit_authenticated_control(
+            peer_identity=peer_identity,
+            windows_name=windows_name,
+            peer_address=peer_address,
+            peer_mac=peer_mac,
+            lane=lane,
+            auth_method="password",
+            configured_network_id=None,
+        )
+
+    def admit_authenticated_control(
+        self,
+        *,
+        peer_identity,
+        windows_name,
+        peer_address=None,
+        peer_mac=None,
+        lane=None,
+        auth_method="configured_network",
+        configured_network_id=None,
+    ):
         if not isinstance(peer_identity, str) or not peer_identity.strip():
             raise SessionAuthenticationError("peer identity is invalid")
         if not isinstance(windows_name, str) or not windows_name.strip():
@@ -222,7 +256,14 @@ class SessionRegistry:
                     self._unique_label(windows_name),
                     now + self._candidate_timeout,
                 )
-                self._pending = _PendingCandidate(admission, peer_address, lane, peer_mac=normalized_mac)
+                self._pending = _PendingCandidate(
+                    admission,
+                    peer_address,
+                    lane,
+                    peer_mac=normalized_mac,
+                    auth_method=auth_method,
+                    configured_network_id=configured_network_id,
+                )
                 self._candidate_events[admission.session_id] = threading.Event()
                 self._candidate_expiry_handle = self._scheduler(
                     self._candidate_timeout,
@@ -240,6 +281,8 @@ class SessionRegistry:
                 CLIENT_SLOT_COLORS[slot - 1],
                 now,
                 peer_mac=normalized_mac,
+                auth_method=auth_method,
+                configured_network_id=configured_network_id,
             )
 
     def bind_lane(
@@ -418,6 +461,8 @@ class SessionRegistry:
                 label=pending.admission.label,
                 session_id=pending.admission.session_id,
                 peer_mac=pending.peer_mac,
+                auth_method=pending.auth_method,
+                configured_network_id=pending.configured_network_id,
             )
             self._sessions[admission.session_id].replacement_color = color
             return self._publish_candidate_resolution_locked(admission)
@@ -460,6 +505,8 @@ class SessionRegistry:
         label=None,
         session_id=None,
         peer_mac=None,
+        auth_method="password",
+        configured_network_id=None,
     ):
         session_id = session_id or uuid.uuid4().hex
         label = label or self._unique_label(windows_name)
@@ -475,6 +522,8 @@ class SessionRegistry:
             created_at=now,
             deadline=now + self._lane_timeout,
             peer_mac=peer_mac,
+            auth_method=auth_method,
+            configured_network_id=configured_network_id,
         )
         self._sessions[session_id] = session
         data_token = self._issue_locked(session, "data")

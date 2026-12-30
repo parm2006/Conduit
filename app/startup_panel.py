@@ -1,11 +1,13 @@
-"""Shared startup editor for setup and the installed application."""
-from pathlib import Path
-
+"""Shared startup editor for the installed application."""
 import customtkinter as ctk
 from app.keyboard_navigation import install_keyboard_navigation
 
 from app.startup import installed_startup
-from app.wifi_startup import connected_ssids, validate_names
+from app.window_icon import apply_window_icon, set_process_app_user_model_id
+
+
+_MODE_CONFIGURED_LABEL = 'Configured networks only'
+_MODE_ALWAYS_LABEL = 'Always'
 
 
 class StartupPanel(ctk.CTkFrame):
@@ -13,33 +15,26 @@ class StartupPanel(ctk.CTkFrame):
         super().__init__(parent, fg_color='transparent')
         self.finish = finish
         ctk.CTkLabel(self, text='Startup', font=('Segoe UI', 20, 'bold')).pack(anchor='w', padx=16, pady=10)
-        self.names = []
         row = ctk.CTkFrame(self, fg_color='transparent')
         row.pack(fill='x', padx=10)
         self.enabled = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(row, text='Open on startup', variable=self.enabled, command=self.refresh,
                         width=120).pack(side='left')
-        self.choice = ctk.CTkOptionMenu(row, values=['Always', 'Specific networks only'],
-                                        width=170, dynamic_resizing=False, command=self.refresh)
-        self.choice.set('Always')
+        self.choice = ctk.CTkOptionMenu(
+            row,
+            values=[_MODE_CONFIGURED_LABEL, _MODE_ALWAYS_LABEL],
+            width=192,
+            dynamic_resizing=False,
+            command=self.refresh,
+        )
+        self.choice.set(_MODE_CONFIGURED_LABEL)
         self.choice.pack(side='right')
-        self.note = ctk.CTkLabel(self, text='', wraplength=282, justify='left')
-        self.note.pack(padx=10, pady=6)
+        self.note = ctk.CTkLabel(self, text='', wraplength=290, justify='left')
+        self.note.pack(padx=12, pady=12, anchor='w')
         self.save = ctk.CTkButton(self, text='Continue' if finish else 'Save', command=self.submit)
         self.save.pack(side='bottom', pady=10)
-        self.status = ctk.CTkLabel(self, text='', wraplength=275)
+        self.status = ctk.CTkLabel(self, text='', wraplength=280)
         self.status.pack(side='bottom')
-        self.details = ctk.CTkFrame(self, fg_color='transparent')
-        add = ctk.CTkFrame(self.details, fg_color='transparent')
-        add.pack(fill='x', pady=4)
-        self.entry = ctk.CTkEntry(add, placeholder_text='Wi-Fi name (case sensitive)')
-        self.entry.pack(side='left', expand=True, fill='x')
-        self.entry.bind('<Return>', lambda event: self.add())
-        ctk.CTkButton(add, text='+', width=36, command=self.add).pack(side='right', padx=4)
-        self.current = ctk.CTkButton(self.details, text='+ Add current Wi-Fi', command=self.add_current)
-        self.current.pack(anchor='w', pady=4)
-        self.rows = ctk.CTkScrollableFrame(self.details, height=135)
-        self.rows.pack(fill='both', expand=True)
         self.refresh()
 
     def destroy(self):
@@ -48,71 +43,74 @@ class StartupPanel(ctk.CTkFrame):
         ctk.ScalingTracker.remove_widget(menu._set_scaling, menu)
         super().destroy()
 
+    @staticmethod
+    def _configured_network_count():
+        try:
+            from app.configured_networks import ConfiguredNetworkStore
+
+            return sum(1 for net in ConfiguredNetworkStore().load_networks() if net.auto_connect)
+        except Exception:
+            return None
+
     def reload(self):
         saved = installed_startup('read')
-        mode, self.names = saved if isinstance(saved, tuple) else ('manual', [])
-        self.entry.delete(0, 'end')
+        if isinstance(saved, str) and saved in ('manual', 'configured', 'enable'):
+            mode = saved
+            available = True
+        else:
+            mode = 'manual'
+            available = False
         self.enabled.set(mode != 'manual')
-        self.choice.set('Specific networks only' if mode == 'wifi' else 'Always')
-        self.save.configure(state='normal')
+        self.choice.set(_MODE_ALWAYS_LABEL if mode == 'enable' else _MODE_CONFIGURED_LABEL)
+        self.save.configure(state='normal' if available else 'disabled')
         self.refresh()
-        if not isinstance(saved, tuple):
-            self.save.configure(state='disabled')
+        if not available:
             self.status.configure(text='Windows startup task unavailable.')
 
     def refresh(self, *_):
         enabled = self.enabled.get()
         self.choice.configure(state='normal' if enabled else 'disabled')
         self.status.configure(text='Windows startup task unavailable.' if self.save.cget('state') == 'disabled' else '')
-        if enabled and self.choice.get() != 'Always':
-            self.note.configure(text=f'Open at sign-in or when joining a listed Wi-Fi network. {len(self.names)}/10 saved.')
-            self.details.pack(fill='both', expand=True, padx=12)
-            for item in self.rows.winfo_children():
-                item.destroy()
-            for name in self.names:
-                row = ctk.CTkFrame(self.rows)
-                row.pack(fill='x', pady=2)
-                ctk.CTkButton(row, text='×', width=32, command=lambda n=name: self.remove(n)).pack(side='right')
-                ctk.CTkLabel(row, text=name, wraplength=210).pack(side='left', padx=5)
-        else:
-            self.details.pack_forget()
-            self.note.configure(text='Open at Windows sign-in on any network.' if enabled else
-                                'Open Conduit manually with its desktop or Start menu shortcut.')
-
-    def add(self, name=None):
-        try:
-            self.names = validate_names(self.names + [self.entry.get() if name is None else name])
-        except ValueError as error:
-            self.status.configure(text=str(error))
+        if not enabled:
+            self.note.configure(
+                text='Open Conduit manually with its desktop or Start menu shortcut.'
+            )
             return
-        self.entry.delete(0, 'end')
-        self.refresh()
-
-    def add_current(self):
-        try:
-            names = set(connected_ssids())
-            if len(names) == 1:
-                self.add(names.pop().decode('utf-8'))
-                return
-        except (OSError, UnicodeError):
-            pass
-        self.status.configure(text='Could not identify one connected Wi-Fi network. Enter its name above.')
-
-    def remove(self, name):
-        self.names.remove(name)
-        self.refresh()
+        if self.choice.get() == _MODE_ALWAYS_LABEL:
+            self.note.configure(text='Open Conduit at Windows sign-in on any network.')
+            return
+        count = self._configured_network_count()
+        if count is None:
+            self.note.configure(
+                text=(
+                    'Listen silently for your verified configured-network peers on any Wi-Fi or LAN '
+                    'and auto-open Conduit when a peer comes online.'
+                )
+            )
+        elif count == 0:
+            self.note.configure(
+                text=(
+                    '0 auto-connect networks saved yet. Connect to a PC once and click Configure Network '
+                    'to enable automatic connections on any Wi-Fi or LAN.'
+                )
+            )
+        else:
+            noun = 'network' if count == 1 else 'networks'
+            self.note.configure(
+                text=(
+                    f'Listen silently for {count} auto-connect {noun} on any Wi-Fi or LAN. '
+                    'Conduit auto-opens and connects when a verified peer comes online.'
+                )
+            )
 
     def submit(self):
         mode = 'manual'
         if self.enabled.get():
-            mode = 'enable' if self.choice.get() == 'Always' else 'wifi'
-        if mode == 'wifi' and (not self.names or self.entry.get()):
-            self.status.configure(text='Press + to add a network or clear the unfinished entry.')
-            return
+            mode = 'enable' if self.choice.get() == _MODE_ALWAYS_LABEL else 'configured'
         if self.finish:
-            self.finish(mode, self.names)
+            self.finish(mode)
             return
-        result = installed_startup(mode, networks=self.names)
+        result = installed_startup(mode)
         if result == 5:
             self.status.configure(text='Open Conduit as administrator to save startup changes.')
         elif result == 0:
@@ -122,19 +120,19 @@ class StartupPanel(ctk.CTkFrame):
 
 
 def setup_dialog():
+    set_process_app_user_model_id()
     ctk.set_appearance_mode('dark')
     root = ctk.CTk()
     install_keyboard_navigation(root)
-    icon = Path(__file__).parent / 'assets' / 'app_icon.ico'
-    if icon.is_file():
-        root.after(250, lambda: root.iconbitmap(str(icon)))
+    apply_window_icon(root, is_root=True)
+    root.after(250, lambda: apply_window_icon(root, is_root=True))
     root.title('Conduit Setup · Startup')
-    root.geometry('460x520')
-    result = ('manual', [])
+    root.geometry('460x360')
+    result = 'manual'
 
-    def finish(mode, names):
+    def finish(mode):
         nonlocal result
-        result = mode, names
+        result = mode
         root.destroy()
 
     StartupPanel(root, finish=finish).pack(fill='both', expand=True, padx=12, pady=12)

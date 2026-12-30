@@ -50,7 +50,7 @@ class FirewallDisplayTests(unittest.TestCase):
                 "Repair",
             ),
             FirewallState.PUBLIC_ONLY: (
-                "Blocked on Public network",
+                "Ready (Public Wi-Fi)",
                 "orange",
                 "View help",
             ),
@@ -200,13 +200,13 @@ class FirewallOnboardingTests(unittest.TestCase):
 
         self.assertEqual(result.outcome, FirewallSetupOutcome.FAILED)
 
-    def test_public_only_setup_never_continues_server_start(self):
+    def test_public_only_setup_reports_ready_with_warning(self):
         continued = []
         onboarding, _, _ = self.make_onboarding(
             [
                 FirewallInspection(
                     FirewallState.PUBLIC_ONLY,
-                    "private_profile_inactive",
+                    "public_network_warning",
                 )
             ]
         )
@@ -217,8 +217,8 @@ class FirewallOnboardingTests(unittest.TestCase):
             on_ready=lambda: continued.append(True),
         )
 
-        self.assertEqual(result.outcome, FirewallSetupOutcome.FAILED)
-        self.assertEqual(continued, [])
+        self.assertEqual(result.outcome, FirewallSetupOutcome.READY)
+        self.assertEqual(continued, [True])
 
     def test_development_scope_is_identified_and_can_continue(self):
         backend = Backend(

@@ -71,7 +71,11 @@ try {
     $ExpectedTag = "v$ProductVersion"
     $BuildDirectory = Join-Path $RepoRoot "build"
     $DistDirectory = Join-Path $RepoRoot "dist"
-    $ConduitExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion.exe"
+    $ConduitBundleDir = Join-Path $DistDirectory "Conduit-v$ProductVersion"
+    $ConduitInternalDir = Join-Path $ConduitBundleDir "_internal"
+    $ConduitExecutable = Join-Path $ConduitBundleDir "Conduit.exe"
+    $RuntimeInstallInclude = Join-Path $BuildDirectory "conduit-runtime-install.nsh"
+    $RuntimeUninstallInclude = Join-Path $BuildDirectory "conduit-runtime-uninstall.nsh"
     $LauncherExecutable = Join-Path $DistDirectory "ConduitLauncher.exe"
     $BrowserHostExecutable = Join-Path $DistDirectory "ConduitBrowserHost.exe"
     $InstallerExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion-Setup.exe"
@@ -128,6 +132,9 @@ try {
     if (Test-Path -LiteralPath $ConduitExecutable) {
         Remove-Item -LiteralPath $ConduitExecutable -Force
     }
+    if (Test-Path -LiteralPath $ConduitBundleDir) {
+        Remove-Item -LiteralPath $ConduitBundleDir -Recurse -Force
+    }
     if (Test-Path -LiteralPath $InstallerExecutable) {
         Remove-Item -LiteralPath $InstallerExecutable -Force
     }
@@ -137,6 +144,8 @@ try {
         $WebInstallerExecutable,
         $ReleaseManifest,
         $Checksums,
+        $RuntimeInstallInclude,
+        $RuntimeUninstallInclude,
         (Join-Path $DistDirectory "THIRD_PARTY_NOTICES.txt"),
         (Join-Path $DistDirectory "RELEASE_MANIFEST.txt")
     )) {
@@ -144,9 +153,9 @@ try {
             Remove-Item -LiteralPath $Output -Force
         }
     }
-    foreach ($Pattern in @("Conduit-v*.exe", "Conduit-v*-source.zip", "ConduitBrowserHandoff-v*.zip")) {
-        Get-ChildItem -LiteralPath $DistDirectory -Filter $Pattern -File -ErrorAction SilentlyContinue |
-            Remove-Item -Force
+    foreach ($Pattern in @("Conduit-v*", "Conduit-v*-source.zip", "ConduitBrowserHandoff-v*.zip")) {
+        Get-ChildItem -LiteralPath $DistDirectory -Filter $Pattern -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
     }
 
     # generate app icon
@@ -191,6 +200,26 @@ try {
     )
     if (-not (Test-Path -LiteralPath $ConduitExecutable -PathType Leaf)) {
         throw "Conduit.exe was not produced."
+    }
+    if (-not (Test-Path -LiteralPath $ConduitInternalDir -PathType Container)) {
+        throw "Conduit _internal runtime directory was not produced."
+    }
+    Invoke-Checked -Description "Runtime NSIS manifest generation" -FilePath $PythonPath -ArgumentList @(
+        "scripts\generate_runtime_nsis.py",
+        "--internal-dir",
+        $ConduitInternalDir,
+        "--install-out",
+        $RuntimeInstallInclude,
+        "--uninstall-out",
+        $RuntimeUninstallInclude
+    )
+    foreach ($IncludeFile in @($RuntimeInstallInclude, $RuntimeUninstallInclude)) {
+        if (
+            -not (Test-Path -LiteralPath $IncludeFile -PathType Leaf) -or
+            (Get-Item -LiteralPath $IncludeFile).Length -eq 0
+        ) {
+            throw "Generated NSIS runtime include was not produced: $IncludeFile"
+        }
     }
 
     # --conduit-firewall-helper

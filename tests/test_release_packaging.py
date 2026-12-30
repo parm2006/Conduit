@@ -164,10 +164,13 @@ class PyInstallerSpecTests(unittest.TestCase):
         self.assertIn("*.spec", ignore)
         self.assertIn("!Conduit.spec", ignore)
 
-    def test_spec_builds_one_windowed_executable_with_release_inputs(self):
+    def test_spec_builds_onedir_windowed_bundle_with_pruned_tcl_data(self):
         spec = (self.root / "Conduit.spec").read_text(encoding="utf-8")
         required = (
             "run.py",
+            "exclude_binaries=True",
+            'name="Conduit"',
+            "COLLECT(",
             'name=f"Conduit-v{PRODUCT_VERSION}"',
             "console=False",
             "app_icon.ico",
@@ -175,15 +178,21 @@ class PyInstallerSpecTests(unittest.TestCase):
             "LICENSE",
             "THIRD_PARTY_NOTICES.txt",
             "version=",
+            "_keep_bundled_data",
+            '"tzdata"',
+            '"images"',
+            'startswith("en")',
         )
         for marker in required:
             with self.subTest(marker=marker):
                 self.assertIn(marker, spec)
-        self.assertNotIn("COLLECT(", spec)
+        self.assertNotIn("encoding", spec.split("_keep_bundled_data", 1)[1].split("pyz =", 1)[0])
 
     def test_spec_includes_firewall_and_pywin32_hidden_imports(self):
         spec = (self.root / "Conduit.spec").read_text(encoding="utf-8")
         for module in (
+            "app.configured_networks",
+            "app.network_watcher",
             "app.firewall_helper",
             "app.windows_firewall",
             "win32com.client",
@@ -218,11 +227,11 @@ class NsisInstallerContractTests(unittest.TestCase):
         self.assertIn("Page custom FirewallConsentPage", self.script)
         self.assertIn("Yes - Continue", self.script)
         self.assertIn("No - Cancel installation", self.script)
-        self.assertIn("Public networks remain blocked", self.script)
+        self.assertIn("Allow LocalSubnet connections on Private, Domain, and Public networks", self.script)
         self.assertIn("disable only that exact executable", self.script)
         self.assertLess(
             self.script.index("Page custom FirewallConsentPage"),
-            self.script.index('File "/oname=Conduit.exe" "..\\dist\\Conduit-v'),
+            self.script.index('File "..\\dist\\Conduit-v${PRODUCT_VERSION}\\Conduit.exe"'),
         )
         self.assertIn("Function FirewallConsentNo", self.script)
         self.assertIn("!define MUI_CUSTOMFUNCTION_ABORT OnUserAbort", self.script)
@@ -301,13 +310,13 @@ class NsisInstallerContractTests(unittest.TestCase):
         # The native NSIS Startup page sets $StartupHelperMode and runs headless before shortcuts are made.
         self.assertNotIn('--conduit-startup-helper setup', self.script)
         self.assertIn('Page custom StartupOptionsPage StartupOptionsLeave', self.script)
-        self.assertIn('Specific Wi-Fi networks only', self.script)
+        self.assertIn('StrCpy $StartupHelperMode "configured"', self.script)
+        self.assertIn('Configured networks only (auto-connect)', self.script)
+        self.assertNotIn('Specific Wi-Fi', self.script)
+        self.assertNotIn('CURRENT_WIFI_PLACEHOLDER', self.script)
+        self.assertNotIn('wifi-networks.txt', self.script)
         self.assertNotIn('wlanapi', self.script)
         self.assertNotIn('System::Alloc', self.script)
-        self.assertIn('!define CURRENT_WIFI_PLACEHOLDER "(current Wi-Fi network)"', self.script)
-        from app.startup import CURRENT_WIFI_PLACEHOLDER
-        self.assertEqual(CURRENT_WIFI_PLACEHOLDER, '(current Wi-Fi network)')
-        self.assertIn('--conduit-startup-helper wifi --networks-file', self.script)
         self.assertLess(
             self.script.index('Page custom FirewallConsentPage'),
             self.script.index('Page custom StartupOptionsPage StartupOptionsLeave'),
@@ -465,7 +474,7 @@ class NsisInstallerContractTests(unittest.TestCase):
             'FindFirst $2 $3 "$INSTDIR\\*"', old_uninstall
         )
         verify_empty = section.index("upgrade_directory_not_empty")
-        copy_new = section.index('File "/oname=Conduit.exe" "..\\dist\\Conduit-v')
+        copy_new = section.index('File "..\\dist\\Conduit-v${PRODUCT_VERSION}\\Conduit.exe"')
 
         self.assertLess(prepare, old_uninstall)
         self.assertLess(old_uninstall, cleanup_old_install)
@@ -788,6 +797,92 @@ class NsisInstallerContractTests(unittest.TestCase):
         for key in dirty_vars:
             self.assertNotIn(key.upper(), upper_observed)
         self.assertEqual(upper_observed.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+
+    def test_installer_installs_and_removes_onedir_runtime_without_rmdir_r(self):
+        self.assertIn('!include "..\\build\\conduit-runtime-install.nsh"', self.script)
+        self.assertIn('!include "..\\build\\conduit-runtime-uninstall.nsh"', self.script)
+        self.assertIn('!insertmacro InstallRuntimeFiles', self.script)
+        self.assertNotIn("RMDir /r", self.script)
+        self.assertIn('StrCmp $3 "_internal"', self.script)
+        self.assertIn('kernel32::GetFileAttributesW(w "$INSTDIR\\_internal")', self.script)
+        self.assertIn("IntOp $0 $0 & 0x400", self.script)
+
+        for fn_name in ("CleanupPartialInstall", "CleanupUpgradeRemnants", "CleanupTransactionFiles"):
+            body = self.script.split(f"Function {fn_name}\n", 1)[1].split("FunctionEnd", 1)[0]
+            self.assertIn("!insertmacro DeleteRuntimeFiles", body, fn_name)
+
+        rollback = self.script.split("Function CleanupTransactionFiles\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertLess(
+            rollback.index("--conduit-startup-helper remove"),
+            rollback.index("!insertmacro DeleteRuntimeFiles"),
+        )
+
+        uninstall = self.script.split('Section "Uninstall"\n', 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn("!insertmacro DeleteRuntimeFiles", uninstall)
+        self.assertLess(
+            uninstall.index("--conduit-startup-helper remove"),
+            uninstall.index("!insertmacro DeleteRuntimeFiles"),
+        )
+        self.assertLess(
+            uninstall.index("--conduit-firewall-helper remove"),
+            uninstall.index("!insertmacro DeleteRuntimeFiles"),
+        )
+        self.assertLess(
+            uninstall.index("!insertmacro DeleteRuntimeFiles"),
+            uninstall.index('RMDir "$INSTDIR"'),
+        )
+
+
+class RuntimeNsisGeneratorTests(unittest.TestCase):
+    def test_generator_emits_deterministic_exact_macros_and_rejects_symlinks(self):
+        from scripts.generate_runtime_nsis import generate_runtime_nsis
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            internal = root / "_internal"
+            (internal / "a" / "nested").mkdir(parents=True)
+            (internal / "b").mkdir(parents=True)
+            (internal / "top.dll").write_bytes(b"top")
+            (internal / "b" / "lib.pyd").write_bytes(b"lib")
+            (internal / "a" / "nested" / "data.bin").write_bytes(b"data")
+
+            install_out = root / "install.nsh"
+            uninstall_out = root / "uninstall.nsh"
+            file_count, dir_count = generate_runtime_nsis(internal, install_out, uninstall_out)
+            self.assertEqual((file_count, dir_count), (3, 3))
+
+            install_text = install_out.read_text(encoding="utf-8")
+            uninstall_text = uninstall_out.read_text(encoding="utf-8")
+            self.assertIn("!macro InstallRuntimeFiles", install_text)
+            self.assertIn('SetOutPath "$INSTDIR\\_internal\\a\\nested"', install_text)
+            self.assertIn('SetOutPath "$INSTDIR"', install_text)
+            self.assertIn("!macro DeleteRuntimeFiles PREFIX", uninstall_text)
+            self.assertNotIn("RMDir /r", uninstall_text)
+            self.assertLess(
+                uninstall_text.index('RMDir "$INSTDIR\\_internal\\a\\nested"'),
+                uninstall_text.index('RMDir "$INSTDIR\\_internal\\a"'),
+            )
+            self.assertIn('RMDir "$INSTDIR\\_internal"', uninstall_text)
+
+            bad_dir = root / "bad_internal"
+            bad_dir.mkdir()
+            (bad_dir / "evil$var.dll").write_bytes(b"x")
+            with self.assertRaises(ValueError):
+                generate_runtime_nsis(bad_dir, install_out, uninstall_out)
+
+            # Verify symlink rejection if supported by OS/privileges.
+            sym_dir = root / "sym_internal"
+            sym_dir.mkdir()
+            outside = root / "outside.dll"
+            outside.write_bytes(b"outside")
+            link = sym_dir / "link.dll"
+            try:
+                link.symlink_to(outside)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    generate_runtime_nsis(sym_dir, install_out, uninstall_out)
 
 
 class ReleaseBuildScriptTests(unittest.TestCase):

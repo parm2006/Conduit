@@ -152,10 +152,10 @@ class FirewallHelperTests(unittest.TestCase):
 
         self.assertEqual(code, EXIT_CONFIGURATION_FAILED)
 
-    def test_public_only_setup_succeeds_without_making_inspect_ready(self):
+    def test_public_only_setup_and_inspect_both_succeed(self):
         public = FirewallInspection(
             FirewallState.PUBLIC_ONLY,
-            "private_profile_inactive",
+            "public_network_warning",
         )
 
         install_code, _, _ = self.run_helper(
@@ -173,7 +173,7 @@ class FirewallHelperTests(unittest.TestCase):
 
         self.assertEqual(install_code, EXIT_SUCCESS)
         self.assertEqual(repair_code, EXIT_SUCCESS)
-        self.assertEqual(inspect_code, EXIT_CONFIGURATION_FAILED)
+        self.assertEqual(inspect_code, EXIT_SUCCESS)
 
     def test_rejects_arbitrary_or_malformed_arguments_without_backend_call(self):
         invalid = (

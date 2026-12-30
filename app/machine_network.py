@@ -16,7 +16,14 @@ import struct
 import threading
 import time
 
+from app.wire_stealth import (
+    CONDUIT_DISCOVERY_UDP_KEY,
+    open_udp_packet,
+    seal_udp_packet,
+)
+
 logger = logging.getLogger(__name__)
+_DISCOVERY_UDP_AAD = b"conduit-discover-v1"
 
 _MAC_PATTERN = re.compile(
     r"^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$"
@@ -350,13 +357,26 @@ def _normalized_machine_id(value):
 class LanDiscoveryResponder:
     """Privacy-preserving UDP responder matching SHA-256(mac_or_id : nonce) probes."""
 
-    def __init__(self, port, *, server_port, get_mac=None, get_macs=None, get_machine_id=None, host="0.0.0.0"):
+    def __init__(
+        self,
+        port,
+        *,
+        server_port,
+        get_mac=None,
+        get_macs=None,
+        get_machine_id=None,
+        extra_packet_handler=None,
+        allow_legacy_discovery=True,
+        host="0.0.0.0",
+    ):
         self.port = int(port)
         self.server_port = int(server_port)
         self.host = host
         self._get_mac = get_mac
         self._get_macs = get_macs
         self._get_machine_id = get_machine_id or (lambda: None)
+        self._extra_packet_handler = extra_packet_handler
+        self._allow_legacy_discovery = bool(allow_legacy_discovery)
         self._lock = threading.RLock()
         self._enabled = False
         self._paused = False
@@ -449,8 +469,20 @@ class LanDiscoveryResponder:
                 return
             if not data or len(data) > _MAX_DISCOVERY_PACKET_BYTES:
                 continue
-            reply = self._build_reply(data)
+            reply = self._build_reply(data) if self._allow_legacy_discovery else None
             if reply is None:
+                handler = self._extra_packet_handler
+                if handler is not None:
+                    def _send_reply(payload, addr):
+                        try:
+                            sock.sendto(payload, addr)
+                        except OSError:
+                            pass
+
+                    try:
+                        handler(data, sender, _send_reply)
+                    except Exception as error:
+                        logger.debug("Extra UDP discovery handler failed (%s)", type(error).__name__)
                 continue
             try:
                 sock.sendto(reply, sender)
@@ -479,8 +511,15 @@ class LanDiscoveryResponder:
         return macs
 
     def _build_reply(self, payload):
+        plaintext = open_udp_packet(
+            CONDUIT_DISCOVERY_UDP_KEY,
+            payload,
+            aad=_DISCOVERY_UDP_AAD,
+        )
+        if plaintext is None:
+            return None
         try:
-            msg = json.loads(payload.decode("utf-8"))
+            msg = json.loads(plaintext.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         if type(msg) is not dict or msg.get("type") != "conduit_discover":
@@ -525,7 +564,15 @@ class LanDiscoveryResponder:
             response["mac_hash"] = expected_mac_hashes[0]
         if expected_id_hash is not None:
             response["machine_id_hash"] = expected_id_hash
-        return json.dumps(response, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        raw_reply = json.dumps(response, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        sealed = seal_udp_packet(
+            CONDUIT_DISCOVERY_UDP_KEY,
+            raw_reply,
+            aad=_DISCOVERY_UDP_AAD,
+        )
+        if len(sealed) > _MAX_DISCOVERY_PACKET_BYTES:
+            return None
+        return sealed
 
 
 def discover_server_ip(
@@ -558,7 +605,12 @@ def discover_server_ip(
         probe["mac_hash"] = expected_mac_hash
     if expected_id_hash is not None:
         probe["machine_id_hash"] = expected_id_hash
-    encoded = json.dumps(probe, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw_probe = json.dumps(probe, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    encoded = seal_udp_packet(
+        CONDUIT_DISCOVERY_UDP_KEY,
+        raw_probe,
+        aad=_DISCOVERY_UDP_AAD,
+    )
 
     socket_targets = []
     try:
@@ -651,8 +703,15 @@ def discover_server_ip(
                     if not is_lan_ipv4(sender_ip):
                         if not (allow_loopback and sender_ip == "127.0.0.1"):
                             continue
+                    plaintext = open_udp_packet(
+                        CONDUIT_DISCOVERY_UDP_KEY,
+                        data,
+                        aad=_DISCOVERY_UDP_AAD,
+                    )
+                    if plaintext is None:
+                        continue
                     try:
-                        reply = json.loads(data.decode("utf-8"))
+                        reply = json.loads(plaintext.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
                     if type(reply) is not dict or reply.get("type") != "conduit_discover_reply":
