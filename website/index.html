@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google-site-verification" content="AiB6LEmytm2HuwIow7iiQG_7K6pFsRf2hGeuXiLvHd8">
+  <meta name="theme-color" content="#070b14">
+  <meta name="description" content="Conduit v7.3.5 — free Windows wireless KVM for sharing mouse, keyboard, clipboard, files, Chrome tabs, and hardware H.264 60 FPS video across nearby PCs over Wi-Fi.">
+  <link rel="canonical" href="https://parm2006.github.io/Conduit/">
+  <title>Conduit — Windows Wireless KVM, Screen &amp; File Sharing</title>
+  <link rel="icon" href="assets/app-icon.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Conduit">
+  <meta property="og:url" content="https://parm2006.github.io/Conduit/">
+  <meta property="og:title" content="Conduit — Windows Wireless KVM, Screen &amp; File Sharing">
+  <meta property="og:description" content="Share one mouse, keyboard, clipboard, files, Chrome tabs, and encrypted 60 FPS hardware H.264 video across up to three Windows PCs on your LAN.">
+  <meta property="og:image" content="https://parm2006.github.io/Conduit/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Conduit — Windows Wireless KVM, Screen &amp; File Sharing">
+  <meta name="twitter:description" content="Encrypted LAN mouse/keyboard sharing, 60 FPS DXGI hardware H.264 streaming, XOR FEC, and Chrome tab handoff for Windows.">
+  <meta name="twitter:image" content="https://parm2006.github.io/Conduit/og-image.png">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebSite",
+          "@id": "https://parm2006.github.io/Conduit/#website",
+          "name": "Conduit",
+          "url": "https://parm2006.github.io/Conduit/",
+          "description": "Free Windows wireless KVM and encrypted LAN screen/file sharing."
+        },
+        {
+          "@type": "SoftwareApplication",
+          "name": "Conduit",
+          "url": "https://parm2006.github.io/Conduit/",
+          "downloadUrl": "https://github.com/parm2006/Conduit/releases/latest/download/ConduitSetup.exe",
+          "applicationCategory": "UtilitiesApplication",
+          "operatingSystem": "Windows 10, Windows 11",
+          "softwareVersion": "7.3.5",
+          "isAccessibleForFree": true,
+          "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+          "description": "Share one mouse, keyboard, clipboard, files, Chrome tabs, and encrypted 60 FPS hardware H.264 video across nearby Windows PCs over Wi-Fi.",
+          "author": { "@type": "Person", "name": "Parth Mohnot", "url": "https://parthmohnot.dev/" },
+          "codeRepository": "https://github.com/parm2006/Conduit"
+        }
+      ]
+    }
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="header">
+    <div class="wrap header-inner">
+      <a class="brand" href="./"><img src="assets/app-icon.png" width="32" height="32" alt=""><span>Conduit</span></a>
+      <nav class="nav" aria-label="Main">
+        <a class="nav-hide" href="#architecture">Architecture</a>
+        <a class="nav-hide" href="#setup">Setup</a>
+        <a href="guides/">Guides</a>
+        <a class="nav-source" href="https://github.com/parm2006/Conduit">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <h1 id="title">One mouse, keyboard, and screen link across your Windows PCs.</h1>
+        <p class="description">Conduit v7.3.5 connects one Server and up to two Clients over your local network with AES-256-GCM encrypted UDP, hardware H.264 streaming, clipboard/file relay, and Chrome tab handoff.</p>
+        <div class="cta-row">
+          <a class="button primary" href="https://github.com/parm2006/Conduit/releases/latest/download/ConduitSetup.exe">Download ConduitSetup.exe</a>
+          <a class="button secondary" href="#setup">Setup walkthrough</a>
+        </div>
+        <div class="meta-links">
+          <a href="https://github.com/parm2006/Conduit/releases/download/v7.3.5/Conduit-v7.3.5-Setup.exe">Full installer (27 MB)</a>
+          <a href="https://github.com/parm2006/Conduit/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>
+          <a href="https://github.com/parm2006/Conduit/releases/latest">v7.3.5 release notes</a>
+        </div>
+      </div>
+      <figure class="diagram-frame">
+        <svg viewBox="0 0 560 300" role="img" aria-label="Conduit LAN topology: one Server connected via AES-256-GCM UDP and striped XOR FEC to two Windows Clients with shared cursor, clipboard, and video stream">
+          <rect x="0" y="0" width="560" height="300" fill="#0e1525"/>
+          <g stroke="#1e2a42" stroke-width="1">
+            <line x1="0" y1="75" x2="560" y2="75"/>
+            <line x1="0" y1="150" x2="560" y2="150"/>
+            <line x1="0" y1="225" x2="560" y2="225"/>
+            <line x1="140" y1="0" x2="140" y2="300"/>
+            <line x1="280" y1="0" x2="280" y2="300"/>
+            <line x1="420" y1="0" x2="420" y2="300"/>
+          </g>
+          <path d="M 210 150 C 265 150, 275 88, 340 88" fill="none" stroke="#38bdf8" stroke-width="2.5"/>
+          <path d="M 210 150 C 265 150, 275 212, 340 212" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="6 5"/>
+          <rect x="34" y="88" width="176" height="124" rx="8" fill="#141e33" stroke="#38bdf8" stroke-width="2"/>
+          <text x="54" y="122" fill="#f1f5f9" font-family="Space Grotesk, sans-serif" font-size="16" font-weight="700">Server (Host PC)</text>
+          <text x="54" y="148" fill="#b7c3d6" font-family="JetBrains Mono, monospace" font-size="11">1 mouse + keyboard</text>
+          <text x="54" y="168" fill="#b7c3d6" font-family="JetBrains Mono, monospace" font-size="11">DXGI + H.264 MFT</text>
+          <text x="54" y="188" fill="#38bdf8" font-family="JetBrains Mono, monospace" font-size="11">TLS + AES-256-GCM</text>
+          <rect x="340" y="42" width="186" height="92" rx="8" fill="#141e33" stroke="#2d3e60" stroke-width="1.5"/>
+          <text x="358" y="72" fill="#f1f5f9" font-family="Space Grotesk, sans-serif" font-size="15" font-weight="700">Client 1</text>
+          <text x="358" y="96" fill="#b7c3d6" font-family="JetBrains Mono, monospace" font-size="11">Scan-code injection</text>
+          <text x="358" y="116" fill="#8494ad" font-family="JetBrains Mono, monospace" font-size="11">MAC-based reconnect</text>
+          <rect x="340" y="166" width="186" height="92" rx="8" fill="#141e33" stroke="#2d3e60" stroke-width="1.5"/>
+          <text x="358" y="196" fill="#f1f5f9" font-family="Space Grotesk, sans-serif" font-size="15" font-weight="700">Client 2</text>
+          <text x="358" y="220" fill="#b7c3d6" font-family="JetBrains Mono, monospace" font-size="11">Striped XOR FEC</text>
+          <text x="358" y="240" fill="#8494ad" font-family="JetBrains Mono, monospace" font-size="11">On-paste file relay</text>
+          <rect x="224" y="135" width="96" height="30" rx="4" fill="#070b14" stroke="#2d3e60"/>
+          <text x="272" y="154" text-anchor="middle" fill="#f1f5f9" font-family="JetBrains Mono, monospace" font-size="10">UDP + FEC</text>
+        </svg>
+        <figcaption>No cloud relay. Peers pair once, store machine name + MAC only, and resolve IPs dynamically via ARP.</figcaption>
+      </figure>
+    </section>
+
+    <div class="metrics-grid" aria-label="Verified benchmark metrics">
+      <div class="metric"><strong>0.67 ms</strong><span>Median loopback first_rx&rarr;present (Snapdragon, 0 drops)</span></div>
+      <div class="metric"><strong>41.3 FPS</strong><span>65 s live 2-PC Wi-Fi soak (2,684 frames, 0 drops/errs)</span></div>
+      <div class="metric"><strong>93.3%</strong><span>IDR recovery under 3% Gilbert-Elliott burst loss (L=3)</span></div>
+      <div class="metric"><strong>13.2 MiB/s</strong><span>Median LAN file paste speed (17.6 MiB/s peak)</span></div>
+    </div>
+
+    <section id="architecture" class="section" aria-labelledby="arch-title">
+      <div class="section-head">
+        <h2 id="arch-title">Built for real Wi-Fi, not just loopback demos</h2>
+        <p>Verified numbers from live 2-PC Wi-Fi soak tests and a 36,000-frame production C++ FEC sweep.</p>
+      </div>
+      <div class="asym-grid">
+        <article class="panel">
+          <h3>Hardware video pipeline + striped XOR FEC</h3>
+          <p>Conduit captures displays via DXGI Desktop Duplication, encodes with hardware H.264 MFT (Intel QSV <code>13.68 / 20.59 / 23.54 ms</code> p50/p95/p99), encrypts UDP frames with BCrypt AES-256-GCM (<code>0.8 / 1.3 / 1.4 &mu;s</code>), and presents via Direct3D 11 swapchain.</p>
+          <p>During a 65-second live 2-PC Wi-Fi soak, striped XOR FEC live-recovered <code>1,004</code> fragments / <code>302</code> frames with zero dropped frames and <code>35,973 / 35,973</code> packets authenticated.</p>
+          <p><strong>Remote Mode:</strong> stream any Client monitor fullscreen on the Server primary display with preserved aspect ratio.</p>
+        </article>
+        <div class="stack">
+          <article class="panel">
+            <h3>Shared clipboard &amp; file relay</h3>
+            <p>Syncs the newest global clipboard item (text, images, HTML/RTF) and relays copied files and folders on paste over your local network.</p>
+          </article>
+          <article class="panel">
+            <h3>Chrome tab &amp; window handoff</h3>
+            <p>Drag Google Chrome tabs or windows past a screen edge to move them to a connected PC, or use dedicated copy/move keybinds.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="setup" class="section" aria-labelledby="setup-title">
+      <div class="section-head">
+        <h2 id="setup-title">Setup across your Windows PCs</h2>
+        <p>Install the small web installer (285 KB) — it verifies SHA-256 automatically before launching the full setup.</p>
+      </div>
+      <ol class="steps">
+        <li><div><h3>Install ConduitSetup.exe</h3><p>Run <code>ConduitSetup.exe</code> on each Windows 10/11 PC. Approve admin once during setup so desktop shortcuts launch via a per-user scheduled task without repeated UAC prompts.</p></div></li>
+        <li><div><h3>Start Server (Host PC)</h3><p>Choose <strong>Server (Host)</strong>, enter a shared password, and click <strong>Start Server</strong>. Optional startup modes support Always or specific Wi-Fi SSIDs.</p></div></li>
+        <li><div><h3>Connect Clients &amp; arrange displays</h3><p>Enter the Server IP once on first connect. Conduit verifies peers by MAC address via live ARP, approves pairing codes, and lets you snap monitor edges together visually.</p></div></li>
+      </ol>
+    </section>
+
+    <section class="section" aria-labelledby="guides-title">
+      <div class="section-head">
+        <h2 id="guides-title">Guides</h2>
+        <p>Configuration details for LAN pairing, dynamic MAC reconnection, and browser window handoff.</p>
+      </div>
+      <div class="guide-list">
+        <a class="guide-card" href="guides/wireless-kvm-setup/">
+          <h3>Wireless KVM Setup &amp; Private Network Firewall</h3>
+          <p>First-time Server/Client pairing, Wi-Fi-scoped autostart, Remote Mode, and dynamic MAC/ARP reconnection with no saved IPs on disk.</p>
+          <span class="guide-cta">Open setup guide &rarr;</span>
+        </a>
+        <a class="guide-card" href="guides/chrome-tab-handoff/">
+          <h3>Chrome Tab &amp; Window Handoff Guide</h3>
+          <p>How edge-drag tab/window transfer works across connected PCs using the companion browser extension and dedicated keybinds.</p>
+          <span class="guide-cta">Open handoff guide &rarr;</span>
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>Conduit v7.3.5 &middot; Built by <a href="https://parthmohnot.dev/">Parth Mohnot</a>.</span>
+      <nav aria-label="Links">
+        <a href="guides/">Guides</a>
+        <a href="https://github.com/parm2006/Conduit">Source code</a>
+        <a href="https://github.com/parm2006/Conduit/releases/latest">Releases</a>
+        <a href="https://parm2006.github.io/">All apps &amp; pages</a>
+        <a href="https://parthmohnot.dev/">Parth Mohnot</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

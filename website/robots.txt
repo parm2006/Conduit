@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://parm2006.github.io/Conduit/sitemap.xml

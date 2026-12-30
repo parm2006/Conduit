@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#070b14">
+  <meta name="description" content="Step-by-step Windows wireless KVM setup for Conduit v7.3.5: pairing codes, MAC/ARP reconnection, private firewall rules, and Remote Mode.">
+  <link rel="canonical" href="https://parm2006.github.io/Conduit/guides/wireless-kvm-setup/">
+  <title>Wireless KVM Setup &amp; Dynamic Pairing — Conduit</title>
+  <link rel="icon" href="../../assets/app-icon.png" type="image/png">
+  <link rel="stylesheet" href="../../style.css">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://parm2006.github.io/Conduit/guides/wireless-kvm-setup/">
+  <meta property="og:title" content="Wireless KVM Setup &amp; Dynamic Pairing — Conduit">
+  <meta property="og:image" content="https://parm2006.github.io/Conduit/og-image.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"HowTo","name":"Set up Conduit wireless KVM on Windows","step":[{"@type":"HowToStep","name":"Install ConduitSetup.exe","text":"Run the 285 KB web installer on each Windows 10/11 PC and verify the SHA-256 download."},{"@type":"HowToStep","name":"Start Server","text":"Select Server (Host), set a shared password, and start listening on your private LAN."},{"@type":"HowToStep","name":"Connect and pair Clients","text":"Enter the Server IP once on each Client, approve the pairing code, arrange screen edges, and click Apply."}]}</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="header"><div class="wrap header-inner"><a class="brand" href="../../"><img src="../../assets/app-icon.png" width="32" height="32" alt=""><span>Conduit</span></a><nav class="nav" aria-label="Main"><a class="nav-hide" href="../../#architecture">Architecture</a><a href="../">Guides</a><a class="nav-source" href="https://github.com/parm2006/Conduit">GitHub</a></nav></div></header>
+  <main id="main">
+    <section class="guide-hero"><div class="wrap"><nav class="breadcrumb" aria-label="Breadcrumb"><a href="../../">Conduit</a><span>/</span><a href="../">Guides</a><span>/</span><span>Wireless KVM setup</span></nav><h1>Wireless KVM setup &amp; dynamic LAN pairing</h1></div></section>
+    <article class="wrap guide-article">
+      <h2>Before you connect</h2>
+      <p>Put your Windows 10/11 PCs on the same private local network (Ethernet or Wi-Fi). Conduit applies private-network firewall rules and encrypts control traffic over TLS and video traffic over BCrypt AES-256-GCM UDP.</p>
+      <h2>Pairing without static IPs</h2>
+      <ol>
+        <li>Run <code>ConduitSetup.exe</code> on each machine. It downloads and verifies <code>Conduit-v7.3.5-Setup.exe</code> against <code>SHA256SUMS.txt</code>.</li>
+        <li>On your primary PC, select <strong>Server (Host)</strong>, choose a shared password, and start the Server.</li>
+        <li>On up to two Client PCs, enter the Server IP once for initial pairing.</li>
+        <li>Approve the pairing code and drag monitor tiles in the layout view until edges touch, then click <strong>Apply</strong>.</li>
+      </ol>
+      <div class="callout"><strong>No saved IPs on disk:</strong> Conduit stores each peer’s machine name and MAC address, resolves changing DHCP addresses via live ARP and LAN discovery, and updates display names automatically if a PC is renamed.</div>
+      <h2>Wi-Fi-scoped startup &amp; Remote Mode</h2>
+      <p>Under <strong>Settings &rarr; Startup</strong>, pick <strong>Specific networks only</strong> to launch Conduit automatically when you join up to 10 trusted Wi-Fi SSIDs (such as home or office). Toggle <strong>Remote Mode</strong> to view a Client monitor fullscreen on the Server primary display.</p>
+      <p><a class="button primary" href="https://github.com/parm2006/Conduit/releases/latest/download/ConduitSetup.exe">Download ConduitSetup.exe</a></p>
+    </article>
+  </main>
+  <footer class="footer"><div class="wrap footer-inner"><span>Conduit v7.3.5</span><nav><a href="../../">Home</a><a href="../">Guides</a><a href="https://github.com/parm2006/Conduit">Source code</a><a href="https://parm2006.github.io/">All apps &amp; pages</a><a href="https://parthmohnot.dev/">Parth Mohnot</a></nav></div></footer>
+</body>
+</html>
