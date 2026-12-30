@@ -13,6 +13,14 @@ VIAddVersionKey "FileVersion" "7.3.5.0"
 VIAddVersionKey "LegalCopyright" "Conduit contributors; GPL-3.0-only"
 
 Section
+  ; If Conduit is already running (for example hidden in background mode),
+  ; signal it to unhide and focus instead of asking Task Scheduler to ignore a second launch.
+  System::Call 'kernel32::OpenEventW(i 0x0002, i 0, w "Local\ConduitShowWindow") p .r3'
+  ${If} $3 != 0
+    System::Call 'kernel32::SetEvent(p r3)'
+    System::Call 'kernel32::CloseHandle(p r3)'
+    Quit
+  ${EndIf}
   ; Keep the shortcut target app-specific so Windows Search indexes Conduit.
   ; The approved task exists even when its optional sign-in trigger is off.
   ReadRegStr $0 HKLM "Software\Conduit" "LaunchTaskName"

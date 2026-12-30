@@ -65,7 +65,13 @@ from app.windows_displays import (
     display_group_from_message,
 )
 from app.machine_identity import windows_machine_id
-from app.startup import acquire_running_marker, release_running_marker, start_installed_watcher_task
+from app.startup import (
+    acquire_running_marker,
+    close_show_window_event,
+    create_show_window_event,
+    release_running_marker,
+    start_installed_watcher_task,
+)
 from app.window_icon import (
     apply_win32_window_icons,
     apply_window_icon,
@@ -820,6 +826,70 @@ class ConduitGUI(ctk.CTk):
         self._prewarm_timer = self.after(250, self._start_runtime_prewarm)
         self._cn_init_timer = self.after(300, self._init_configured_networks)
         self._ensure_background_watcher()
+        self._start_show_window_listener()
+
+    def reveal_window(self):
+        """Unhide and bring Conduit to the foreground when relaunched by the shortcut."""
+        try:
+            if self.state() in ("withdrawn", "iconic"):
+                self.deiconify()
+            self.lift()
+            self._bring_window_to_front()
+            self.focus_force()
+            logger.info("[DAEMON] Conduit GUI revealed by launcher.")
+        except Exception as error:
+            logger.debug("Could not reveal Conduit window: %s", error_name(error))
+
+    def _start_show_window_listener(self):
+        if not getattr(sys, "frozen", False):
+            return
+        try:
+            import win32event
+        except Exception:
+            return
+        show_event = create_show_window_event()
+        if show_event is None:
+            return
+        stop_event = win32event.CreateEvent(None, True, False, None)
+        self._show_window_event = show_event
+        self._show_window_stop = stop_event
+
+        def _wait():
+            handles = (stop_event, show_event)
+            while not self.__dict__.get("_close_started", False):
+                try:
+                    rc = win32event.WaitForMultipleObjects(handles, False, win32event.INFINITE)
+                except Exception:
+                    return
+                if rc == win32event.WAIT_OBJECT_0:
+                    return
+                if rc == win32event.WAIT_OBJECT_0 + 1:
+                    try:
+                        self.after(0, self.reveal_window)
+                    except Exception:
+                        return
+                else:
+                    return
+
+        thread = threading.Thread(target=_wait, name="conduit-show-listener", daemon=True)
+        self._show_window_thread = thread
+        thread.start()
+
+    def _stop_show_window_listener(self):
+        stop_event = self.__dict__.pop("_show_window_stop", None)
+        show_event = self.__dict__.pop("_show_window_event", None)
+        thread = self.__dict__.pop("_show_window_thread", None)
+        if stop_event is not None:
+            try:
+                import win32event
+
+                win32event.SetEvent(stop_event)
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
+        close_show_window_event(stop_event)
+        close_show_window_event(show_event)
 
     def _ensure_background_watcher(self):
         """Keep the installed configured-network watcher alive whenever Conduit opens.
@@ -871,6 +941,7 @@ class ConduitGUI(ctk.CTk):
     def destroy(self):
         self._cancel_prewarm_timer()
         self._cancel_after_timer("_cn_init_timer")
+        self._stop_show_window_listener()
         self._stop_idle_cn_presence()
         self._hide_layout_flash()
         super().destroy()
@@ -4317,6 +4388,7 @@ class ConduitGUI(ctk.CTk):
         self._cancel_prewarm_timer()
         self._cancel_after_timer("_cn_init_timer")
         self._cancel_cn_auto_connect()
+        self._stop_show_window_listener()
         self._stop_idle_cn_presence()
         self._hide_layout_flash()
         self._cancel_role_swap()

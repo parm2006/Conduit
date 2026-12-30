@@ -208,6 +208,33 @@ class StartupTests(unittest.TestCase):
             with patch('app.startup._find', return_value=None):
                 self.assertFalse(stop_installed_watcher_task(wait_timeout=0.05))
 
+    def test_show_window_event_roundtrip_and_missing_event(self):
+        import uuid
+        import win32event
+        from app.startup import (
+            close_show_window_event,
+            create_show_window_event,
+            signal_running_conduit_to_show,
+        )
+
+        event_name = f'Local\\ConduitShowWindowTest-{uuid.uuid4().hex}'
+        self.assertFalse(signal_running_conduit_to_show(event_name))
+        handle = create_show_window_event(event_name)
+        self.assertIsNotNone(handle)
+        try:
+            self.assertEqual(
+                win32event.WaitForSingleObject(handle, 0),
+                win32event.WAIT_TIMEOUT,
+            )
+            self.assertTrue(signal_running_conduit_to_show(event_name))
+            self.assertEqual(
+                win32event.WaitForSingleObject(handle, 0),
+                win32event.WAIT_OBJECT_0,
+            )
+        finally:
+            close_show_window_event(handle)
+        self.assertFalse(signal_running_conduit_to_show(event_name))
+
     def test_refuses_foreign_task_and_reports_scheduler_failures(self):
         _scheduler, folder, _registry = self.helper_context()
         with patch('app.startup.task_is_owned', return_value=False):

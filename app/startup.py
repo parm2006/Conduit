@@ -13,7 +13,10 @@ NETWORK_WATCHER_PREFIX = TASK_PREFIX + 'Network-'
 LEGACY_WIFI_PREFIX = TASK_PREFIX + 'WiFi-'
 CONDUIT_RUNNING_MUTEX = 'Local\\ConduitAppRunning'
 CONDUIT_WATCHER_MUTEX = 'Local\\ConduitNetworkWatcher'
+CONDUIT_SHOW_EVENT = 'Local\\ConduitShowWindow'
 _MUTEX_SYNCHRONIZE = 0x00100000
+_EVENT_MODIFY_STATE = 0x0002
+_SYNCHRONIZE = 0x00100000
 _ERROR_ACCESS_DENIED = 5
 _ERROR_ALREADY_EXISTS = 183
 
@@ -140,6 +143,70 @@ def is_watcher_running():
         return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
     except Exception:
         return False
+
+
+def create_show_window_event(name=CONDUIT_SHOW_EVENT):
+    """Create an auto-reset event that unelevated ConduitLauncher.exe can signal."""
+    if os.name != 'nt':
+        return None
+    try:
+        import pywintypes
+        import win32event
+        import win32security
+
+        sid = _current_user_sid()
+        # Allow SYSTEM/Admins full access, current user modify+sync only, and
+        # Medium integrity so the unelevated launcher can signal elevated Conduit
+        # across UIPI while blocking Low-integrity sandboxes.
+        sddl = f'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{sid})S:(ML;;NW;;;ME)'
+        descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            sddl,
+            win32security.SDDL_REVISION_1,
+        )
+        attributes = pywintypes.SECURITY_ATTRIBUTES()
+        attributes.SECURITY_DESCRIPTOR = descriptor
+        return win32event.CreateEvent(attributes, False, False, name)
+    except Exception:
+        logging.getLogger(__name__).debug('Could not create show-window wake event')
+        return None
+
+
+def signal_running_conduit_to_show(name=CONDUIT_SHOW_EVENT):
+    """Signal an already-running Conduit instance to unhide and focus."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenEventW(_EVENT_MODIFY_STATE, False, name)
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def close_show_window_event(handle):
+    if not handle or os.name != 'nt':
+        return
+    try:
+        if hasattr(handle, 'Close'):
+            handle.Close()
+        else:
+            release_running_marker(handle)
+    except Exception:
+        pass
 
 
 def _current_user_sid():

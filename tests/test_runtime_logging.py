@@ -153,6 +153,18 @@ class RuntimeLoggingTests(unittest.TestCase):
         self.assertTrue(any("Unhandled UI callback exception" in entry for entry in logs.output))
         self.assertTrue(any("boom callback" in entry for entry in logs.output))
 
+    def test_frozen_launch_exits_after_revealing_existing_instance(self):
+        with (
+            patch("run.configure_runtime_logging"),
+            patch.object(run.sys, "frozen", True, create=True),
+            patch("app.startup.signal_running_conduit_to_show", return_value=True) as signal_mock,
+            patch("app.gui.run_gui") as run_gui_mock,
+        ):
+            code = run.main([])
+        self.assertEqual(code, 0)
+        signal_mock.assert_called_once_with()
+        run_gui_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

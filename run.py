@@ -80,6 +80,17 @@ def main(argv=None, *, helper_runner=None, gui_runner=None):
             return 3
 
     configure_runtime_logging()
+    if gui_runner is None and getattr(sys, "frozen", False):
+        try:
+            from app.startup import signal_running_conduit_to_show
+
+            if signal_running_conduit_to_show():
+                logging.getLogger(__name__).info(
+                    "Existing Conduit instance revealed; exiting duplicate launch."
+                )
+                return 0
+        except Exception:
+            logging.getLogger(__name__).debug("Could not signal running Conduit instance")
     if gui_runner is None:
         from app.gui import run_gui
 
