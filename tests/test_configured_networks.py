@@ -34,7 +34,14 @@ from app.configured_networks import (
     verify_topology_sync,
 )
 from app.display_topology import Display, DraftTopology, MachineDisplayGroup, NativeRect, PlacedMachine
-from app.network_watcher import ConfiguredNetworkPresenceEngine, run_network_watcher
+from app.network_watcher import (
+    ConfiguredNetworkPresenceEngine,
+    discover_configured_network_server,
+)
+from app.server import ConduitServer
+from app.machine_network import LanDiscoveryResponder
+from app.self_test import _NoopClipboard, _NoopHotkeyMonitor, _NoopInputHandler
+from app.network_watcher import run_network_watcher
 
 
 class _MemoryProtector:
@@ -629,6 +636,247 @@ class ConfiguredNetworkCryptoAndPresenceTests(unittest.TestCase):
                     include_disabled=True,
                 )
             )
+
+    def test_manual_disconnect_persists_per_boot_and_network_and_keeps_listener_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (srv_store, _sp, _spu), (cli_store, _cp, _cpu), network = _make_pair(tmp)
+            # Persists across store instances for identical boot_epoch & network_sig.
+            srv_store.mark_manual_disconnect(network.network_id, boot_epoch=1000.0, network_sig="sig-home", marked_at=5000.0)
+            reloaded = ConfiguredNetworkStore(srv_store.root, protector=_MemoryProtector())
+            self.assertTrue(reloaded.is_manually_disconnected(network.network_id, boot_epoch=1005.0, network_sig="sig-home"))
+            # Wi-Fi / adapter signature change automatically clears it.
+            self.assertFalse(reloaded.is_manually_disconnected(network.network_id, boot_epoch=1005.0, network_sig="sig-work"))
+            self.assertFalse(reloaded.manual_disconnect_path.exists())
+            # Reboot (boot_epoch change > 60s) automatically clears it.
+            reloaded.mark_manual_disconnect(network.network_id, boot_epoch=1000.0, network_sig="sig-home", marked_at=5000.0)
+            self.assertFalse(reloaded.is_manually_disconnected(network.network_id, boot_epoch=2000.0, network_sig="sig-home"))
+            # min_age_seconds keeps fresh marks intact during immediate interface churn, clears older ones.
+            reloaded.mark_manual_disconnect(network.network_id, boot_epoch=1000.0, network_sig="sig-home", marked_at=5000.0)
+            self.assertFalse(reloaded.clear_manual_disconnect(min_age_seconds=1.5, now=5000.5))
+            self.assertTrue(reloaded.clear_manual_disconnect(min_age_seconds=1.5, now=5002.0))
+
+            # Presence engine still binds UDP listener when all networks are manually disconnected,
+            # stays silent while paused, and resumes immediately after clear_manual_disconnect().
+            srv_port = _free_udp_port()
+            cli_port = _free_udp_port()
+            srv_verified = threading.Event()
+            cli_verified = threading.Event()
+            with patch("app.configured_networks.system_boot_epoch", return_value=1000.0), \
+                    patch("app.configured_networks.local_network_signature", return_value="sig-home"):
+                cli_store.mark_manual_disconnect(network.network_id)
+                cli_engine = ConfiguredNetworkPresenceEngine(
+                    store=cli_store,
+                    local_machine_id="windows:cli",
+                    on_peer_verified=lambda *_a, **_kw: cli_verified.set(),
+                    bind_host="127.0.0.1",
+                    bind_port_override=cli_port,
+                    peer_port_override=srv_port,
+                    target_host="127.0.0.1",
+                    allow_loopback=True,
+                    enable_system_monitors=False,
+                    burst_offsets=(0.0,),
+                )
+                srv_engine = ConfiguredNetworkPresenceEngine(
+                    store=srv_store,
+                    local_machine_id="windows:srv",
+                    on_peer_verified=lambda *_a, **_kw: srv_verified.set(),
+                    bind_host="127.0.0.1",
+                    bind_port_override=srv_port,
+                    peer_port_override=cli_port,
+                    target_host="127.0.0.1",
+                    allow_loopback=True,
+                    enable_system_monitors=False,
+                    burst_offsets=(0.0,),
+                )
+                try:
+                    self.assertTrue(cli_engine.start(send_initial_burst=True, reason="paused_start"))
+                    self.assertTrue(srv_engine.start(send_initial_burst=True, reason="srv_ping"))
+                    time.sleep(0.2)
+                    self.assertFalse(cli_verified.is_set())
+                    self.assertFalse(srv_verified.is_set())
+
+                    cli_store.clear_manual_disconnect(network.network_id)
+                    cli_engine.trigger_announce_burst(reason="wifi_joined")
+                    self.assertTrue(cli_verified.wait(timeout=2.0))
+                    self.assertTrue(srv_verified.wait(timeout=2.0))
+                finally:
+                    cli_engine.stop()
+                    srv_engine.stop()
+
+    def test_server_external_announce_wakes_multiple_clients_and_discover_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_store = ConfiguredNetworkStore(root / "srv", protector=_MemoryProtector())
+            c1_store = ConfiguredNetworkStore(root / "c1", protector=_MemoryProtector())
+            c2_store = ConfiguredNetworkStore(root / "c2", protector=_MemoryProtector())
+            _sp, srv_pub = srv_store.load_or_create_signing_key()
+            _c1p, c1_pub = c1_store.load_or_create_signing_key()
+            _c2p, c2_pub = c2_store.load_or_create_signing_key()
+            network = ConfiguredNetwork(
+                network_id=generate_network_id(),
+                name="Three PCs",
+                network_key=generate_network_key(),
+                port=28903,
+                members=(
+                    ConfiguredMember("windows:srv", "Desk", "server", srv_pub, "a1" * 32),
+                    ConfiguredMember("windows:c1", "Lap1", "client", c1_pub, "b2" * 32),
+                    ConfiguredMember("windows:c2", "Lap2", "client", c2_pub, "c3" * 32),
+                ),
+            )
+            srv_store.upsert_network(network)
+            c1_store.upsert_network(network)
+            c2_store.upsert_network(network)
+
+            srv_udp_port = _free_udp_port()
+            c1_udp_port = _free_udp_port()
+            c2_udp_port = _free_udp_port()
+            c1_verified = threading.Event()
+            c2_verified = threading.Event()
+            c1_engine = ConfiguredNetworkPresenceEngine(
+                store=c1_store,
+                local_machine_id="windows:c1",
+                on_peer_verified=lambda *_a, **_kw: c1_verified.set(),
+                bind_host="127.0.0.1",
+                bind_port_override=c1_udp_port,
+                peer_port_override=srv_udp_port,
+                target_host="127.0.0.1",
+                allow_loopback=True,
+                enable_system_monitors=False,
+                burst_offsets=(0.0,),
+            )
+            c2_engine = ConfiguredNetworkPresenceEngine(
+                store=c2_store,
+                local_machine_id="windows:c2",
+                on_peer_verified=lambda *_a, **_kw: c2_verified.set(),
+                bind_host="127.0.0.1",
+                bind_port_override=c2_udp_port,
+                peer_port_override=srv_udp_port,
+                target_host="127.0.0.1",
+                allow_loopback=True,
+                enable_system_monitors=False,
+                burst_offsets=(0.0,),
+            )
+            srv_engine = ConfiguredNetworkPresenceEngine(
+                store=srv_store,
+                local_machine_id="windows:srv",
+                target_host="127.0.0.1",
+                allow_loopback=True,
+                enable_system_monitors=False,
+                burst_offsets=(0.0,),
+            )
+            responder = LanDiscoveryResponder(
+                srv_udp_port,
+                server_port=28903,
+                get_machine_id=lambda: "windows:srv",
+                extra_packet_handler=srv_engine.build_server_packet_handler(
+                    28903, active_network_id=network.network_id
+                ),
+                allow_legacy_discovery=False,
+                host="127.0.0.1",
+            )
+            stop_ev = threading.Event()
+            try:
+                self.assertTrue(c1_engine.start(send_initial_burst=False, reason="idle"))
+                self.assertTrue(c2_engine.start(send_initial_burst=False, reason="idle"))
+                self.assertTrue(responder.start())
+
+                def _fan_out(payload, _addr):
+                    responder.send_datagram(payload, ("127.0.0.1", c1_udp_port))
+                    responder.send_datagram(payload, ("127.0.0.1", c2_udp_port))
+
+                self.assertTrue(
+                    srv_engine.trigger_external_announce_burst(
+                        [network], _fan_out, reason="server_start", stop_event=stop_ev
+                    )
+                )
+                self.assertTrue(c1_verified.wait(timeout=2.0))
+                self.assertTrue(c2_verified.wait(timeout=2.0))
+
+                # Client discovery finds Configured-Network-only Server (allow_legacy_discovery=False)
+                ip, ready = discover_configured_network_server(
+                    c1_store,
+                    network,
+                    "windows:c1",
+                    timeout=2.0,
+                    bind_host="127.0.0.1",
+                    target_host="127.0.0.1",
+                    peer_port_override=srv_udp_port,
+                    allow_loopback=True,
+                )
+                self.assertEqual(ip, "127.0.0.1")
+                self.assertTrue(ready)
+            finally:
+                stop_ev.set()
+                srv_engine.stop()
+                responder.stop()
+                c1_engine.stop()
+                c2_engine.stop()
+
+    def test_conduit_server_start_broadcasts_configured_network_announce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Find a free consecutive 4-port block so ConduitServer binds cleanly.
+            base_port = None
+            for candidate in range(36000, 38000):
+                sockets = []
+                try:
+                    for offset in (0, 1, 2):
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.bind(("0.0.0.0", candidate + offset))
+                        sockets.append(s)
+                    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    u.bind(("0.0.0.0", candidate + 3))
+                    sockets.append(u)
+                    base_port = candidate
+                    break
+                except OSError:
+                    continue
+                finally:
+                    for s in sockets:
+                        s.close()
+            self.assertIsNotNone(base_port)
+
+            (srv_store, _sp, _spu), (cli_store, _cp, _cpu), network = _make_pair(tmp, port=base_port)
+            cli_udp_port = _free_udp_port()
+            cli_verified = threading.Event()
+            cli_engine = ConfiguredNetworkPresenceEngine(
+                store=cli_store,
+                local_machine_id="windows:cli",
+                on_peer_verified=lambda *_a, **_kw: cli_verified.set(),
+                bind_host="127.0.0.1",
+                bind_port_override=cli_udp_port,
+                peer_port_override=base_port + 3,
+                target_host="127.0.0.1",
+                allow_loopback=True,
+                enable_system_monitors=False,
+                burst_offsets=(0.0,),
+            )
+            server = None
+            with patch("app.server.windows_machine_id", return_value="windows:srv"):
+                server = ConduitServer(
+                    password=None,
+                    port=base_port,
+                    allow_password_auth=False,
+                    configured_network_store=srv_store,
+                    configured_network_id=network.network_id,
+                )
+            server._enable_cn_system_monitors = False
+            server.clipboard = _NoopClipboard()
+            server.input_handler = _NoopInputHandler()
+            server.global_hotkey_monitor = _NoopHotkeyMonitor()
+            # Route Server's broadcast onto loopback Client listener for deterministic test.
+            cn_engine = server._get_cn_presence_engine()
+            cn_engine.target_host = "127.0.0.1"
+            cn_engine.peer_port_override = cli_udp_port
+            cn_engine.allow_loopback = True
+            cn_engine.burst_offsets = (0.0,)
+            try:
+                self.assertTrue(cli_engine.start(send_initial_burst=False, reason="idle"))
+                self.assertTrue(server.start())
+                self.assertTrue(cli_verified.wait(timeout=2.0))
+            finally:
+                if server is not None:
+                    server.stop()
+                cli_engine.stop()
 
 
 if __name__ == "__main__":

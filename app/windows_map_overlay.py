@@ -91,7 +91,7 @@ class WindowsMapOverlay:
 
 
 class LayoutFlashOverlay:
-    """Lazy, click-through top-of-screen layout flash that auto-hides permanently."""
+    """Lazy, click-through top-left layout flash that auto-hides permanently."""
 
     def __init__(self, root, *, overlay_factory=None):
         self.root = root

@@ -200,6 +200,8 @@ class ConduitServer:
             auth_guard=self.auth_guard,
         )
         self._cn_presence_engine = None
+        self._cn_announce_stop = threading.Event()
+        self._enable_cn_system_monitors = True
         self.lan_discovery = (
             LanDiscoveryResponder(
                 port + 3,
@@ -451,6 +453,16 @@ class ConduitServer:
                 logger.warning("Browser move observer unavailable (%s)", type(error).__name__)
             self.global_hotkey_monitor.start()
             self._running = True
+            self._cn_announce_stop.clear()
+            self.announce_configured_networks(reason="server_start")
+            if (
+                self._enable_cn_system_monitors
+                and os.name == "nt"
+                and self._matching_server_configured_networks(include_connected=True)
+            ):
+                self._get_cn_presence_engine().start_system_monitors_only(
+                    on_event=lambda ev: self.announce_configured_networks(reason=f"server_{ev}")
+                )
             return True
         self.stop()
         return False
@@ -470,6 +482,15 @@ class ConduitServer:
 
     def stop(self):
         self._running = False
+        announce_stop = self.__dict__.get("_cn_announce_stop")
+        if announce_stop is not None:
+            announce_stop.set()
+        cn_engine = self.__dict__.get("_cn_presence_engine")
+        if cn_engine is not None:
+            try:
+                cn_engine.stop()
+            except Exception:
+                pass
         discovery = getattr(self, "lan_discovery", None)
         if discovery is not None:
             discovery.stop()
@@ -2769,7 +2790,7 @@ class ConduitServer:
             return None
         return network, member
 
-    def _handle_cn_discovery_packet(self, data, sender_addr, reply_send):
+    def _get_cn_presence_engine(self):
         engine = self.__dict__.get("_cn_presence_engine")
         if engine is None:
             from app.network_watcher import ConfiguredNetworkPresenceEngine
@@ -2780,6 +2801,64 @@ class ConduitServer:
                 enable_system_monitors=False,
             )
             self._cn_presence_engine = engine
+        return engine
+
+    def _matching_server_configured_networks(self, *, include_connected=False):
+        pinned_id = self.__dict__.get("configured_network_id")
+        port = self.control_network.port
+        if pinned_id is not None:
+            store = self._get_cn_store()
+            net = store.find_network(pinned_id)
+            candidates = (
+                [net]
+                if net is not None
+                and net.port == port
+                and net.local_role(self.server_machine_id) == "server"
+                else []
+            )
+        else:
+            if self.__dict__.get("configured_network_store") is None:
+                from app.configured_networks import DEFAULT_CONFIGURED_NETWORKS_ROOT
+
+                if not (DEFAULT_CONFIGURED_NETWORKS_ROOT / "networks.dpapi").exists():
+                    return []
+            store = self._get_cn_store()
+            candidates = [
+                net
+                for net in store.load_networks()
+                if net.auto_connect
+                and net.port == port
+                and net.local_role(self.server_machine_id) == "server"
+                and not store.is_manually_disconnected(net.network_id)
+            ]
+        if include_connected or not candidates:
+            return candidates
+        ready_ids = {session.peer_identity for session in self.session_registry.ready_sessions()}
+        return [
+            net
+            for net in candidates
+            if not {member.machine_id for member in net.client_members()}.issubset(ready_ids)
+        ]
+
+    def announce_configured_networks(self, *, reason="server_start", include_connected=False):
+        if not getattr(self, "_running", False):
+            return False
+        discovery = getattr(self, "lan_discovery", None)
+        if discovery is None or not hasattr(discovery, "send_datagram"):
+            return False
+        networks = self._matching_server_configured_networks(include_connected=include_connected)
+        if not networks:
+            return False
+        stop_event = self.__dict__.get("_cn_announce_stop")
+        return self._get_cn_presence_engine().trigger_external_announce_burst(
+            networks,
+            discovery.send_datagram,
+            reason=reason,
+            stop_event=stop_event,
+        )
+
+    def _handle_cn_discovery_packet(self, data, sender_addr, reply_send):
+        engine = self._get_cn_presence_engine()
         handler = engine.build_server_packet_handler(
             self.control_network.port,
             active_network_id=self.__dict__.get("configured_network_id"),

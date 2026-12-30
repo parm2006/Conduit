@@ -87,11 +87,10 @@ def render_map(cells, active, side):
 
 
 def layout_flash_position(primary, image_size):
-    """Position the layout flash centered near the top of the primary display."""
-    left, top, right, _bottom = primary
-    x = int(left + max(0, ((right - left) - image_size[0]) // 2))
-    y = int(top + 18)
-    return x, y
+    """Position the layout flash in the top-left corner of the primary display, matching Remote Mode."""
+    del image_size
+    left, top, _right, _bottom = primary
+    return int(left + 12), int(top + 12)
 
 
 def render_layout_flash(cells, active, side, caption=LAYOUT_FLASH_CAPTION):

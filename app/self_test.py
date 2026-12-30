@@ -368,7 +368,7 @@ def _verify_configured_network_udp(tmp_path: Path) -> None:
         generate_network_id,
         generate_network_key,
     )
-    from app.network_watcher import ConfiguredNetworkPresenceEngine
+    from app.network_watcher import ConfiguredNetworkPresenceEngine, discover_configured_network_server
 
     srv_store = ConfiguredNetworkStore(tmp_path / "cn_srv")
     cli_store = ConfiguredNetworkStore(tmp_path / "cn_cli")
@@ -425,6 +425,43 @@ def _verify_configured_network_udp(tmp_path: Path) -> None:
                 "Configured-network UDP mutual verification timed out "
                 f"(srv={srv_verified.is_set()}, cli={cli_verified.is_set()})"
             )
+        cli_engine.stop()
+        srv_engine.stop()
+        # Use a fresh listening watcher (real watchers stop and yield immediately
+        # after verifying a peer, so they never sit in post-verify cooldown).
+        srv_verified2 = threading.Event()
+        srv_port2 = _free_udp_port()
+        srv_engine = ConfiguredNetworkPresenceEngine(
+            store=srv_store,
+            local_machine_id="windows:srv",
+            on_peer_verified=lambda _n, _m, _ip, **_kw: srv_verified2.set(),
+            bind_host="127.0.0.1",
+            bind_port_override=srv_port2,
+            peer_port_override=cli_port,
+            target_host="127.0.0.1",
+            allow_loopback=True,
+            enable_system_monitors=False,
+            burst_offsets=(0.0,),
+        )
+        if not srv_engine.start(send_initial_burst=False, reason="self_test_discover"):
+            raise RuntimeError("ConfiguredNetworkPresenceEngine server watcher failed to restart")
+        discovered_ip, peer_ready = discover_configured_network_server(
+            cli_store,
+            network,
+            "windows:cli",
+            timeout=2.0,
+            bind_host="127.0.0.1",
+            target_host="127.0.0.1",
+            peer_port_override=srv_port2,
+            allow_loopback=True,
+        )
+        if discovered_ip != "127.0.0.1" or peer_ready is not False:
+            raise RuntimeError(
+                f"discover_configured_network_server returned unexpected result "
+                f"(ip={discovered_ip!r}, ready={peer_ready!r})"
+            )
+        if not srv_verified2.wait(timeout=2.0):
+            raise RuntimeError("discover_configured_network_server did not wake server watcher")
     finally:
         cli_engine.stop()
         srv_engine.stop()

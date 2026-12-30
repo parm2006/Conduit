@@ -410,6 +410,17 @@ class LanDiscoveryResponder:
             self._paused = False
             return self._bind_locked()
 
+    def send_datagram(self, payload, addr):
+        with self._lock:
+            sock = self._sock
+            if sock is None or not self._enabled or self._paused:
+                return False
+        try:
+            sock.sendto(payload, addr)
+            return True
+        except OSError:
+            return False
+
     def _detach_locked(self):
         sock = self._sock
         thread = self._thread
@@ -435,6 +446,7 @@ class LanDiscoveryResponder:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.bind((self.host, self.port))
             sock.settimeout(0.5)
         except OSError as error:

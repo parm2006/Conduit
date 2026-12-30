@@ -247,10 +247,17 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             gui._cn_active_network_id = net.network_id
             gui._start_idle_cn_presence = Mock()
             gui.stop_server()
+            self.assertTrue(store.is_manually_disconnected(net.network_id))
             gui._start_idle_cn_presence.assert_called_once_with(
                 send_initial_burst=False,
                 reason="manual_stop",
             )
+
+            # Starting server manually clears manual disconnect marker.
+            gui._stop_idle_cn_presence = Mock()
+            gui._start_server_after_firewall = Mock()
+            gui._start_configured_network_server(net)
+            self.assertFalse(store.is_manually_disconnected(net.network_id))
 
             gui._start_idle_cn_presence.reset_mock()
             gui._cn_active_network_id = net.network_id
@@ -259,9 +266,159 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             gui._selected_saved_server_mac_hint = lambda: ""
             gui._update_swap_buttons = lambda: None
             gui.disconnect_client()
+            self.assertTrue(store.is_manually_disconnected(net.network_id))
             gui._start_idle_cn_presence.assert_called_once_with(
                 send_initial_burst=False,
                 reason="manual_disconnect",
+            )
+
+            # Starting client manually clears manual disconnect marker.
+            gui._attempt_cn_auto_connect = Mock()
+            gui._start_configured_network_client(net, peer_ip=None)
+            self.assertFalse(store.is_manually_disconnected(net.network_id))
+
+            # Peer-initiated disconnect (Server stopping) must NOT mark manual disconnect
+            # AND must restart passive presence listening on the Client GUI.
+            gui._start_idle_cn_presence.reset_mock()
+            fake_client = SimpleNamespace(control_connected=False, disconnect=Mock(), configured_network=net)
+            gui.client = fake_client
+            gui._cn_active_network_id = net.network_id
+            gui.disconnect_client(target_client=fake_client)
+            self.assertFalse(store.is_manually_disconnected(net.network_id))
+            gui._start_idle_cn_presence.assert_called_once_with(
+                send_initial_burst=False,
+                reason="peer_disconnected",
+            )
+
+    def test_cn_auto_reconnect_uses_cn_discovery_and_transitions_to_passive_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfiguredNetworkStore(tmp, protector=_MemoryProtector())
+            net = _make_network(store, local_id="windows:cli", role="client")
+            gui = self._bare_gui(store)
+            gui._client_auto_reconnect_timer = None
+            gui._client_auto_reconnecting = True
+            gui._client_auto_reconnect_attempt = 0
+            gui._client_auto_reconnect_target = {
+                "configured_network_id": net.network_id,
+                "name": "Pair Name",
+                "port": net.port,
+            }
+            captured = []
+            gui._start_client_connection = lambda **kw: captured.append(kw)
+            gui._attempt_client_auto_reconnect()
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["configured_network"], net)
+            self.assertIsNotNone(captured[0]["saved_record"])
+            self.assertEqual(captured[0]["saved_record"]["machine_id"], "windows:srv")
+            self.assertTrue(captured[0]["auto_reconnect"])
+
+            # Verify _start_client_connection runs discover_configured_network_server when direct_ip is None.
+            gui2 = self._bare_gui(store)
+            gui2._set_client_resolved_ip_hint = Mock()
+            gui2._on_transfer_status = Mock()
+            gui2._approve_fingerprint = Mock()
+            gui2._on_emergency_exit_global = Mock()
+            gui2._on_client_disconnected_event = Mock()
+            gui2._on_remote_daemon_mode = Mock()
+            gui2._on_disconnect_notice = Mock()
+            gui2._on_remote_reload_connection = Mock()
+            gui2._on_remote_app_shutdown = Mock()
+            gui2._on_topology_identify = Mock()
+            gui2._on_candidate_pending_toast = Mock()
+            gui2._hide_topology_toast = Mock()
+            gui2._on_client_topology_applied = Mock()
+            gui2._update_swap_buttons = Mock()
+            gui2.winfo_screenwidth = lambda: 1920
+            gui2.winfo_screenheight = lambda: 1080
+            gui2._client_auto_reconnect_attempt = 0
+            connect_calls = []
+
+            class _FakeClient:
+                def __init__(self, **_kw):
+                    self.control_network = SimpleNamespace(register_callback=lambda *_a: None, last_error=None)
+
+                def set_screen_size(self, _w, _h):
+                    return None
+
+                def connect(self, ip, port, cb):
+                    connect_calls.append((ip, port))
+                    cb(True, None)
+
+                def disconnect(self):
+                    return None
+
+            discover_mock = Mock(return_value=("192.168.1.77", True))
+            legacy_resolve_mock = Mock(return_value=(None, None))
+            done_threads = []
+
+            class _SyncThread:
+                def __init__(self, target, **_kw):
+                    self._target = target
+
+                def start(self):
+                    self._target()
+                    done_threads.append(True)
+
+            with patch("app.gui._resolve", side_effect=lambda name: {
+                "ConduitClient": _FakeClient,
+                "discover_configured_network_server": discover_mock,
+                "resolve_saved_machine_ip": legacy_resolve_mock,
+            }[name]), patch("app.gui.windows_machine_id", return_value="windows:cli"), \
+                    patch("app.gui.threading.Thread", _SyncThread):
+                gui2._handle_connect_result = Mock()
+                gui2._start_client_connection(
+                    target_text="MyPC",
+                    port=net.port,
+                    password="",
+                    saved_record=captured[0]["saved_record"],
+                    configured_network=net,
+                    auto_reconnect=True,
+                )
+            self.assertEqual(done_threads, [True])
+            discover_mock.assert_called_once_with(store, net, "windows:cli")
+            legacy_resolve_mock.assert_not_called()
+            self.assertEqual(connect_calls, [("192.168.1.77", net.port)])
+
+            # After 6 failed active attempts on a CN target, switch to passive listening.
+            gui._start_idle_cn_presence = Mock()
+            gui._update_swap_buttons = Mock()
+            gui._client_auto_reconnecting = True
+            gui._client_auto_reconnect_attempt = 6
+            gui._client_auto_reconnect_target = {
+                "configured_network_id": net.network_id,
+                "name": "MyPC",
+                "port": net.port,
+            }
+            gui._cn_active_network_id = net.network_id
+            gui._cn_auto_connecting = True
+            failing_client = SimpleNamespace(
+                control_network=SimpleNamespace(last_error=TimeoutError("dropped")),
+                disconnect=Mock(),
+            )
+            gui.client = failing_client
+            gui._handle_connect_result(failing_client, False, "timed out", "MyPC", net.port)
+            self.assertFalse(gui._client_auto_reconnecting)
+            self.assertIsNone(gui._cn_active_network_id)
+            self.assertFalse(gui._cn_auto_connecting)
+            gui._start_idle_cn_presence.assert_called_once_with(
+                send_initial_burst=False,
+                reason="reconnect_listen",
+            )
+
+            # _cn_auto_connect_target expiry also restarts passive listening.
+            gui._start_idle_cn_presence.reset_mock()
+            gui._cn_auto_connect_target = {
+                "network": net,
+                "peer_ip": None,
+                "attempt": 5,
+                "deadline": 0.0,
+            }
+            gui.client = failing_client
+            gui._handle_connect_result(failing_client, False, "unreachable", "MyPC", net.port)
+            self.assertIsNone(gui._cn_auto_connect_target)
+            gui._start_idle_cn_presence.assert_called_once_with(
+                send_initial_burst=False,
+                reason="cn_connect_failed",
             )
 
     def test_auto_update_syncs_topology_enrolls_new_client_and_handles_swap_and_delete(self):
@@ -341,7 +498,8 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
         self.assertEqual(img.mode, "RGBA")
         self.assertGreater(img.height, 160)
         pos = layout_flash_position((0, 0, 1920, 1040), img.size)
-        self.assertEqual(pos, ((1920 - img.width) // 2, 18))
+        self.assertEqual(pos, (12, 12))
+        self.assertEqual(layout_flash_position((1920, 0, 3840, 1080), img.size), (1932, 12))
 
         # Overlay lifecycle & timer cleanup
         created = []

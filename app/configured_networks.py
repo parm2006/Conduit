@@ -7,6 +7,7 @@ that automatically recognize and connect to each other across any local network.
 from __future__ import annotations
 
 import base64
+import ctypes
 from dataclasses import dataclass, replace
 import hashlib
 import hmac
@@ -37,7 +38,7 @@ from app.display_topology import (
     ValidatedTopology,
 )
 from app.dpapi import WindowsDataProtector
-from app.machine_network import is_lan_ipv4, normalize_mac
+from app.machine_network import _local_ipv4_adapters, is_lan_ipv4, normalize_mac
 from app.safe_errors import error_name
 from app.wire_stealth import open_udp_packet, seal_udp_packet
 
@@ -53,7 +54,9 @@ MAX_MEMBERS_PER_NETWORK = 3
 MAX_PACKET_BYTES = 512
 TRIGGER_MAX_AGE_SECONDS = 30.0
 COOLDOWN_AFTER_MANUAL_STOP_SECONDS = 15.0
+MANUAL_DISCONNECT_BOOT_TOLERANCE_SECONDS = 60.0
 MAX_STORE_FILE_BYTES = 256 * 1024
+MAX_MANUAL_DISCONNECT_FILE_BYTES = 16 * 1024
 
 _HEX_32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -119,6 +122,37 @@ def _atomic_write(path: Path, data: bytes):
 
 def _canonical_json(payload) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def system_boot_epoch() -> float:
+    """Return approximate Unix epoch of the current OS boot (0.0 if unavailable)."""
+    if os.name != "nt":
+        return 0.0
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_tick = kernel32.GetTickCount64
+        get_tick.argtypes = []
+        get_tick.restype = ctypes.c_ulonglong
+        uptime_seconds = get_tick() / 1000.0
+        return max(0.0, time.time() - uptime_seconds)
+    except (AttributeError, OSError):
+        return 0.0
+
+
+def local_network_signature() -> str:
+    """Return a privacy-safe hash representing the active local IPv4 adapter set."""
+    entries = sorted(
+        (
+            str(adapter.get("ip") or ""),
+            str(adapter.get("broadcast") or ""),
+            str(adapter.get("mac") or ""),
+        )
+        for adapter in _local_ipv4_adapters()
+        if adapter.get("ip")
+    )
+    if not entries:
+        return "offline"
+    return hashlib.sha256(_canonical_json(entries)).hexdigest()[:32]
 
 
 def _encode_packet(payload: dict) -> bytes:
@@ -952,6 +986,7 @@ class ConfiguredNetworkStore:
         self.signing_key_path = self.root / "signing_key.dpapi"
         self.networks_path = self.root / "networks.dpapi"
         self.trigger_path = self.root / "autostart_trigger.dpapi"
+        self.manual_disconnect_path = self.root / "manual_disconnect.json"
         self._lock = threading.RLock()
 
     def load_or_create_signing_key(self) -> tuple[Ed25519PrivateKey, str]:
@@ -1047,6 +1082,8 @@ class ConfiguredNetworkStore:
             if len(kept) == len(existing):
                 return False
             self.save_networks(kept)
+            if _HEX_32_RE.fullmatch(target):
+                self.clear_manual_disconnect(target)
             return True
 
     def set_auto_connect(self, network_id: str, enabled: bool) -> bool:
@@ -1063,6 +1100,8 @@ class ConfiguredNetworkStore:
                     updated.append(item)
             if changed:
                 self.save_networks(updated)
+                if enabled and _HEX_32_RE.fullmatch(target):
+                    self.clear_manual_disconnect(target)
             return changed
 
     def rename_network(self, network_id: str, new_name: str) -> bool:
@@ -1305,3 +1344,131 @@ class ConfiguredNetworkStore:
             except Exception as error:
                 logger.debug("Ignoring invalid autostart trigger (%s)", error_name(error))
                 return None
+
+    def _load_manual_disconnect_map_locked(self) -> dict:
+        if not self.manual_disconnect_path.exists():
+            return {}
+        try:
+            blob = self.manual_disconnect_path.read_bytes()
+            if len(blob) > MAX_MANUAL_DISCONNECT_FILE_BYTES:
+                return {}
+            raw = json.loads(blob.decode("utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            cleaned = {}
+            for key, value in raw.items():
+                if not isinstance(key, str) or not _HEX_32_RE.fullmatch(key.strip()):
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                boot_epoch = value.get("boot_epoch")
+                network_sig = value.get("network_sig")
+                marked_at = value.get("marked_at")
+                if (
+                    isinstance(boot_epoch, bool) or not isinstance(boot_epoch, (int, float))
+                    or not isinstance(network_sig, str) or not network_sig.strip()
+                    or isinstance(marked_at, bool) or not isinstance(marked_at, (int, float))
+                ):
+                    continue
+                cleaned[key.strip().lower()] = {
+                    "boot_epoch": float(boot_epoch),
+                    "network_sig": network_sig.strip(),
+                    "marked_at": float(marked_at),
+                }
+            return cleaned
+        except Exception as error:
+            logger.debug("Ignoring invalid manual disconnect state (%s)", error_name(error))
+            return {}
+
+    def _save_manual_disconnect_map_locked(self, data: dict) -> None:
+        if not data:
+            try:
+                self.manual_disconnect_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        _atomic_write(self.manual_disconnect_path, _canonical_json(data))
+
+    def mark_manual_disconnect(
+        self,
+        network_id: str,
+        *,
+        boot_epoch: float | None = None,
+        network_sig: str | None = None,
+        marked_at: float | None = None,
+    ) -> None:
+        target = _validate_hex(network_id, _HEX_32_RE, "network_id")
+        entry = {
+            "boot_epoch": float(system_boot_epoch() if boot_epoch is None else boot_epoch),
+            "network_sig": str(local_network_signature() if network_sig is None else network_sig).strip() or "offline",
+            "marked_at": _validate_timestamp(marked_at),
+        }
+        with self._lock:
+            data = self._load_manual_disconnect_map_locked()
+            data[target] = entry
+            self._save_manual_disconnect_map_locked(data)
+
+    def clear_manual_disconnect(
+        self,
+        network_id: str | None = None,
+        *,
+        min_age_seconds: float = 0.0,
+        now: float | None = None,
+    ) -> bool:
+        ref_now = _validate_timestamp(now)
+        min_age = max(0.0, float(min_age_seconds))
+        target = _validate_hex(network_id, _HEX_32_RE, "network_id") if network_id is not None else None
+        with self._lock:
+            data = self._load_manual_disconnect_map_locked()
+            if not data:
+                return False
+            if target is not None:
+                entry = data.get(target)
+                if entry is None:
+                    return False
+                if min_age > 0.0 and (ref_now - float(entry.get("marked_at", 0.0))) < min_age:
+                    return False
+                data.pop(target, None)
+                self._save_manual_disconnect_map_locked(data)
+                return True
+            kept = {
+                key: entry
+                for key, entry in data.items()
+                if min_age > 0.0 and (ref_now - float(entry.get("marked_at", 0.0))) < min_age
+            }
+            if len(kept) == len(data):
+                return False
+            self._save_manual_disconnect_map_locked(kept)
+            return True
+
+    def is_manually_disconnected(
+        self,
+        network_id: str,
+        *,
+        boot_epoch: float | None = None,
+        network_sig: str | None = None,
+    ) -> bool:
+        if not isinstance(network_id, str) or not _HEX_32_RE.fullmatch(network_id.strip()):
+            return False
+        target = network_id.strip().lower()
+        with self._lock:
+            data = self._load_manual_disconnect_map_locked()
+            entry = data.get(target)
+            if entry is None:
+                return False
+            saved_boot = float(entry["boot_epoch"])
+            current_boot = float(system_boot_epoch() if boot_epoch is None else boot_epoch)
+            if (
+                saved_boot > 0.0
+                and current_boot > 0.0
+                and abs(current_boot - saved_boot) > MANUAL_DISCONNECT_BOOT_TOLERANCE_SECONDS
+            ):
+                data.pop(target, None)
+                self._save_manual_disconnect_map_locked(data)
+                return False
+            current_sig = str(local_network_signature() if network_sig is None else network_sig).strip() or "offline"
+            if current_sig != entry["network_sig"]:
+                data.pop(target, None)
+                self._save_manual_disconnect_map_locked(data)
+                return False
+            return True

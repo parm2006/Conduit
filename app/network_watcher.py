@@ -1,7 +1,7 @@
 """Zero-spam UDP presence engine and headless watcher for Configured Networks.
 
 On startup, network-interface change, or wake-from-sleep, each machine sends one
-short authenticated burst (3 packets over ~1.0s) and then stops broadcasting,
+short authenticated burst (5 packets over ~7.0s) and then stops broadcasting,
 passively listening on UDP ``port + 3`` until a verified peer arrives.
 """
 
@@ -33,7 +33,8 @@ from app.safe_errors import error_name
 
 logger = logging.getLogger(__name__)
 
-BURST_OFFSETS_SECONDS = (0.0, 0.4, 1.0)
+BURST_OFFSETS_SECONDS = (0.0, 0.5, 1.5, 3.5, 7.0)
+DISCOVER_OFFSETS_SECONDS = (0.0, 0.5, 1.2)
 CHALLENGE_TTL_SECONDS = 10.0
 SEEN_NONCE_TTL_SECONDS = 30.0
 MAX_TRACKED_NONCES = 512
@@ -65,6 +66,26 @@ def _is_allowed_sender(sender_ip: str, allow_loopback: bool) -> bool:
     return bool(allow_loopback and sender_ip == "127.0.0.1")
 
 
+def _broadcast_destinations_for_host(target_host: str, target_port: int):
+    if target_host != "255.255.255.255":
+        return [(None, [(target_host, target_port)])]
+    results = []
+    seen_ifaces = set()
+    for adapter in _local_ipv4_adapters():
+        iface_ip = adapter.get("ip")
+        bcast_ip = adapter.get("broadcast")
+        if not iface_ip or iface_ip in seen_ifaces:
+            continue
+        seen_ifaces.add(iface_ip)
+        dests = [("255.255.255.255", target_port)]
+        if bcast_ip and bcast_ip != "255.255.255.255":
+            dests.insert(0, (bcast_ip, target_port))
+        results.append((iface_ip, dests))
+    if not results:
+        results.append((_default_local_lan_ip(), [("255.255.255.255", target_port)]))
+    return results
+
+
 def _prune_map(mapping: dict, now: float, ttl: float, max_entries: int):
     expired = [key for key, value in mapping.items() if now - value[0] > ttl]
     for key in expired:
@@ -84,6 +105,7 @@ class ConfiguredNetworkPresenceEngine:
         *,
         local_machine_id: str | None = None,
         on_peer_verified=None,
+        on_system_event=None,
         bind_host: str = "0.0.0.0",
         bind_port_override: int | None = None,
         peer_port_override: int | None = None,
@@ -97,6 +119,7 @@ class ConfiguredNetworkPresenceEngine:
         self.store = store or ConfiguredNetworkStore()
         self.local_machine_id = local_machine_id or windows_machine_id()
         self.on_peer_verified = on_peer_verified
+        self._on_system_event = on_system_event
         self.bind_host = bind_host
         self.bind_port_override = bind_port_override
         self.peer_port_override = peer_port_override
@@ -109,6 +132,7 @@ class ConfiguredNetworkPresenceEngine:
 
         self._lock = threading.RLock()
         self._running = False
+        self._monitors_running = False
         self._stop_event = threading.Event()
         self._sockets: dict[int, socket.socket] = {}
         self._listen_thread: threading.Thread | None = None
@@ -122,6 +146,8 @@ class ConfiguredNetworkPresenceEngine:
         self._seen_announce_nonces: dict[tuple[str, str], tuple[float]] = {}
         self._outgoing_announces: dict[str, tuple[float, object]] = {}
         self._pending_challenges: dict[str, tuple[float, object, object]] = {}
+        self._server_confirmed_peers: dict[tuple[str, str], tuple[float]] = {}
+        self._server_confirmed_by_network: dict[str, set[str]] = {}
         self._cooldown_until: dict[str, float] = {}
         self._last_addr_burst = 0.0
 
@@ -130,7 +156,14 @@ class ConfiguredNetworkPresenceEngine:
         with self._lock:
             return self._running
 
-    def _enabled_networks(self, *, network_ids=None, port=None, include_disabled=False):
+    def _enabled_networks(
+        self,
+        *,
+        network_ids=None,
+        port=None,
+        include_disabled=False,
+        respect_manual_disconnect=True,
+    ):
         networks = []
         allowed_ids = set(network_ids) if network_ids is not None else None
         for net in self.store.load_networks():
@@ -141,6 +174,8 @@ class ConfiguredNetworkPresenceEngine:
             if allowed_ids is not None and net.network_id not in allowed_ids:
                 continue
             if port is not None and net.port != port:
+                continue
+            if respect_manual_disconnect and not include_disabled and self.store.is_manually_disconnected(net.network_id):
                 continue
             networks.append(net)
         return networks
@@ -166,7 +201,9 @@ class ConfiguredNetworkPresenceEngine:
             )
 
     def start(self, *, send_initial_burst: bool = True, reason: str = "startup") -> bool:
-        networks = self._enabled_networks()
+        # Bind ports even when networks are manually disconnected so NotifyAddrChange
+        # and sleep-wake monitors stay active to automatically re-arm on the next join.
+        networks = self._enabled_networks(respect_manual_disconnect=False)
         with self._lock:
             if self._running:
                 return True
@@ -194,15 +231,66 @@ class ConfiguredNetworkPresenceEngine:
             self._listen_thread.start()
             if self.enable_system_monitors and os.name == "nt":
                 self._start_system_monitors_locked()
+        logger.info(
+            "Configured-network presence listening on UDP ports=%s (reason=%s, burst=%s)",
+            ports,
+            reason,
+            bool(send_initial_burst),
+        )
         if send_initial_burst:
             self.trigger_announce_burst(reason=reason)
         return True
 
+    def start_system_monitors_only(self, on_event) -> bool:
+        """Start NotifyAddrChange and sleep monitors without binding any UDP socket."""
+        with self._lock:
+            self._on_system_event = on_event
+            if os.name != "nt":
+                return False
+            if self._monitors_running:
+                return True
+            if not self._running:
+                self._stop_event.clear()
+            self._start_system_monitors_locked()
+            return True
+
+    def stop_system_monitors(self):
+        with self._lock:
+            self._monitors_running = False
+            if not self._running:
+                self._stop_event.set()
+            sleep_thread = self._sleep_thread
+            self._sleep_thread = None
+            addr_thread = self._addr_thread
+            self._addr_thread = None
+            addr_stop_handle = self._addr_stop_handle
+            self._addr_stop_handle = None
+        if addr_stop_handle is not None and os.name == "nt":
+            try:
+                ctypes.WinDLL("kernel32", use_last_error=True).SetEvent(addr_stop_handle)
+            except Exception:
+                pass
+        current = threading.current_thread()
+        for thread in (sleep_thread, addr_thread):
+            if thread is not None and thread is not current:
+                thread.join(timeout=1.0)
+        if addr_stop_handle is not None and os.name == "nt":
+            try:
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(addr_stop_handle)
+            except Exception:
+                pass
+
     def stop(self):
         with self._lock:
-            if not self._running and not self._sockets:
+            if (
+                not self._running
+                and not self._monitors_running
+                and not self._sockets
+                and not self._burst_threads
+            ):
                 return
             self._running = False
+            self._monitors_running = False
             self._stop_event.set()
             sockets = list(self._sockets.values())
             self._sockets.clear()
@@ -288,23 +376,22 @@ class ConfiguredNetworkPresenceEngine:
                     self.handle_datagram(data, sender, reply_send=_reply, server_ready=False)
 
     def _broadcast_destinations(self, target_port: int):
-        if self.target_host != "255.255.255.255":
-            return [(None, [(self.target_host, target_port)])]
-        results = []
-        seen_ifaces = set()
-        for adapter in _local_ipv4_adapters():
-            iface_ip = adapter.get("ip")
-            bcast_ip = adapter.get("broadcast")
-            if not iface_ip or iface_ip in seen_ifaces:
-                continue
-            seen_ifaces.add(iface_ip)
-            dests = [("255.255.255.255", target_port)]
-            if bcast_ip and bcast_ip != "255.255.255.255":
-                dests.insert(0, (bcast_ip, target_port))
-            results.append((iface_ip, dests))
-        if not results:
-            results.append((_default_local_lan_ip(), [("255.255.255.255", target_port)]))
-        return results
+        return _broadcast_destinations_for_host(self.target_host, target_port)
+
+    def _wait_interruptible(self, seconds: float, stop_event: threading.Event | None) -> bool:
+        if seconds <= 0.0:
+            return self._stop_event.is_set() or (stop_event is not None and stop_event.is_set())
+        if stop_event is None or stop_event is self._stop_event:
+            return self._stop_event.wait(seconds)
+        deadline = self._clock() + seconds
+        while True:
+            if self._stop_event.is_set() or stop_event.is_set():
+                return True
+            remaining = deadline - self._clock()
+            if remaining <= 0.0:
+                return False
+            if stop_event.wait(min(remaining, 0.1)):
+                return True
 
     def _send_announce_once(self, network):
         now = self._clock()
@@ -330,7 +417,7 @@ class ConfiguredNetworkPresenceEngine:
         return True
 
     def trigger_announce_burst(self, reason: str = "manual"):
-        networks = self._enabled_networks()
+        networks = self._enabled_networks(respect_manual_disconnect=True)
         if not networks:
             return False
         with self._lock:
@@ -341,7 +428,7 @@ class ConfiguredNetworkPresenceEngine:
             self._cancelled_burst_networks.clear()
 
         def _burst():
-            logger.debug("Sending configured-network arrival burst (reason=%s, count=%d)", reason, len(networks))
+            logger.info("Sending configured-network arrival burst (reason=%s, count=%d)", reason, len(networks))
             start_time = self._clock()
             for offset in self.burst_offsets:
                 wait = max(0.0, (start_time + offset) - self._clock())
@@ -362,6 +449,65 @@ class ConfiguredNetworkPresenceEngine:
         thread.start()
         return True
 
+    def trigger_external_announce_burst(
+        self,
+        networks,
+        send_fn,
+        *,
+        reason: str = "server_start",
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Broadcast encrypted announces via an external UDP socket (e.g., running Server)."""
+        target_networks = list(networks or ())
+        if not target_networks or not callable(send_fn):
+            return False
+        with self._lock:
+            self._stop_event.clear()
+            self._burst_generation += 1
+            generation = self._burst_generation
+            self._cancelled_burst_networks.clear()
+            self._server_confirmed_by_network.clear()
+
+        def _burst():
+            logger.info(
+                "Server sending configured-network announce burst (reason=%s, count=%d)",
+                reason,
+                len(target_networks),
+            )
+            start_time = self._clock()
+            for offset in self.burst_offsets:
+                wait = max(0.0, (start_time + offset) - self._clock())
+                if self._wait_interruptible(wait, stop_event):
+                    return
+                with self._lock:
+                    if self._burst_generation != generation:
+                        return
+                for net in target_networks:
+                    if self._stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                        return
+                    with self._lock:
+                        if net.network_id in self._cancelled_burst_networks:
+                            continue
+                    packet, nonce = build_announce_packet(net, self.local_machine_id)
+                    now = self._clock()
+                    with self._lock:
+                        _prune_map(self._outgoing_announces, now, CHALLENGE_TTL_SECONDS, MAX_PENDING_CHALLENGES)
+                        self._outgoing_announces[nonce] = (now, net)
+                    target_port = self._target_udp_port_for_network(net)
+                    for _iface_ip, dests in self._broadcast_destinations(target_port):
+                        for dest in dests:
+                            try:
+                                send_fn(packet, dest)
+                            except Exception:
+                                pass
+
+        thread = threading.Thread(target=_burst, name=f"conduit-cn-srv-burst-{reason}", daemon=True)
+        with self._lock:
+            self._burst_threads = [t for t in self._burst_threads if t.is_alive()]
+            self._burst_threads.append(thread)
+        thread.start()
+        return True
+
     def _emit_verified(self, network, peer_member, peer_ip: str, *, peer_ready: bool):
         with self._lock:
             self._cancelled_burst_networks.add(network.network_id)
@@ -369,6 +515,13 @@ class ConfiguredNetworkPresenceEngine:
                 self._cooldown_until.get(network.network_id, 0.0),
                 self._clock() + 3.0,
             )
+        logger.info(
+            "Configured-network peer verified (network=%s, peer=%s, ip=%s, ready=%s)",
+            network.network_id[:8],
+            peer_member.role,
+            peer_ip,
+            bool(peer_ready),
+        )
         callback = self.on_peer_verified
         if callable(callback):
             try:
@@ -396,10 +549,12 @@ class ConfiguredNetworkPresenceEngine:
             _prune_map(self._seen_announce_nonces, now, SEEN_NONCE_TTL_SECONDS, MAX_TRACKED_NONCES)
             _prune_map(self._outgoing_announces, now, CHALLENGE_TTL_SECONDS, MAX_PENDING_CHALLENGES)
             _prune_map(self._pending_challenges, now, CHALLENGE_TTL_SECONDS, MAX_PENDING_CHALLENGES)
+            _prune_map(self._server_confirmed_peers, now, CHALLENGE_TTL_SECONDS, MAX_PENDING_CHALLENGES)
 
         networks = self._enabled_networks(
             network_ids=server_network_ids,
             include_disabled=include_disabled,
+            respect_manual_disconnect=(not server_ready and not include_disabled),
         )
         if not networks:
             return False
@@ -444,9 +599,19 @@ class ConfiguredNetworkPresenceEngine:
                 continue
             peer_member, challenge_nonce, peer_ready = verified_challenge
             with self._lock:
-                if not server_ready and now < self._cooldown_until.get(network.network_id, 0.0):
-                    return False
-                self._outgoing_announces.pop(outgoing_nonce, None)
+                if server_ready:
+                    confirm_key = (outgoing_nonce, peer_member.machine_id)
+                    if confirm_key in self._server_confirmed_peers:
+                        continue
+                    self._server_confirmed_peers[confirm_key] = (now,)
+                    confirmed = self._server_confirmed_by_network.setdefault(network.network_id, set())
+                    confirmed.add(peer_member.machine_id)
+                    if len(confirmed) >= len(network.client_members()):
+                        self._cancelled_burst_networks.add(network.network_id)
+                else:
+                    if now < self._cooldown_until.get(network.network_id, 0.0):
+                        return False
+                    self._outgoing_announces.pop(outgoing_nonce, None)
             private_key, _pub = self.store.load_or_create_signing_key()
             confirm_pkt, _confirm_nonce = build_confirm_packet(
                 network,
@@ -474,6 +639,8 @@ class ConfiguredNetworkPresenceEngine:
                 if not server_ready and now < self._cooldown_until.get(network.network_id, 0.0):
                     return False
             if not server_ready:
+                if not include_disabled and self.store.is_manually_disconnected(network.network_id):
+                    return False
                 self._emit_verified(network, expected_member, sender_ip, peer_ready=False)
             return True
 
@@ -508,6 +675,7 @@ class ConfiguredNetworkPresenceEngine:
         return _handler
 
     def _start_system_monitors_locked(self):
+        self._monitors_running = True
         self._sleep_thread = threading.Thread(
             target=self._sleep_monitor_loop,
             name="conduit-cn-sleep-monitor",
@@ -521,19 +689,40 @@ class ConfiguredNetworkPresenceEngine:
         )
         self._addr_thread.start()
 
+    def _dispatch_system_event(self, reason: str, *, clear_min_age: float = 0.0):
+        try:
+            self.store.clear_manual_disconnect(min_age_seconds=clear_min_age)
+        except Exception:
+            pass
+        with self._lock:
+            self._cooldown_until.clear()
+        callback = self._on_system_event
+        if callable(callback):
+            try:
+                callback(reason)
+            except Exception as error:
+                logger.debug("Configured-network system event handler failed (%s)", error_name(error))
+            return
+        self.trigger_announce_burst(reason=reason)
+
     def _sleep_monitor_loop(self):
         last_wall = self._wall_clock()
         last_unbiased = _query_unbiased_interrupt_seconds()
         while not self._stop_event.wait(SLEEP_POLL_INTERVAL_SECONDS):
+            with self._lock:
+                if not self._running and not self._monitors_running:
+                    return
             now_wall = self._wall_clock()
             now_unbiased = _query_unbiased_interrupt_seconds()
             wall_delta = now_wall - last_wall
             if last_unbiased is not None and now_unbiased is not None:
                 unbiased_delta = now_unbiased - last_unbiased
                 if (wall_delta - unbiased_delta) > SLEEP_GAP_THRESHOLD_SECONDS:
-                    self.trigger_announce_burst(reason="wake")
+                    logger.info("System wake detected; clearing manual disconnects and announcing.")
+                    self._dispatch_system_event("wake")
             elif wall_delta > SLEEP_POLL_INTERVAL_SECONDS + SLEEP_GAP_THRESHOLD_SECONDS:
-                self.trigger_announce_burst(reason="wake")
+                logger.info("System wake detected; clearing manual disconnects and announcing.")
+                self._dispatch_system_event("wake")
             last_wall = now_wall
             last_unbiased = now_unbiased
 
@@ -562,7 +751,7 @@ class ConfiguredNetworkPresenceEngine:
                 kernel32.CloseHandle(change_event)
             return
         with self._lock:
-            if not self._running:
+            if not self._running and not self._monitors_running:
                 kernel32.CloseHandle(stop_event)
                 kernel32.CloseHandle(change_event)
                 return
@@ -593,7 +782,8 @@ class ConfiguredNetworkPresenceEngine:
                     if now - self._last_addr_burst < ADDR_CHANGE_DEBOUNCE_SECONDS:
                         continue
                     self._last_addr_burst = now
-                self.trigger_announce_burst(reason="addr_change")
+                logger.info("Network interface change detected; clearing manual disconnects and announcing.")
+                self._dispatch_system_event("addr_change", clear_min_age=1.5)
         except Exception as error:
             logger.debug("Address-change monitor exited (%s)", error_name(error))
         finally:
@@ -603,6 +793,104 @@ class ConfiguredNetworkPresenceEngine:
                 except Exception:
                     pass
             kernel32.CloseHandle(change_event)
+
+
+def discover_configured_network_server(
+    store: ConfiguredNetworkStore,
+    network,
+    local_machine_id: str,
+    *,
+    timeout: float = 2.5,
+    bind_host: str = "0.0.0.0",
+    target_host: str = "255.255.255.255",
+    peer_port_override: int | None = None,
+    allow_loopback: bool = False,
+) -> tuple[str | None, bool]:
+    """Broadcast encrypted CN announces to locate a Server (and wake its watcher if closed)."""
+    if network is None or network.local_role(local_machine_id) != "client":
+        return None, False
+    total_timeout = max(0.2, float(timeout))
+    target_port = int(peer_port_override) if peer_port_override is not None else int(network.port) + 3
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind((bind_host, 0))
+        sock.setblocking(False)
+        start = time.monotonic()
+        deadline = start + total_timeout
+        pending_offsets = [offset for offset in DISCOVER_OFFSETS_SECONDS if offset < total_timeout]
+        if not pending_offsets:
+            pending_offsets = [0.0]
+        next_idx = 0
+        announce_nonces: list[str] = []
+        while True:
+            now = time.monotonic()
+            while next_idx < len(pending_offsets) and now >= start + pending_offsets[next_idx]:
+                packet, nonce = build_announce_packet(network, local_machine_id)
+                announce_nonces.append(nonce)
+                for _iface_ip, dests in _broadcast_destinations_for_host(target_host, target_port):
+                    for dest in dests:
+                        try:
+                            sock.sendto(packet, dest)
+                        except OSError:
+                            pass
+                next_idx += 1
+            if now >= deadline:
+                return None, False
+            wait_until = deadline
+            if next_idx < len(pending_offsets):
+                wait_until = min(wait_until, start + pending_offsets[next_idx])
+            wait_slice = max(0.01, wait_until - time.monotonic())
+            try:
+                readable, _, _ = select.select([sock], [], [], wait_slice)
+            except (OSError, ValueError):
+                return None, False
+            if not readable:
+                continue
+            while True:
+                try:
+                    data, sender_addr = sock.recvfrom(MAX_PACKET_BYTES + 1)
+                except (BlockingIOError, socket.timeout):
+                    break
+                except OSError:
+                    return None, False
+                if not data or len(data) > MAX_PACKET_BYTES:
+                    continue
+                sender_ip = sender_addr[0]
+                if not _is_allowed_sender(sender_ip, allow_loopback):
+                    continue
+                for nonce in announce_nonces:
+                    verified = verify_challenge_packet(data, network, nonce, local_machine_id)
+                    if verified is None:
+                        continue
+                    peer_member, challenge_nonce, peer_ready = verified
+                    if peer_member.role != "server":
+                        continue
+                    private_key, _pub = store.load_or_create_signing_key()
+                    confirm_pkt, _confirm_nonce = build_confirm_packet(
+                        network,
+                        local_machine_id,
+                        private_key,
+                        peer_nonce=challenge_nonce,
+                    )
+                    try:
+                        sock.sendto(confirm_pkt, sender_addr)
+                    except OSError:
+                        pass
+                    logger.info(
+                        "Discovered configured-network server (ip=%s, ready=%s)",
+                        sender_ip,
+                        bool(peer_ready),
+                    )
+                    return sender_ip, bool(peer_ready)
+    except OSError as error:
+        logger.debug("Configured-network server discovery socket error (%s)", error_name(error))
+        return None, False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def run_network_watcher(
@@ -658,8 +946,11 @@ def run_network_watcher(
     )
 
     try:
+        logger.info("Configured-network watcher started.")
         was_gui_running = bool(check_gui())
-        if not was_gui_running:
+        if was_gui_running:
+            logger.info("Conduit GUI already running; watcher yielding.")
+        else:
             engine.start(send_initial_burst=True, reason="watcher_start")
 
         while not stop.is_set():
@@ -670,6 +961,11 @@ def run_network_watcher(
                 # Always release UDP port + 3 BEFORE launching Conduit GUI.
                 engine.stop()
                 if payload is not None and not check_gui():
+                    logger.info(
+                        "Launching Conduit GUI for configured network (role=%s, port=%s).",
+                        payload.get("role"),
+                        payload.get("port"),
+                    )
                     try:
                         store.write_autostart_trigger(**payload)
                         starter()
@@ -685,11 +981,13 @@ def run_network_watcher(
             gui_now = bool(check_gui())
             if gui_now:
                 if engine.running:
+                    logger.info("Conduit GUI running; watcher yielding UDP listener.")
                     engine.stop()
                 was_gui_running = True
             elif was_gui_running:
                 # GUI closed — resume passive listening immediately (no initial burst
                 # so closing Conduit does not force an immediate reconnect loop).
+                logger.info("Conduit GUI closed; watcher resuming passive listener.")
                 engine.start(send_initial_burst=False, reason="gui_closed")
                 was_gui_running = False
             elif not engine.running:

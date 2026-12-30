@@ -101,6 +101,7 @@ _LAZY_IMPORTS = {
     "deserialize_topology_for_network": ("app.configured_networks", "deserialize_topology_for_network"),
     "serialize_topology_for_network": ("app.configured_networks", "serialize_topology_for_network"),
     "ConfiguredNetworkPresenceEngine": ("app.network_watcher", "ConfiguredNetworkPresenceEngine"),
+    "discover_configured_network_server": ("app.network_watcher", "discover_configured_network_server"),
     "installed_startup": ("app.startup", "installed_startup"),
     "LayoutFlashOverlay": ("app.windows_map_overlay", "LayoutFlashOverlay"),
     "serialize_layout_flash_cells": ("app.remote_map", "serialize_layout_flash_cells"),
@@ -1331,6 +1332,15 @@ class ConduitGUI(ctk.CTk):
                 self.topology_editor.cancel_edits,
             ),
         )
+        if configured_network_id is None:
+            try:
+                store = self._get_cn_store()
+                local_id = windows_machine_id()
+                for net in store.load_networks():
+                    if net.auto_connect and net.port == port and net.local_role(local_id) == "server":
+                        store.clear_manual_disconnect(net.network_id)
+            except Exception:
+                pass
         if not allow_password_auth or configured_network_id is not None:
             server_kwargs["allow_password_auth"] = allow_password_auth
             server_kwargs["configured_network_store"] = self._get_cn_store()
@@ -1507,12 +1517,17 @@ class ConduitGUI(ctk.CTk):
                 )
                 self.ensure_visible()
                 return
+            self.server = None
             self._set_status(
                 "Status: Could not start server\n"
                 "Close any other Conduit server (including the installed app), "
                 "or choose a different port.",
                 "red",
                 error_code=SERVER_START_FAILED,
+            )
+            self._start_idle_cn_presence(
+                send_initial_burst=False,
+                reason="server_start_failed",
             )
 
     def _cancel_client_auto_reconnect(self):
@@ -1563,10 +1578,23 @@ class ConduitGUI(ctk.CTk):
             if network is None:
                 self._cancel_client_auto_reconnect()
                 return
+            server_member = network.server_member()
+            saved_record = (
+                {
+                    "role": "server",
+                    "mac": server_member.mac,
+                    "name": server_member.windows_name,
+                    "port": network.port,
+                    "machine_id": server_member.machine_id,
+                }
+                if (server_member.mac or server_member.machine_id)
+                else None
+            )
             self._start_client_connection(
-                target_text=target.get("name") or network.name,
+                target_text=server_member.windows_name or target.get("name") or network.name,
                 port=network.port,
                 password="",
+                saved_record=saved_record,
                 configured_network=network,
                 auto_reconnect=True,
             )
@@ -1811,11 +1839,18 @@ class ConduitGUI(ctk.CTk):
             start_connect(direct_ip)
             return
 
-        if saved_record is not None and (saved_record.get("mac") or saved_record.get("machine_id")):
-            record_for_resolve = dict(saved_record)
-            record_for_resolve["port"] = port
-            label_name = record_for_resolve.get("name") or record_for_resolve.get("mac") or target_text
-            mac_text = record_for_resolve.get("mac")
+        if configured_network is not None or (
+            saved_record is not None and (saved_record.get("mac") or saved_record.get("machine_id"))
+        ):
+            record_for_resolve = dict(saved_record) if saved_record is not None else None
+            if record_for_resolve is not None:
+                record_for_resolve["port"] = port
+            label_name = (
+                (record_for_resolve.get("name") or record_for_resolve.get("mac"))
+                if record_for_resolve is not None
+                else None
+            ) or (configured_network.name if configured_network is not None else None) or target_text
+            mac_text = record_for_resolve.get("mac") if record_for_resolve is not None else None
             self._set_client_resolved_ip_hint(f"MAC: {mac_text}" if mac_text else "")
             if not role_swap_connect and (not auto_reconnect or self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3):
                 prefix = "Reconnecting to" if auto_reconnect else "Locating"
@@ -1826,7 +1861,26 @@ class ConduitGUI(ctk.CTk):
                 )
 
             def resolve_and_connect():
-                resolved_ip, _method = _resolve("resolve_saved_machine_ip")(record_for_resolve)
+                resolved_ip = None
+                if configured_network is not None:
+                    try:
+                        resolved_ip, _peer_ready = _resolve("discover_configured_network_server")(
+                            self._get_cn_store(),
+                            configured_network,
+                            windows_machine_id(),
+                        )
+                    except Exception:
+                        resolved_ip = None
+                    if resolved_ip is not None:
+                        cn_target = self.__dict__.get("_cn_auto_connect_target")
+                        if isinstance(cn_target, dict) and cn_target.get("network") is configured_network:
+                            cn_target["peer_ip"] = resolved_ip
+                if (
+                    resolved_ip is None
+                    and record_for_resolve is not None
+                    and (record_for_resolve.get("mac") or record_for_resolve.get("machine_id"))
+                ):
+                    resolved_ip, _method = _resolve("resolve_saved_machine_ip")(record_for_resolve)
 
                 def on_resolved():
                     if self.client is not client or self.__dict__.get("_close_started", False):
@@ -2056,6 +2110,12 @@ class ConduitGUI(ctk.CTk):
                     return
                 self._cancel_cn_auto_connect()
                 self._cn_auto_connecting = False
+                if self.client is source:
+                    self.client = None
+                try:
+                    source.disconnect()
+                except Exception:
+                    pass
                 self.client_disconnect_btn.pack_forget()
                 self.client_connect_btn.pack(side="left", padx=4)
                 self._update_swap_buttons()
@@ -2064,6 +2124,10 @@ class ConduitGUI(ctk.CTk):
                     f"Status: Configured network connection failed\n{error_msg}",
                     "red",
                     error_code=CONFIGURED_NETWORK_FAILED,
+                )
+                self._start_idle_cn_presence(
+                    send_initial_burst=False,
+                    reason="cn_connect_failed",
                 )
                 return
             if (
@@ -2091,6 +2155,34 @@ class ConduitGUI(ctk.CTk):
                         ServerAtCapacity,
                     ),
                 ):
+                    reconnect_target = self._client_auto_reconnect_target
+                    if (
+                        reconnect_target.get("configured_network_id")
+                        and self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 6
+                    ):
+                        target_name = reconnect_target.get("name") or "Server"
+                        self._cancel_client_auto_reconnect()
+                        self._cn_active_network_id = None
+                        self._cn_auto_connecting = False
+                        if self.client is source:
+                            self.client = None
+                        try:
+                            source.disconnect()
+                        except Exception:
+                            pass
+                        self.client_disconnect_btn.pack_forget()
+                        self.client_connect_btn.pack(side="left", padx=4)
+                        self._update_swap_buttons()
+                        self._set_status(
+                            f"Status: Waiting for {target_name} on the local network...",
+                            "gray",
+                            error_code=OK,
+                        )
+                        self._start_idle_cn_presence(
+                            send_initial_burst=False,
+                            reason="reconnect_listen",
+                        )
+                        return
                     if self.client is source:
                         self.client = None
                     if self.__dict__.get("_client_auto_reconnect_attempt", 0) >= 3:
@@ -2213,6 +2305,19 @@ class ConduitGUI(ctk.CTk):
         return session_ids
 
     def stop_server(self):
+        stopped_cn_id = self.__dict__.get("_cn_active_network_id")
+        if not stopped_cn_id:
+            server_obj = self.__dict__.get("server")
+            stopped_cn_id = getattr(server_obj, "configured_network_id", None) if server_obj is not None else None
+        if not stopped_cn_id:
+            matched = self._current_configured_network_match()
+            if matched is not None:
+                stopped_cn_id = matched.network_id
+        if stopped_cn_id and not self.__dict__.get("_close_started", False):
+            try:
+                self._get_cn_store().mark_manual_disconnect(stopped_cn_id)
+            except Exception:
+                pass
         self._cn_active_network_id = None
         self._cn_pending_topology = None
         self._cn_auto_connecting = False
@@ -2320,11 +2425,38 @@ class ConduitGUI(ctk.CTk):
             return
         manual_disconnect = target_client is None
         if manual_disconnect:
+            stopped_cn_id = self.__dict__.get("_cn_active_network_id")
+            if not stopped_cn_id:
+                cn_target = self.__dict__.get("_cn_auto_connect_target")
+                if isinstance(cn_target, dict) and cn_target.get("network") is not None:
+                    stopped_cn_id = cn_target["network"].network_id
+            if not stopped_cn_id:
+                reconnect_target = self.__dict__.get("_client_auto_reconnect_target")
+                if isinstance(reconnect_target, dict):
+                    stopped_cn_id = reconnect_target.get("configured_network_id")
+            if not stopped_cn_id:
+                active_client = self.__dict__.get("client")
+                client_cn = getattr(active_client, "configured_network", None) if active_client is not None else None
+                if client_cn is not None:
+                    stopped_cn_id = client_cn.network_id
+            if not stopped_cn_id:
+                matched = self._current_configured_network_match()
+                if matched is not None:
+                    stopped_cn_id = matched.network_id
+            if stopped_cn_id and not self.__dict__.get("_close_started", False):
+                try:
+                    self._get_cn_store().mark_manual_disconnect(stopped_cn_id)
+                except Exception:
+                    pass
             self._cancel_cn_auto_connect()
             self._cn_active_network_id = None
             self._cn_auto_connecting = False
             self._is_reloading = False
             self._cancel_role_swap()
+        elif not _preserve_auto_reconnect:
+            self._cancel_cn_auto_connect()
+            self._cn_active_network_id = None
+            self._cn_auto_connecting = False
         if not _preserve_auto_reconnect:
             self._cancel_client_auto_reconnect()
         self._hide_connection_toasts()
@@ -2347,10 +2479,10 @@ class ConduitGUI(ctk.CTk):
             self._update_swap_buttons()
             self._set_status("Status: Disconnected", "gray", error_code=OK)
             self.ensure_visible()
-            if manual_disconnect and not self.__dict__.get("_close_started", False):
+            if not self.__dict__.get("_close_started", False):
                 self._start_idle_cn_presence(
                     send_initial_burst=False,
-                    reason="manual_disconnect",
+                    reason="manual_disconnect" if manual_disconnect else "peer_disconnected",
                 )
 
     def reconnect_client(self):
@@ -4650,6 +4782,10 @@ class ConduitGUI(ctk.CTk):
                 len(network.members),
             )
             self._cn_active_network_id = network.network_id
+            try:
+                self._get_cn_store().clear_manual_disconnect(network.network_id)
+            except Exception:
+                pass
             self._auto_enable_configured_startup()
             self._update_configure_buttons()
             self._set_status(
@@ -4895,6 +5031,10 @@ class ConduitGUI(ctk.CTk):
         logger.info("Configured network saved on Client (name=%r, silent=%s).", network.name, silent)
         self._cn_configure_in_progress = False
         self._cn_active_network_id = network.network_id
+        try:
+            self._get_cn_store().clear_manual_disconnect(network.network_id)
+        except Exception:
+            pass
         self._update_configure_buttons()
         if not silent:
             self._auto_enable_configured_startup()
@@ -5020,6 +5160,10 @@ class ConduitGUI(ctk.CTk):
 
     def _start_configured_network_server(self, network, *, auto_background=False):
         self._stop_idle_cn_presence()
+        try:
+            self._get_cn_store().clear_manual_disconnect(network.network_id)
+        except Exception:
+            pass
         self._cn_auto_connecting = bool(auto_background)
         if auto_background:
             set_daemon = self.__dict__.get("set_daemon_mode")
@@ -5075,6 +5219,10 @@ class ConduitGUI(ctk.CTk):
         self._stop_idle_cn_presence()
         self._cancel_client_auto_reconnect()
         self._cancel_cn_auto_connect()
+        try:
+            self._get_cn_store().clear_manual_disconnect(network.network_id)
+        except Exception:
+            pass
         self._cn_auto_connecting = bool(auto_background)
         if auto_background:
             set_daemon = self.__dict__.get("set_daemon_mode")
@@ -5098,7 +5246,7 @@ class ConduitGUI(ctk.CTk):
             "network": network,
             "peer_ip": peer_ip,
             "attempt": 0,
-            "deadline": time.monotonic() + 12.0,
+            "deadline": time.monotonic() + 20.0,
         }
         self._set_status(
             f'Status: Connecting to configured network "{network.name}"...',
