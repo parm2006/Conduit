@@ -43,6 +43,10 @@ def configure_runtime_logging(log_root=None, *, filename="conduit.log"):
 
 def main(argv=None, *, helper_runner=None, gui_runner=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["--conduit-self-test"]:
+        from app.self_test import run_self_test
+
+        return run_self_test(arguments[1:])
     if arguments == ["--conduit-network-watcher"]:
         configure_runtime_logging(filename="conduit-watcher.log")
         try:

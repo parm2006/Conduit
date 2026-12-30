@@ -129,6 +129,30 @@ class RuntimeLoggingTests(unittest.TestCase):
             )
         self.assertEqual(st_code, 3)
 
+    def test_conduit_self_test_runs_live_loopback_and_writes_ok(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result_file = Path(directory) / "self-test.txt"
+            code = run.main(
+                ["--conduit-self-test", "--result-file", str(result_file)],
+                gui_runner=lambda: self.fail("GUI should not start"),
+            )
+            self.assertEqual(code, 0)
+            text = result_file.read_text(encoding="utf-8")
+        self.assertIn("CONDUIT_SELF_TEST_OK", text)
+
+    def test_gui_report_callback_exception_logs_even_without_stderr(self):
+        from app.gui import ConduitGUI
+
+        gui = ConduitGUI.__new__(ConduitGUI)
+        try:
+            raise RuntimeError("boom callback")
+        except RuntimeError as error:
+            exc_info = (type(error), error, error.__traceback__)
+        with patch("app.gui.sys.stderr", None), self.assertLogs("app.gui", level="ERROR") as logs:
+            gui.report_callback_exception(*exc_info)
+        self.assertTrue(any("Unhandled UI callback exception" in entry for entry in logs.output))
+        self.assertTrue(any("boom callback" in entry for entry in logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

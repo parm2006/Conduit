@@ -191,12 +191,20 @@ class PyInstallerSpecTests(unittest.TestCase):
     def test_spec_includes_firewall_and_pywin32_hidden_imports(self):
         spec = (self.root / "Conduit.spec").read_text(encoding="utf-8")
         for module in (
+            'collect_submodules("app")',
             "app.configured_networks",
             "app.network_watcher",
             "app.firewall_helper",
             "app.windows_firewall",
+            "win32clipboard",
             "win32com.client",
             "win32com.shell.shell",
+            "win32file",
+            "win32gui",
+            "win32pipe",
+            "win32security",
+            "win32ts",
+            "win32ui",
             "pythoncom",
             "pywintypes",
             "win32api",
@@ -205,6 +213,66 @@ class PyInstallerSpecTests(unittest.TestCase):
         ):
             with self.subTest(module=module):
                 self.assertIn(module, spec)
+
+
+class FrozenBundleVerificationTests(unittest.TestCase):
+    def _populate_internal(self, internal_dir: Path) -> None:
+        from scripts.verify_frozen_bundle import REQUIRED_WIN32_PYDS
+
+        (internal_dir / "win32").mkdir(parents=True, exist_ok=True)
+        for name in REQUIRED_WIN32_PYDS:
+            (internal_dir / "win32" / name).write_bytes(b"pyd")
+        (internal_dir / "blake3").mkdir(parents=True, exist_ok=True)
+        (internal_dir / "blake3" / "blake3.cp314-win_amd64.pyd").write_bytes(b"pyd")
+        (internal_dir / "cryptography").mkdir(parents=True, exist_ok=True)
+        (internal_dir / "app" / "bin").mkdir(parents=True, exist_ok=True)
+        (internal_dir / "app" / "bin" / "conduit_streamer.dll").write_bytes(b"dll")
+        (internal_dir / "app" / "assets").mkdir(parents=True, exist_ok=True)
+        (internal_dir / "app" / "assets" / "app_icon.ico").write_bytes(b"ico")
+
+    def _write_toc(self, toc_path: Path, modules: set[str]) -> None:
+        lines = [f"('{name}', 'C:/fake/{name}.py', 'PYMODULE')," for name in sorted(modules)]
+        toc_path.write_text("\n".join(lines), encoding="utf-8")
+
+    def test_verify_frozen_bundle_passes_when_complete(self):
+        from scripts.verify_frozen_bundle import (
+            expected_app_modules,
+            expected_lazy_modules,
+            verify_frozen_bundle,
+        )
+
+        root = Path(__file__).resolve().parents[1]
+        modules = expected_app_modules(root) | expected_lazy_modules()
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            internal_dir = tmp / "_internal"
+            self._populate_internal(internal_dir)
+            toc_path = tmp / "PYZ-00.toc"
+            self._write_toc(toc_path, modules)
+            summary = verify_frozen_bundle(toc_path, internal_dir, repo_root=root)
+        self.assertGreater(summary["app_modules"], 50)
+        self.assertGreater(summary["lazy_modules"], 10)
+
+    def test_verify_frozen_bundle_rejects_missing_app_module_and_win32_pyd(self):
+        from scripts.verify_frozen_bundle import (
+            expected_app_modules,
+            expected_lazy_modules,
+            verify_frozen_bundle,
+        )
+
+        root = Path(__file__).resolve().parents[1]
+        modules = (expected_app_modules(root) | expected_lazy_modules()) - {"app.server"}
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            internal_dir = tmp / "_internal"
+            self._populate_internal(internal_dir)
+            (internal_dir / "win32" / "win32clipboard.pyd").unlink()
+            toc_path = tmp / "PYZ-00.toc"
+            self._write_toc(toc_path, modules)
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_frozen_bundle(toc_path, internal_dir, repo_root=root)
+        self.assertIn("app.server", str(ctx.exception))
+        self.assertIn("win32clipboard.pyd", str(ctx.exception))
 
 
 class NsisInstallerContractTests(unittest.TestCase):
@@ -1040,6 +1108,16 @@ class ReleaseBuildScriptTests(unittest.TestCase):
             self.script.index(installer_signing),
             self.script.index(installer_assembly),
         )
+
+    def test_frozen_bundle_audit_and_self_test_precede_nsis_assembly(self):
+        pyinstaller = self.script.index("# PyInstaller")
+        audit = self.script.index("scripts\\verify_frozen_bundle.py")
+        self_test = self.script.index("--conduit-self-test")
+        nsis = self.script.index("# makensis")
+        self.assertLess(pyinstaller, audit)
+        self.assertLess(audit, self_test)
+        self.assertLess(self_test, nsis)
+        self.assertIn("CONDUIT_SELF_TEST_OK", self.script)
 
 
 class ReleasePublishScriptTests(unittest.TestCase):

@@ -204,6 +204,14 @@ try {
     if (-not (Test-Path -LiteralPath $ConduitInternalDir -PathType Container)) {
         throw "Conduit _internal runtime directory was not produced."
     }
+    # Verify frozen bundle
+    Invoke-Checked -Description "Frozen bundle module audit" -FilePath $PythonPath -ArgumentList @(
+        "scripts\verify_frozen_bundle.py",
+        "--pyz-toc",
+        (Join-Path $BuildDirectory "Conduit\PYZ-00.toc"),
+        "--internal-dir",
+        $ConduitInternalDir
+    )
     Invoke-Checked -Description "Runtime NSIS manifest generation" -FilePath $PythonPath -ArgumentList @(
         "scripts\generate_runtime_nsis.py",
         "--internal-dir",
@@ -236,6 +244,28 @@ try {
         -PassThru
     if ($smoke.ExitCode -notin @(0, 3, 4)) {
         throw "Packaged helper exit code $($smoke.ExitCode) is invalid."
+    }
+
+    # Frozen runtime self-test
+    $SelfTestResult = Join-Path $BuildDirectory "conduit-self-test.txt"
+    Remove-Item -LiteralPath $SelfTestResult -Force -ErrorAction SilentlyContinue
+    $selfTest = Start-Process `
+        -FilePath $ConduitExecutable `
+        -ArgumentList @(
+            "--conduit-self-test",
+            "--result-file",
+            $SelfTestResult
+        ) `
+        -WindowStyle Hidden `
+        -Wait `
+        -PassThru
+    $selfTestText = if (Test-Path -LiteralPath $SelfTestResult -PathType Leaf) {
+        Get-Content -LiteralPath $SelfTestResult -Raw -Encoding utf8
+    } else {
+        ""
+    }
+    if ($selfTest.ExitCode -ne 0 -or $selfTestText -notmatch "CONDUIT_SELF_TEST_OK") {
+        throw "Packaged runtime self-test failed (exit code $($selfTest.ExitCode)): $selfTestText"
     }
 
     if ($SigningToolPath) {

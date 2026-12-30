@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path.cwd()
 if str(ROOT) not in sys.path:
@@ -50,23 +50,42 @@ VERSION_FILE.write_text(
     encoding="utf-8",
 )
 
-hidden_imports = [
-    "app.configured_networks",
-    "app.wire_stealth",
-    "app.network_watcher",
-    "app.startup",
-    "app.firewall_helper",
-    "app.windows_firewall",
-    "pythoncom",
-    "pywintypes",
-    "win32api",
-    "win32com.client",
-    "win32com.shell.shell",
-    "win32com.shell.shellcon",
-    "win32con",
-    "win32event",
-    "win32process",
-]
+hidden_imports = sorted(
+    set(
+        collect_submodules("app")
+        + [
+            "app.configured_networks",
+            "app.wire_stealth",
+            "app.network_watcher",
+            "app.startup",
+            "app.firewall_helper",
+            "app.windows_firewall",
+            "ntsecuritycon",
+            "pynput.keyboard._win32",
+            "pynput.mouse._win32",
+            "pythoncom",
+            "pywintypes",
+            "win32api",
+            "win32clipboard",
+            "win32com.client",
+            "win32com.server",
+            "win32com.server.exception",
+            "win32com.shell",
+            "win32com.shell.shell",
+            "win32com.shell.shellcon",
+            "win32con",
+            "win32event",
+            "win32file",
+            "win32gui",
+            "win32pipe",
+            "win32process",
+            "win32security",
+            "win32ts",
+            "win32ui",
+            "winerror",
+        ]
+    )
+)
 
 datas = collect_data_files("customtkinter") + [
     (str(ASSETS / "app_icon.ico"), "app/assets"),

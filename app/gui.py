@@ -831,7 +831,8 @@ class ConduitGUI(ctk.CTk):
                     return
                 try:
                     importlib.import_module(module_name)
-                except Exception:
+                except Exception as error:
+                    logger.warning("Runtime prewarm failed for %s (%s)", module_name, error_name(error))
                     return
 
         threading.Thread(
@@ -854,6 +855,11 @@ class ConduitGUI(ctk.CTk):
         self._stop_idle_cn_presence()
         self._hide_layout_flash()
         super().destroy()
+
+    def report_callback_exception(self, exc, val, tb):
+        logger.error("Unhandled UI callback exception", exc_info=(exc, val, tb))
+        if sys.stderr is not None:
+            super().report_callback_exception(exc, val, tb)
 
     def _on_update_available(self, version, critical=None):
         from app.update_navigation import UPDATE_AVAILABLE_COLOR, UPDATE_CRITICAL_COLOR
