@@ -823,6 +823,32 @@ marker_write_failed:
 install_complete:
 SectionEnd
 
+Function .onInstSuccess
+  ${If} $InstallComplete == "1"
+  ${AndIf} $ExistingInstallState == "upgrade"
+    !insertmacro ClearPyInstallerEnv
+    ; If the configured-network watcher already launched Conduit hidden,
+    ; signal it to unhide and focus instead of spawning a duplicate.
+    System::Call 'kernel32::OpenEventW(i 0x0002, i 0, w "Local\ConduitShowWindow") p .r3'
+    ${If} $3 != 0
+      System::Call 'kernel32::SetEvent(p r3)'
+      System::Call 'kernel32::CloseHandle(p r3)'
+      Return
+    ${EndIf}
+    ; If Conduit is already starting and holds its running mutex, do not start a second copy.
+    System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\ConduitAppRunning") p .r3'
+    ${If} $3 != 0
+      System::Call 'kernel32::CloseHandle(p r3)'
+      Return
+    ${EndIf}
+    ${If} $StartupTaskName != ""
+      nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Run /TN "$StartupTaskName"'
+      Pop $1
+      Pop $2
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
   !insertmacro ClearPyInstallerEnv
   ExecWait '"$INSTDIR\Conduit.exe" --conduit-startup-helper remove' $0

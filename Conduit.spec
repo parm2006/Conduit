@@ -14,6 +14,7 @@ from app.version import FILE_VERSION, FILE_VERSION_STRING, PRODUCT_VERSION
 
 ASSETS = ROOT / "app" / "assets"
 NOTICES = ROOT / "build" / "THIRD_PARTY_NOTICES.txt"
+BUILD_COMMIT_FILE = ROOT / "build" / "BUILD_COMMIT.txt"
 VERSION_FILE = ROOT / "build" / "Conduit-version.txt"
 VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
 VERSION_FILE.write_text(
@@ -93,6 +94,8 @@ datas = collect_data_files("customtkinter") + [
     (str(NOTICES), "."),
     (str(ROOT / "app" / "bin" / "conduit_streamer.dll"), "app/bin"),
 ]
+if BUILD_COMMIT_FILE.is_file():
+    datas.append((str(BUILD_COMMIT_FILE), "app"))
 
 a = Analysis(
     ["run.py"],

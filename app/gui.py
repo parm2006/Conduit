@@ -2725,21 +2725,24 @@ class ConduitGUI(ctk.CTk):
                 active_cn_id = (
                     self.__dict__.get("_cn_active_network_id")
                     or getattr(source, "configured_network_id", None)
+                    or (getattr(session, "configured_network_id", None) if session is not None else None)
                 )
                 if active_cn_id:
                     active_ids = {
                         getattr(getattr(placed, "group", None), "machine_id", None)
                         for placed in getattr(self.topology_editor.state.active, "machines", ())
                     }
-                    if group.machine_id not in active_ids:
+                    if group.machine_id not in active_ids or getattr(source, "routing_suspended", False):
                         try:
                             saved_net = self._get_cn_store().find_network(active_cn_id)
-                            if (
-                                saved_net is not None
-                                and saved_net.topology is not None
-                                and saved_net.member_by_id(group.machine_id) is not None
-                            ):
-                                pending_cn_topo = _resolve("deserialize_topology_for_network")(saved_net.topology)
+                            if saved_net is not None and saved_net.member_by_id(group.machine_id) is not None:
+                                if saved_net.topology is not None:
+                                    pending_cn_topo = _resolve("deserialize_topology_for_network")(saved_net.topology)
+                                elif (
+                                    group.machine_id in active_ids
+                                    and len(getattr(self.topology_editor.state.active, "machines", ())) >= 2
+                                ):
+                                    pending_cn_topo = self.topology_editor.state.active
                                 self._cn_pending_topology = pending_cn_topo
                         except Exception:
                             pending_cn_topo = None
@@ -2780,6 +2783,10 @@ class ConduitGUI(ctk.CTk):
                         if expected_client_ids.issubset(ready_by_id):
                             self._cn_pending_topology = None
                         if self.topology_editor.state.draft.validate().is_valid:
+                            self._clear_auto_restore_topology()
+                            warning_toast = self.__dict__.get("display_warning_toast")
+                            if warning_toast is not None:
+                                warning_toast.hide()
                             self._cn_auto_applying = True
                             self.topology_editor.apply_current_draft()
                             return
@@ -3299,6 +3306,9 @@ class ConduitGUI(ctk.CTk):
             )
             return
         self.topology_editor.state.commit(candidate)
+        warning_toast = self.__dict__.get("display_warning_toast")
+        if warning_toast is not None:
+            warning_toast.hide()
         self._sync_remote_primary(candidate)
         self._reload_auto_applying = False
         self._auto_restoring_topology = False

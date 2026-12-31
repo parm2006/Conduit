@@ -23,6 +23,7 @@ REQUIRED_WIN32_PYDS = (
 REQUIRED_RELATIVE_PATHS = (
     Path("app/bin/conduit_streamer.dll"),
     Path("app/assets/app_icon.ico"),
+    Path("app/BUILD_COMMIT.txt"),
     Path("cryptography"),
 )
 
@@ -89,6 +90,13 @@ def verify_frozen_bundle(
         problems.append(f"Missing Win32 extensions from _internal: {', '.join(missing_pyds)}")
     if missing_paths:
         problems.append(f"Missing required runtime artifacts from _internal: {', '.join(missing_paths)}")
+    commit_file = internal_dir / "app" / "BUILD_COMMIT.txt"
+    if commit_file.is_file():
+        commit_text = commit_file.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[0-9a-f]{7}", commit_text):
+            problems.append(
+                f"Invalid app/BUILD_COMMIT.txt content: expected 7 lowercase hex chars, got {commit_text!r}"
+            )
 
     if problems:
         raise RuntimeError("Frozen bundle verification failed:\n" + "\n".join(problems))

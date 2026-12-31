@@ -306,11 +306,22 @@ def run_self_test(arguments: list[str] | None = None) -> int:
             _verify_updater_helpers(tmp_path)
             _verify_configured_network_udp(tmp_path)
 
+        import re
+        from app.version import get_build_commit, release_channel_label
+
+        commit = get_build_commit()
+        if getattr(sys, "frozen", False):
+            if not commit or not re.fullmatch(r"[0-9a-f]{7}", commit):
+                raise RuntimeError(f"Missing or invalid embedded build commit: {commit!r}")
+            channel_text = release_channel_label()
+            if f"({commit})" not in channel_text:
+                raise RuntimeError(f"release_channel_label() omitted commit {commit}: {channel_text!r}")
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
         message = (
             "CONDUIT_SELF_TEST_OK "
             f"lazy={len(lazy_names)} modules={len(CRITICAL_MODULES)} "
-            f"port={base_port} elapsed_ms={elapsed_ms}"
+            f"port={base_port} commit={commit or 'unknown'} elapsed_ms={elapsed_ms}"
         )
         _write_result(args.result_file, message)
         return 0

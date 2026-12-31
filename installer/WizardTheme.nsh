@@ -70,7 +70,11 @@ Function Welcome
 FunctionEnd
 
 Function Finish
-  !insertmacro Intro Finish "Conduit is ready" "Open Conduit from the Start menu. Choose Server on the PC with your keyboard and mouse, then Client on the other PC." "You can change when Conduit opens in Settings > Startup."
+  ${If} $ExistingInstallState == "upgrade"
+    !insertmacro Intro Finish "Conduit is updated" "Conduit has been updated and will reopen automatically when you click Finish." "You can change when Conduit opens in Settings > Startup."
+  ${Else}
+    !insertmacro Intro Finish "Conduit is ready" "Open Conduit from the Start menu. Choose Server on the PC with your keyboard and mouse, then Client on the other PC." "You can change when Conduit opens in Settings > Startup."
+  ${EndIf}
 FunctionEnd
 
 Function ThemeLicense

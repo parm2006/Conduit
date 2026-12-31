@@ -1,3 +1,4 @@
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -6,6 +7,7 @@ import customtkinter as ctk
 from pathlib import Path
 from app.update_panel import UpdatePanel
 from app.updater import Download, Update
+from app.version import get_build_commit, read_git_head_commit, release_channel_label
 
 
 class UpdatePanelTests(unittest.TestCase):
@@ -228,6 +230,53 @@ class UpdatePanelTests(unittest.TestCase):
             self.assertEqual(panel.force_action.cget('state'), 'normal')
             self.assertEqual(panel.action.cget('text'), 'Check again')
             self.assertIn('verified installer', panel.status.cget('text'))
+        finally:
+            root.destroy()
+
+    def test_channel_label_and_commit_id_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git_dir = root / '.git'
+            refs_dir = git_dir / 'refs' / 'heads'
+            refs_dir.mkdir(parents=True)
+
+            # Detached HEAD
+            (git_dir / 'HEAD').write_text('ABCDEF0123456789\n', encoding='utf-8')
+            self.assertEqual(read_git_head_commit(root), 'abcdef0')
+
+            # Ref HEAD
+            (git_dir / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
+            (refs_dir / 'main').write_text('1234567890abcdef\n', encoding='utf-8')
+            self.assertEqual(read_git_head_commit(root), '1234567')
+
+            # Bundled BUILD_COMMIT.txt overrides git HEAD (frozen build path)
+            bundle_app = root / '_internal' / 'app'
+            bundle_app.mkdir(parents=True)
+            (bundle_app / 'BUILD_COMMIT.txt').write_text('898ad7b', encoding='utf-8')
+            self.assertEqual(
+                get_build_commit(frozen=True, meipass=root / '_internal', module_file=root / 'app' / 'version.py'),
+                '898ad7b',
+            )
+            # Invalid content is rejected cleanly
+            (bundle_app / 'BUILD_COMMIT.txt').write_text('not-a-sha!', encoding='utf-8')
+            self.assertIsNone(
+                get_build_commit(frozen=True, meipass=root / '_internal', module_file=root / 'app' / 'version.py')
+            )
+
+        self.assertEqual(release_channel_label('7.3.5', commit='898ad7b'), 'Stable release (898ad7b)')
+        self.assertEqual(
+            release_channel_label('7.3.5-beta.1', commit='898ad7b'),
+            'Preview and stable releases (898ad7b)',
+        )
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            with (
+                patch('app.update_panel.check_for_updates', return_value=None),
+                patch('app.version.get_build_commit', return_value='abc1234'),
+            ):
+                panel = UpdatePanel(root, on_close=lambda: None)
+                self.assertEqual(panel.channel_label.cget('text'), 'Stable release (abc1234)')
         finally:
             root.destroy()
 

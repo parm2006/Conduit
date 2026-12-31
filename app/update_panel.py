@@ -6,7 +6,7 @@ import customtkinter as ctk
 
 from app.startup import stop_installed_watcher_task
 from app.updater import check_for_updates, download_update, can_install, launch_installer, verified_installer
-from app.version import PRODUCT_VERSION
+from app.version import PRODUCT_VERSION, release_channel_label
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +24,8 @@ class UpdatePanel(ctk.CTkFrame):
         self.timer = None
         self._notify_status('unknown')
         ctk.CTkLabel(self, text=f'Conduit {PRODUCT_VERSION}', font=('Segoe UI', 16, 'bold')).pack(pady=(12, 0))
-        channel = 'Preview and stable releases' if '-' in PRODUCT_VERSION else 'Stable releases'
-        ctk.CTkLabel(self, text=channel, text_color='#bdbdbd').pack()
+        self.channel_label = ctk.CTkLabel(self, text=release_channel_label(), text_color='#bdbdbd')
+        self.channel_label.pack()
         self.status = ctk.CTkLabel(self, text='Check for a newer version.', wraplength=290)
         self.status.pack(pady=6)
         self.action = ctk.CTkButton(self, text='Check for updates', command=self.check)

@@ -229,6 +229,7 @@ class FrozenBundleVerificationTests(unittest.TestCase):
         (internal_dir / "app" / "bin" / "conduit_streamer.dll").write_bytes(b"dll")
         (internal_dir / "app" / "assets").mkdir(parents=True, exist_ok=True)
         (internal_dir / "app" / "assets" / "app_icon.ico").write_bytes(b"ico")
+        (internal_dir / "app" / "BUILD_COMMIT.txt").write_text("898ad7b", encoding="utf-8")
 
     def _write_toc(self, toc_path: Path, modules: set[str]) -> None:
         lines = [f"('{name}', 'C:/fake/{name}.py', 'PYMODULE')," for name in sorted(modules)]
@@ -274,6 +275,30 @@ class FrozenBundleVerificationTests(unittest.TestCase):
         self.assertIn("app.server", str(ctx.exception))
         self.assertIn("win32clipboard.pyd", str(ctx.exception))
 
+    def test_verify_frozen_bundle_rejects_missing_or_corrupt_build_commit(self):
+        from scripts.verify_frozen_bundle import (
+            expected_app_modules,
+            expected_lazy_modules,
+            verify_frozen_bundle,
+        )
+
+        root = Path(__file__).resolve().parents[1]
+        modules = expected_app_modules(root) | expected_lazy_modules()
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            internal_dir = tmp / "_internal"
+            self._populate_internal(internal_dir)
+            toc_path = tmp / "PYZ-00.toc"
+            self._write_toc(toc_path, modules)
+            (internal_dir / "app" / "BUILD_COMMIT.txt").write_text("INVALID", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_frozen_bundle(toc_path, internal_dir, repo_root=root)
+            self.assertIn("BUILD_COMMIT.txt", str(ctx.exception))
+            (internal_dir / "app" / "BUILD_COMMIT.txt").unlink()
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_frozen_bundle(toc_path, internal_dir, repo_root=root)
+            self.assertIn("BUILD_COMMIT.txt", str(ctx.exception))
+
 
 class NsisInstallerContractTests(unittest.TestCase):
     @classmethod
@@ -304,6 +329,23 @@ class NsisInstallerContractTests(unittest.TestCase):
         self.assertIn("Function FirewallConsentNo", self.script)
         self.assertIn("!define MUI_CUSTOMFUNCTION_ABORT OnUserAbort", self.script)
         self.assertIn("Function OnUserAbort", self.script)
+
+    def test_upgrade_auto_reopens_conduit_and_guards_duplicate_launch(self):
+        on_success = self.script.split("Function .onInstSuccess\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn('${If} $InstallComplete == "1"', on_success)
+        self.assertIn('${AndIf} $ExistingInstallState == "upgrade"', on_success)
+        self.assertIn("!insertmacro ClearPyInstallerEnv", on_success)
+        self.assertIn("Local\\ConduitShowWindow", on_success)
+        self.assertIn("Local\\ConduitAppRunning", on_success)
+        self.assertIn('nsExec::ExecToStack \'"$SYSDIR\\schtasks.exe" /Run /TN "$StartupTaskName"\'', on_success)
+        theme = (self.root / "installer" / "WizardTheme.nsh").read_text(encoding="utf-8")
+        finish_fn = theme.split("Function Finish\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertIn('${If} $ExistingInstallState == "upgrade"', finish_fn)
+        self.assertIn("Conduit is updated", finish_fn)
+        self.assertIn("reopen automatically", finish_fn)
+        launcher = (self.root / "installer" / "ConduitLauncher.nsi").read_text(encoding="utf-8")
+        self.assertIn("Local\\ConduitAppRunning", launcher)
+        self.assertIn("Sleep 250", launcher)
 
     def test_firewall_consent_no_is_terminal_for_the_installer_run(self):
         no_handler = self.script[
@@ -1113,14 +1155,19 @@ class ReleaseBuildScriptTests(unittest.TestCase):
         )
 
     def test_frozen_bundle_audit_and_self_test_precede_nsis_assembly(self):
+        commit_write = self.script.index("BUILD_COMMIT.txt")
         pyinstaller = self.script.index("# PyInstaller")
         audit = self.script.index("scripts\\verify_frozen_bundle.py")
         self_test = self.script.index("--conduit-self-test")
         nsis = self.script.index("# makensis")
+        self.assertLess(commit_write, pyinstaller)
         self.assertLess(pyinstaller, audit)
         self.assertLess(audit, self_test)
         self.assertLess(self_test, nsis)
         self.assertIn("CONDUIT_SELF_TEST_OK", self.script)
+        spec = (Path(__file__).resolve().parents[1] / "Conduit.spec").read_text(encoding="utf-8")
+        self.assertIn("BUILD_COMMIT_FILE", spec)
+        self.assertIn('datas.append((str(BUILD_COMMIT_FILE), "app"))', spec)
 
 
 class ReleasePublishScriptTests(unittest.TestCase):

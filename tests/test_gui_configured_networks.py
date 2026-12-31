@@ -589,6 +589,111 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             gui._flash_layout_banner.assert_called_once()
             self.assertEqual(gui._flash_layout_banner.call_args.args[1], ("windows:cli", "d2"))
 
+    def test_rejoin_after_manual_disconnect_auto_applies_and_clears_warning_toast(self):
+        from app.windows_displays import display_group_to_message
+
+        srv_g = MachineDisplayGroup("windows:srv", "MyPC", (Display("d1", NativeRect(0, 0, 1920, 1080), 100, 0, True),))
+        cli_g = MachineDisplayGroup("windows:cli", "ParthSurface", (Display("d2", NativeRect(0, 0, 1920, 1080), 100, 0, True),))
+        topo = DraftTopology(
+            server_id="windows:srv",
+            machines=(PlacedMachine(srv_g, 0, 0), PlacedMachine(cli_g, 1, 0)),
+        ).validate().validated.activate(version=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfiguredNetworkStore(tmp, protector=_MemoryProtector())
+            _priv, srv_pub = store.load_or_create_signing_key()
+            cli_pub = generate_signing_keypair()[1]
+            from app.configured_networks import serialize_topology_for_network
+
+            net = store.upsert_network(
+                ConfiguredNetwork(
+                    network_id=generate_network_id(),
+                    name="Desk Pair",
+                    network_key=generate_network_key(),
+                    port=28903,
+                    members=(
+                        ConfiguredMember("windows:srv", "MyPC", "server", srv_pub, "aa" * 32),
+                        ConfiguredMember("windows:cli", "ParthSurface", "client", cli_pub, "bb" * 32),
+                    ),
+                    topology=serialize_topology_for_network(topo),
+                )
+            )
+            gui = self._bare_gui(store)
+            gui._cn_pending_topology = None
+            gui._cn_active_network_id = None
+            gui._pending_role_swap_layout = None
+            gui._reload_restore_pending = None
+            gui._auto_restore_machine_ids = {"windows:cli"}
+            gui._auto_restore_topology_snapshot = topo
+            gui._auto_restore_warning_timer = "warn-1"
+            gui.display_warning_toast = SimpleNamespace(hide=Mock())
+            gui._save_connected_client_machine = Mock()
+            gui._record_topology_rescan_inventory = Mock(return_value=False)
+            cancelled = []
+            gui.after_cancel = lambda tok: cancelled.append(tok)
+
+            session = SimpleNamespace(
+                session_id="s-1",
+                peer_identity="windows:cli",
+                configured_network_id=net.network_id,
+                display_inventory=None,
+                color="#42CE76",
+                draft_placement=None,
+            )
+            server = SimpleNamespace(
+                configured_network_id=None,
+                routing_suspended=True,
+                session_registry=SimpleNamespace(
+                    get=lambda sid: session if sid == "s-1" else None,
+                    ready_sessions=lambda: [session],
+                ),
+            )
+            gui.server = server
+            draft = DraftTopology(
+                server_id="windows:srv",
+                machines=(PlacedMachine(srv_g, 0, 0), PlacedMachine(cli_g, 1, 0)),
+            )
+            applied = []
+            gui.topology_editor = SimpleNamespace(
+                state=SimpleNamespace(active=topo, draft=draft, move_machine=Mock()),
+                add_client=Mock(return_value=True),
+                set_client_color=Mock(),
+                _render=Mock(),
+                apply_current_draft=lambda: applied.append(gui._cn_auto_applying),
+            )
+            gui._on_server_display_inventory(
+                server,
+                {"session_id": "s-1", "inventory": display_group_to_message(cli_g)},
+            )
+            self.assertEqual(applied, [True])
+            self.assertIn("warn-1", cancelled)
+            self.assertIsNone(gui._auto_restore_topology_snapshot)
+            gui.display_warning_toast.hide.assert_called_once()
+
+            # _finish_topology_apply also hides any lingering disconnect toast unconditionally.
+            gui.display_warning_toast.hide.reset_mock()
+            gui._cn_auto_applying = True
+            gui._cn_auto_connecting = True
+            gui._role_swap_cn_id = None
+            gui._reload_auto_applying = False
+            gui._auto_restoring_topology = False
+            gui._swap_auto_applying = False
+            gui.topology_editor.state.commit = Mock()
+            gui._sync_remote_primary = Mock()
+            gui._set_topology_action_mode = Mock()
+            gui._auto_update_configured_network = Mock()
+            gui._notify_ready_clients = Mock()
+            gui.set_daemon_mode = Mock()
+            gui._send_daemon_mode_sync = Mock()
+            gui._flash_layout_banner = Mock()
+            server.control_connected = True
+            server.session_registry.active_sessions = lambda: []
+            gui._finish_topology_apply(server, topo, True)
+            gui.display_warning_toast.hide.assert_called_once()
+            gui.set_daemon_mode.assert_called_once_with(True)
+            gui._send_daemon_mode_sync.assert_called_once_with(True)
+            gui._flash_layout_banner.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

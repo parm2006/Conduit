@@ -80,6 +80,7 @@ try {
     $BrowserHostExecutable = Join-Path $DistDirectory "ConduitBrowserHost.exe"
     $InstallerExecutable = Join-Path $DistDirectory "Conduit-v$ProductVersion-Setup.exe"
     $ReleaseManifest = Join-Path $BuildDirectory "RELEASE_MANIFEST.txt"
+    $BuildCommitFile = Join-Path $BuildDirectory "BUILD_COMMIT.txt"
     $Checksums = Join-Path $DistDirectory "SHA256SUMS.txt"
     # The web installer is built once and pinned so its SmartScreen reputation carries across releases.
     $WebInstallerSource = Join-Path $RepoRoot "installer\web\ConduitSetup.exe"
@@ -143,6 +144,7 @@ try {
         $BrowserHostExecutable,
         $WebInstallerExecutable,
         $ReleaseManifest,
+        $BuildCommitFile,
         $Checksums,
         $RuntimeInstallInclude,
         $RuntimeUninstallInclude,
@@ -193,6 +195,10 @@ try {
     ) {
         throw "Third-party notices were not generated."
     }
+
+    # Embed short 7-character Git commit SHA for Settings display.
+    $ShortCommit = $CurrentCommit.Substring(0, 7).ToLowerInvariant()
+    [System.IO.File]::WriteAllText($BuildCommitFile, $ShortCommit, (New-Object System.Text.UTF8Encoding($false)))
 
     # PyInstaller
     Invoke-Checked -Description "Conduit executable build" -FilePath $PythonPath -ArgumentList @(
