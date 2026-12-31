@@ -2785,8 +2785,9 @@ class ConduitGUI(ctk.CTk):
                         if self.topology_editor.state.draft.validate().is_valid:
                             self._clear_auto_restore_topology()
                             warning_toast = self.__dict__.get("display_warning_toast")
-                            if warning_toast is not None:
-                                warning_toast.hide()
+                            hide_warning = None if warning_toast is None else getattr(warning_toast, "hide", None)
+                            if callable(hide_warning):
+                                hide_warning()
                             self._cn_auto_applying = True
                             self.topology_editor.apply_current_draft()
                             return
@@ -3307,8 +3308,9 @@ class ConduitGUI(ctk.CTk):
             return
         self.topology_editor.state.commit(candidate)
         warning_toast = self.__dict__.get("display_warning_toast")
-        if warning_toast is not None:
-            warning_toast.hide()
+        hide_warning = None if warning_toast is None else getattr(warning_toast, "hide", None)
+        if callable(hide_warning):
+            hide_warning()
         self._sync_remote_primary(candidate)
         self._reload_auto_applying = False
         self._auto_restoring_topology = False
