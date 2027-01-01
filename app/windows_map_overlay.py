@@ -149,3 +149,79 @@ class LayoutFlashOverlay:
                 overlay.close()
             except Exception:
                 pass
+
+
+class CursorSpinnerOverlay:
+    """Click-through purple loading wheel that follows the cursor until hidden."""
+
+    def __init__(self, root, *, overlay_factory=None, cursor_pos_fn=None):
+        self.root = root
+        self._overlay_factory = overlay_factory
+        self._cursor_pos_fn = cursor_pos_fn
+        self._overlay = None
+        self._tick_after = None
+        self._timeout_after = None
+        self._angle = 0.0
+        self._frames = None
+
+    def _get_cursor_pos(self):
+        if callable(self._cursor_pos_fn):
+            return self._cursor_pos_fn()
+        import win32gui
+        return win32gui.GetCursorPos()
+
+    def _ensure_frames(self):
+        if self._frames is None:
+            from app.remote_map import render_cursor_spinner_frame
+            # Pre-render 30 frames (12 deg/step) for smooth, zero-allocation 60fps ticks.
+            self._frames = [render_cursor_spinner_frame(i * 12.0, size=44) for i in range(30)]
+        return self._frames
+
+    def start(self, *, max_duration_ms: int = 25000):
+        self.stop()
+        try:
+            self._overlay = (self._overlay_factory or WindowsMapOverlay)()
+            self._angle = 0
+            self._step()
+            self._timeout_after = self.root.after(int(max_duration_ms), self.stop)
+            return True
+        except Exception:
+            self.stop()
+            return False
+
+    def _step(self):
+        self._tick_after = None
+        if self._overlay is None:
+            return
+        try:
+            frames = self._ensure_frames()
+            frame = frames[int(self._angle) % len(frames)]
+            self._angle = (int(self._angle) + 1) % len(frames)
+            cx, cy = self._get_cursor_pos()
+            pos = (int(cx - frame.width // 2), int(cy - frame.height // 2))
+            self._overlay.update(frame, pos)
+            self._overlay.show()
+            self._tick_after = self.root.after(16, self._step)
+        except Exception:
+            self.stop()
+
+    def stop(self):
+        for attr in ("_tick_after", "_timeout_after"):
+            token = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if token is not None:
+                try:
+                    self.root.after_cancel(token)
+                except Exception:
+                    pass
+        overlay = self._overlay
+        self._overlay = None
+        if overlay is not None:
+            try:
+                overlay.hide()
+            except Exception:
+                pass
+            try:
+                overlay.close()
+            except Exception:
+                pass

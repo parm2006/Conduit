@@ -104,6 +104,7 @@ _LAZY_IMPORTS = {
     "discover_configured_network_server": ("app.network_watcher", "discover_configured_network_server"),
     "installed_startup": ("app.startup", "installed_startup"),
     "LayoutFlashOverlay": ("app.windows_map_overlay", "LayoutFlashOverlay"),
+    "CursorSpinnerOverlay": ("app.windows_map_overlay", "CursorSpinnerOverlay"),
     "serialize_layout_flash_cells": ("app.remote_map", "serialize_layout_flash_cells"),
     "parse_layout_flash_cells": ("app.remote_map", "parse_layout_flash_cells"),
     "LAYOUT_FLASH_DURATION_MS": ("app.remote_map", "LAYOUT_FLASH_DURATION_MS"),
@@ -549,6 +550,7 @@ class ConduitGUI(ctk.CTk):
         self._active_swap_client_target = None
         self._cn_store = None
         self._cn_presence_engine = None
+        self._stop_cursor_spinner()
         self._cn_active_network_id = None
         self._cn_pending_topology = None
         self._cn_auto_applying = False
@@ -944,6 +946,7 @@ class ConduitGUI(ctk.CTk):
         self._cancel_after_timer("_cn_init_timer")
         self._stop_show_window_listener()
         self._stop_idle_cn_presence()
+        self._stop_cursor_spinner()
         self._hide_layout_flash()
         super().destroy()
 
@@ -1150,6 +1153,7 @@ class ConduitGUI(ctk.CTk):
 
     def start_server(self):
         self._stop_idle_cn_presence()
+        self._stop_cursor_spinner()
         self._cn_active_network_id = None
         self._cn_pending_topology = None
         port = parse_port(self.server_port_entry.get())
@@ -1640,6 +1644,7 @@ class ConduitGUI(ctk.CTk):
         self._stop_idle_cn_presence()
         self._cancel_cn_auto_connect()
         self._cancel_client_auto_reconnect()
+        self._stop_cursor_spinner()
         self._cn_active_network_id = None
         target_text = self.client_ip_entry.get().strip()
         port = parse_port(self.client_port_entry.get())
@@ -1936,6 +1941,7 @@ class ConduitGUI(ctk.CTk):
         self.client_connect_btn.configure(state="normal")
         self._is_reloading = False
         if success:
+            self._stop_cursor_spinner()
             swap_target = self.__dict__.get("_active_swap_client_target")
             cn_target = self.__dict__.get("_cn_auto_connect_target")
             if cn_target is not None:
@@ -2110,6 +2116,7 @@ class ConduitGUI(ctk.CTk):
                     return
                 self._cancel_cn_auto_connect()
                 self._cn_auto_connecting = False
+                self._stop_cursor_spinner()
                 if self.client is source:
                     self.client = None
                 try:
@@ -2162,6 +2169,7 @@ class ConduitGUI(ctk.CTk):
                     ):
                         target_name = reconnect_target.get("name") or "Server"
                         self._cancel_client_auto_reconnect()
+                        self._stop_cursor_spinner()
                         self._cn_active_network_id = None
                         self._cn_auto_connecting = False
                         if self.client is source:
@@ -2318,6 +2326,7 @@ class ConduitGUI(ctk.CTk):
                 self._get_cn_store().mark_manual_disconnect(stopped_cn_id)
             except Exception:
                 pass
+        self._stop_cursor_spinner()
         self._cn_active_network_id = None
         self._cn_pending_topology = None
         self._cn_auto_connecting = False
@@ -2425,6 +2434,7 @@ class ConduitGUI(ctk.CTk):
             return
         manual_disconnect = target_client is None
         if manual_disconnect:
+            self._stop_cursor_spinner()
             stopped_cn_id = self.__dict__.get("_cn_active_network_id")
             if not stopped_cn_id:
                 cn_target = self.__dict__.get("_cn_auto_connect_target")
@@ -2449,12 +2459,14 @@ class ConduitGUI(ctk.CTk):
                 except Exception:
                     pass
             self._cancel_cn_auto_connect()
+            self._stop_cursor_spinner()
             self._cn_active_network_id = None
             self._cn_auto_connecting = False
             self._is_reloading = False
             self._cancel_role_swap()
         elif not _preserve_auto_reconnect:
             self._cancel_cn_auto_connect()
+            self._stop_cursor_spinner()
             self._cn_active_network_id = None
             self._cn_auto_connecting = False
         if not _preserve_auto_reconnect:
@@ -2524,6 +2536,7 @@ class ConduitGUI(ctk.CTk):
         server = self.server
 
         def on_gui():
+            self._stop_cursor_spinner()
             self._set_status(
                 "Status: Client Connected!", "green", error_code=OK
             )
@@ -4534,6 +4547,7 @@ class ConduitGUI(ctk.CTk):
         self._cancel_cn_auto_connect()
         self._stop_show_window_listener()
         self._stop_idle_cn_presence()
+        self._stop_cursor_spinner()
         self._hide_layout_flash()
         self._cancel_role_swap()
         self._cancel_client_auto_reconnect()
@@ -4869,6 +4883,26 @@ class ConduitGUI(ctk.CTk):
             pass
         return (0, 0, 1920, 1080)
 
+    def _start_cursor_spinner(self):
+        if self.__dict__.get("_close_started", False):
+            return False
+        spinner = self.__dict__.get("_cursor_spinner_overlay")
+        if spinner is None:
+            try:
+                spinner = _resolve("CursorSpinnerOverlay")(self)
+                self._cursor_spinner_overlay = spinner
+            except Exception:
+                return False
+        return bool(spinner.start())
+
+    def _stop_cursor_spinner(self):
+        spinner = self.__dict__.get("_cursor_spinner_overlay")
+        if spinner is not None:
+            try:
+                spinner.stop()
+            except Exception:
+                pass
+
     def _hide_layout_flash(self):
         overlay = self.__dict__.get("_layout_flash_overlay")
         if overlay is not None:
@@ -4954,6 +4988,7 @@ class ConduitGUI(ctk.CTk):
             except Exception:
                 return False
             if existing is None:
+                self._stop_cursor_spinner()
                 self._cn_active_network_id = None
                 return False
         if existing is None:
@@ -5023,6 +5058,7 @@ class ConduitGUI(ctk.CTk):
         if active_id:
             try:
                 if self._get_cn_store().find_network(active_id) is None:
+                    self._stop_cursor_spinner()
                     self._cn_active_network_id = None
                     server = self.__dict__.get("server")
                     if server is not None and getattr(server, "configured_network_id", None) == active_id:
@@ -5172,6 +5208,7 @@ class ConduitGUI(ctk.CTk):
 
     def _start_configured_network_server(self, network, *, auto_background=False):
         self._stop_idle_cn_presence()
+        self._start_cursor_spinner()
         try:
             self._get_cn_store().clear_manual_disconnect(network.network_id)
         except Exception:
@@ -5231,6 +5268,7 @@ class ConduitGUI(ctk.CTk):
         self._stop_idle_cn_presence()
         self._cancel_client_auto_reconnect()
         self._cancel_cn_auto_connect()
+        self._start_cursor_spinner()
         try:
             self._get_cn_store().clear_manual_disconnect(network.network_id)
         except Exception:

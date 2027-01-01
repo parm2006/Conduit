@@ -175,3 +175,21 @@ def parse_layout_flash_cells(raw_cells):
             return []
         parsed.append((machine_id.strip(), display_id.strip(), x, y, color))
     return parsed
+
+
+def render_cursor_spinner_frame(angle_deg: float, size: int = 44) -> Image.Image:
+    """Render one frame of a purple circular loading wheel for around the cursor."""
+    side = max(16, int(size))
+    scale = 2
+    canvas_size = side * scale
+    img = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = 4 * scale
+    box = (pad, pad, canvas_size - pad, canvas_size - pad)
+    stroke = max(2, 4 * scale)
+    # Subtle dark translucent track
+    draw.arc(box, start=0, end=360, fill=(24, 24, 34, 130), width=stroke)
+    # Bright purple rotating arc
+    start = float(angle_deg) % 360.0
+    draw.arc(box, start=start, end=start + 115.0, fill=(168, 85, 247, 245), width=stroke)
+    return img.resize((side, side), Image.Resampling.LANCZOS)

@@ -694,6 +694,55 @@ class ConfiguredNetworksGuiTests(unittest.TestCase):
             gui._send_daemon_mode_sync.assert_called_once_with(True)
             gui._flash_layout_banner.assert_called_once()
 
+    def test_cursor_spinner_overlay_renders_purple_wheel_and_follows_cursor(self):
+        from app.remote_map import render_cursor_spinner_frame
+        from app.windows_map_overlay import CursorSpinnerOverlay
+
+        frame = render_cursor_spinner_frame(45.0, size=44)
+        self.assertEqual(frame.size, (44, 44))
+        self.assertEqual(frame.mode, "RGBA")
+
+        created = []
+        scheduled = []
+
+        class _FakeNativeOverlay:
+            def __init__(self):
+                self.updates = []
+                self.shown = False
+                self.hidden = False
+                self.closed = False
+                created.append(self)
+
+            def update(self, image, position):
+                self.updates.append((image.size, position))
+
+            def show(self):
+                self.shown = True
+
+            def hide(self):
+                self.hidden = True
+
+            def close(self):
+                self.closed = True
+
+        cancelled = []
+        fake_root = SimpleNamespace(
+            after=lambda ms, cb: (scheduled.append((ms, cb)), f"tok-{len(scheduled)}")[1],
+            after_cancel=lambda tok: cancelled.append(tok),
+        )
+        spinner = CursorSpinnerOverlay(
+            fake_root,
+            overlay_factory=_FakeNativeOverlay,
+            cursor_pos_fn=lambda: (500, 300),
+        )
+        self.assertTrue(spinner.start(max_duration_ms=25000))
+        self.assertTrue(created[0].shown)
+        self.assertEqual(created[0].updates[0], ((44, 44), (478, 278)))
+        spinner.stop()
+        self.assertTrue(created[0].hidden)
+        self.assertTrue(created[0].closed)
+        self.assertTrue(cancelled)
+
 
 if __name__ == "__main__":
     unittest.main()
