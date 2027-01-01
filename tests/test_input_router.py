@@ -1560,7 +1560,7 @@ class ClientEdgeReportingTests(unittest.TestCase):
             "deltas": [[1, 4], [-3, 8], [0, -2]],
         }))
 
-        self.assertEqual(calls, [(2, 2), (-6, 4), (0, -1)])
+        self.assertEqual(calls, [(-4, 5.0)])
 
     def test_client_rejects_malformed_or_oversized_mouse_batch(self):
         calls = []

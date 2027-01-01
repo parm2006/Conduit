@@ -1044,10 +1044,9 @@ class ConduitClient:
             )
         ):
             return False
-        for dx, dy in deltas:
-            if not self.on_mouse_move({'dx': dx, 'dy': dy}):
-                return False
-        return True
+        total_dx = sum(dx for dx, _ in deltas)
+        total_dy = sum(dy for _, dy in deltas)
+        return self.on_mouse_move({'dx': total_dx, 'dy': total_dy})
 
     def on_mouse_click(self, data):
         if not self.is_active:

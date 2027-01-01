@@ -1,6 +1,8 @@
 import sys
 import os
 import logging
+import re
+import socket
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -8,13 +10,19 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 
-def configure_runtime_logging(log_root=None, *, filename="conduit.log"):
+def _default_log_filename():
+    raw_name = (socket.gethostname() or "").strip()
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-")
+    return f"{safe_name}.log" if safe_name else "conduit.log"
+
+
+def configure_runtime_logging(log_root=None, *, filename=None):
     root = Path(
         log_root
         or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Conduit"
     )
     root.mkdir(parents=True, exist_ok=True)
-    log_path = root / filename
+    log_path = root / (filename or _default_log_filename())
     handlers = [
         RotatingFileHandler(
             log_path,
